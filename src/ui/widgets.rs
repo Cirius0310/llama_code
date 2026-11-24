@@ -54,6 +54,17 @@ pub fn MenuItem(
     }
 }
 
+/// Set an uncontrolled input's DOM value (inputs are not bound to signals while typing,
+/// so fast typing and pastes are never overwritten by a re-render).
+pub fn set_input_value(id: &str, value: &str) {
+    let js = format!(
+        "const e = document.getElementById({}); if (e) {{ e.value = {}; e.dispatchEvent(new Event('input', {{bubbles: true}})); }}",
+        serde_json::to_string(id).unwrap(),
+        serde_json::to_string(value).unwrap()
+    );
+    document::eval(&js);
+}
+
 #[component]
 pub fn MenuSeparator() -> Element {
     rsx! { div { class: "menu-sep" } }

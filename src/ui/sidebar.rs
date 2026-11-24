@@ -64,7 +64,7 @@ pub fn Sidebar() -> Element {
                 }
                 if searching() {
                     input { class: "side-search", placeholder: "Search sessions", autofocus: true,
-                        value: "{query}", oninput: move |e| query.set(e.value()),
+                        oninput: move |e| query.set(e.value()),
                         onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { searching.set(false); query.set(String::new()); },
                     }
                 }
@@ -103,7 +103,7 @@ pub fn Sidebar() -> Element {
                                                     class: if active { "side-session active" } else if running { "side-session disabled" } else { "side-session" },
                                                     onclick: move |_| actions::open_session(app, &id),
                                                     if let Some(t) = editing {
-                                                        input { class: "side-rename", value: "{t}", autofocus: true,
+                                                        input { class: "side-rename", initial_value: "{t}", autofocus: true,
                                                             onclick: move |e: MouseEvent| e.stop_propagation(),
                                                             oninput: move |e| { let id = id_r.clone(); renaming.set(Some((id, e.value()))); },
                                                             onkeydown: move |e: KeyboardEvent| {

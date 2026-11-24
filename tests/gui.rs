@@ -1,0 +1,954 @@
+//! End-to-end GUI tests.
+//!
+//! Each test starts the real app in a private Xvfb display with the openbox window
+//! manager, drives it with real X input (xdotool / XTEST) and inspects it through the
+//! app's automation bridge (`LLAMA_CODE_AUTOMATION_PORT`). Config, sessions and the
+//! project live in a temp dir; llama.cpp builds and models are shared with the user's
+//! install (the update test deliberately updates the real install).
+//!
+//! Requirements: Xvfb, openbox, xdotool, ImageMagick `import` (screenshots on failure).
+//! Run:
+//!   cargo test --test gui -- --ignored --test-threads=1            # UI tests
+//!   cargo test --test gui -- --ignored --test-threads=1 update     # llama.cpp update
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+// ---------------------------------------------------------------- harness
+
+#[derive(Clone)]
+struct Opts {
+    mode: &'static str,
+    with_model: bool,
+    check_updates: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            mode: "ask",
+            with_model: false,
+            check_updates: false,
+        }
+    }
+}
+
+struct Harness {
+    name: String,
+    display: String,
+    port: u16,
+    app: Option<Child>,
+    wm: Child,
+    xvfb: Child,
+    _dir: tempfile::TempDir,
+    project: PathBuf,
+    log: PathBuf,
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn free_display() -> u32 {
+    (120..200)
+        .find(|n| {
+            !Path::new(&format!("/tmp/.X{n}-lock")).exists()
+                && !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
+        })
+        .expect("no free X display")
+}
+
+/// Model the user has configured, if any (tests that need a model skip without it).
+fn user_model() -> Option<PathBuf> {
+    let cfg = dirs::config_dir()?.join("llama_code/config.toml");
+    let v: toml::Value = toml::from_str(&std::fs::read_to_string(cfg).ok()?).ok()?;
+    let p = PathBuf::from(v.get("model_path")?.as_str()?);
+    p.is_file().then_some(p)
+}
+
+fn user_data_dir() -> PathBuf {
+    dirs::data_dir().unwrap().join("llama_code")
+}
+
+fn installed_sha() -> Option<String> {
+    let t = std::fs::read_link(user_data_dir().join("builds/current")).ok()?;
+    Some(t.file_name()?.to_string_lossy().to_string())
+}
+
+fn remote_sha() -> String {
+    let out = Command::new("git")
+        .args([
+            "ls-remote",
+            "https://github.com/ggml-org/llama.cpp",
+            "refs/heads/master",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+impl Harness {
+    fn start(name: &str, opts: Opts) -> Option<Harness> {
+        let model = user_model();
+        if opts.with_model && model.is_none() {
+            eprintln!("skipping {name}: no model configured");
+            return None;
+        }
+        let n = free_display();
+        let display = format!(":{n}");
+        let xvfb = Command::new("Xvfb")
+            .args([&display, "-screen", "0", "1600x1000x24", "-nolisten", "tcp"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("Xvfb (apt install xvfb)");
+        let sock = format!("/tmp/.X11-unix/X{n}");
+        let t = Instant::now();
+        while !Path::new(&sock).exists() {
+            assert!(t.elapsed() < Duration::from_secs(10), "Xvfb did not start");
+            sleep(Duration::from_millis(50));
+        }
+        let wm = Command::new("openbox")
+            .env("DISPLAY", &display)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("openbox (apt install openbox)");
+        sleep(Duration::from_millis(600));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        let sessions = dir.path().join("sessions");
+        let project = dir.path().join("project");
+        for d in [&cfg, &sessions, &project] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            project.join("calc.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&project)
+                .output()
+                .unwrap();
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        let model_line = match &model {
+            Some(m) => format!("model_path = {:?}\n", m.display().to_string()),
+            None => String::new(),
+        };
+        std::fs::write(
+            cfg.join("config.toml"),
+            format!(
+                "{model_line}ctx_size = 16384\nn_gpu_layers = 99\nextra_args = \"\"\npermission_mode = \"{}\"\nmax_iterations = 20\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n",
+                opts.mode,
+                project.display().to_string(),
+                opts.check_updates
+            ),
+        )
+        .unwrap();
+
+        let port = free_port();
+        let log = dir.path().join("app.log");
+        let logf = std::fs::File::create(&log).unwrap();
+        let app = Command::new(env!("CARGO_BIN_EXE_llama_code"))
+            .current_dir(&project)
+            .env_remove("WAYLAND_DISPLAY")
+            .env("DISPLAY", &display)
+            .env("GDK_BACKEND", "x11")
+            .env("LLAMA_CODE_CONFIG_DIR", &cfg)
+            .env("LLAMA_CODE_SESSIONS_DIR", &sessions)
+            .env("LLAMA_CODE_AUTOMATION_PORT", port.to_string())
+            .stdout(logf.try_clone().unwrap())
+            .stderr(logf)
+            .spawn()
+            .unwrap();
+
+        let h = Harness {
+            name: name.into(),
+            display,
+            port,
+            app: Some(app),
+            wm,
+            xvfb,
+            _dir: dir,
+            project,
+            log,
+        };
+        let t = Instant::now();
+        while h.post("/window", "state").is_err() {
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "automation bridge did not come up"
+            );
+            sleep(Duration::from_millis(200));
+        }
+        h.wait_js("UI rendered", "!!document.querySelector('.titlebar')", 30);
+        sleep(Duration::from_millis(500));
+        Some(h)
+    }
+
+    // ---- bridge
+
+    fn post(&self, path: &str, body: &str) -> Result<Value, String> {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .map_err(|e| e.to_string())?;
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+        let json = resp.split("\r\n\r\n").nth(1).ok_or("bad response")?;
+        let v: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        match v.get("ok") {
+            Some(ok) => Ok(ok.clone()),
+            None => Err(v.to_string()),
+        }
+    }
+
+    fn js(&self, code: &str) -> Value {
+        self.post("/eval", code)
+            .unwrap_or_else(|e| panic!("js failed: {e}\n{code}"))
+    }
+
+    fn js_bool(&self, expr: &str) -> bool {
+        self.post("/eval", &format!("return !!({expr});"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn window(&self, action: &str) -> Value {
+        self.post("/window", action).expect("window state")
+    }
+
+    fn wait_js(&self, what: &str, expr: &str, secs: u64) {
+        let t = Instant::now();
+        while !self.js_bool(expr) {
+            if let Some(err) = self
+                .post(
+                    "/eval",
+                    "return document.querySelector('.error-line')?.textContent ?? null;",
+                )
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+            {
+                let shot = self.screenshot(&format!("error-{}", what.replace(' ', "_")));
+                panic!(
+                    "[{}] app showed an error while waiting for {what}: {err}\n  screenshot: {}",
+                    self.name,
+                    shot.display()
+                );
+            }
+            if t.elapsed() > Duration::from_secs(secs) {
+                let shot = self.screenshot(&format!("fail-{}", what.replace(' ', "_")));
+                panic!(
+                    "[{}] timed out after {secs}s waiting for: {what}\n  expr: {expr}\n  screenshot: {}\n  app log: {}",
+                    self.name,
+                    shot.display(),
+                    std::fs::read_to_string(&self.log)
+                        .unwrap_or_default()
+                        .lines()
+                        .rev()
+                        .take(15)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+            sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn wait_window(&self, what: &str, f: impl Fn(&Value) -> bool, secs: u64) -> Value {
+        let t = Instant::now();
+        loop {
+            let s = self.window("state");
+            if f(&s) {
+                // Let the window manager finish the transition before the next input.
+                sleep(Duration::from_millis(700));
+                return s;
+            }
+            if t.elapsed() > Duration::from_secs(secs) {
+                let shot = self.screenshot(&format!("fail-{}", what.replace(' ', "_")));
+                panic!(
+                    "[{}] timed out waiting for window: {what}; state {s}; screenshot {}",
+                    self.name,
+                    shot.display()
+                );
+            }
+            sleep(Duration::from_millis(200));
+        }
+    }
+
+    // ---- X input
+
+    fn xdo(&self, args: &[&str]) -> String {
+        let out = Command::new("xdotool")
+            .env("DISPLAY", &self.display)
+            .args(args)
+            .output()
+            .expect("xdotool");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn wid(&self) -> String {
+        let pid = self.app.as_ref().unwrap().id().to_string();
+        let out = self.xdo(&["search", "--onlyvisible", "--pid", &pid]);
+        out.lines().last().unwrap_or("").trim().to_string()
+    }
+
+    /// Window position and size (x, y, w, h) as the X server sees it.
+    fn geometry(&self) -> (i32, i32, i32, i32) {
+        let out = self.xdo(&["getwindowgeometry", "--shell", &self.wid()]);
+        let get = |k: &str| {
+            out.lines()
+                .find_map(|l| l.strip_prefix(&format!("{k}=")))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        (get("X"), get("Y"), get("WIDTH"), get("HEIGHT"))
+    }
+
+    /// Screen point inside the first element matching `sel` (and containing `text`).
+    fn point(&self, sel: &str, text: Option<&str>, fx: f64, fy: f64) -> (i32, i32) {
+        let code = format!(
+            "const els = [...document.querySelectorAll({sel})].filter(e => {text} === null || e.textContent.includes({text}));
+             const e = els[0]; if (!e) return null;
+             e.scrollIntoView({{block: 'nearest'}});
+             const r = e.getBoundingClientRect();
+             return [r.left + r.width * {fx}, r.top + r.height * {fy}];",
+            sel = serde_json::to_string(sel).unwrap(),
+            text = serde_json::to_string(&text).unwrap(),
+        );
+        let v = self.js(&code);
+        let arr = v
+            .as_array()
+            .unwrap_or_else(|| panic!("[{}] element not found: {sel} {text:?}", self.name));
+        let (x, y, _, _) = self.geometry();
+        (
+            x + arr[0].as_f64().unwrap() as i32,
+            y + arr[1].as_f64().unwrap() as i32,
+        )
+    }
+
+    fn move_to(&self, p: (i32, i32)) {
+        self.xdo(&["mousemove", "--sync", &p.0.to_string(), &p.1.to_string()]);
+    }
+
+    fn click_at(&self, p: (i32, i32)) {
+        self.move_to(p);
+        self.xdo(&["click", "1"]);
+        sleep(Duration::from_millis(250));
+    }
+
+    fn click(&self, sel: &str) {
+        self.click_at(self.point(sel, None, 0.5, 0.5));
+    }
+
+    fn click_text(&self, sel: &str, text: &str) {
+        self.click_at(self.point(sel, Some(text), 0.5, 0.5));
+    }
+
+    /// Press at `from`, move by (dx, dy) in steps, release.
+    fn drag(&self, from: (i32, i32), dx: i32, dy: i32) {
+        self.move_to(from);
+        self.xdo(&["mousedown", "1"]);
+        sleep(Duration::from_millis(150));
+        let steps = 10;
+        for _ in 0..steps {
+            self.xdo(&[
+                "mousemove_relative",
+                "--sync",
+                "--",
+                &(dx / steps).to_string(),
+                &(dy / steps).to_string(),
+            ]);
+            sleep(Duration::from_millis(30));
+        }
+        sleep(Duration::from_millis(150));
+        self.xdo(&["mouseup", "1"]);
+        self.settle();
+    }
+
+    /// Wait until the window geometry stops changing (the WM finished moving/resizing).
+    fn settle(&self) {
+        let t = Instant::now();
+        let mut last = self.geometry();
+        let mut stable = 0;
+        while stable < 3 && t.elapsed() < Duration::from_secs(5) {
+            sleep(Duration::from_millis(150));
+            let g = self.geometry();
+            if g == last {
+                stable += 1
+            } else {
+                stable = 0;
+                last = g;
+            }
+        }
+    }
+
+    fn type_text(&self, text: &str) {
+        self.xdo(&["type", "--delay", "12", "--", text]);
+    }
+
+    fn key(&self, k: &str) {
+        self.xdo(&["key", k]);
+        sleep(Duration::from_millis(150));
+    }
+
+    fn screenshot(&self, name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gui-shots");
+        std::fs::create_dir_all(&dir).ok();
+        let p = dir.join(format!("{}-{name}.png", self.name));
+        Command::new("import")
+            .args(["-display", &self.display, "-window", "root"])
+            .arg(&p)
+            .output()
+            .ok();
+        p
+    }
+
+    fn send_prompt(&self, text: &str) {
+        self.click(".cmp-input");
+        self.type_text(text);
+        self.key("Return");
+    }
+
+    fn wait_idle(&self, secs: u64) {
+        self.wait_js(
+            "agent idle",
+            "!document.querySelector('.cmp-icon.stop')",
+            secs,
+        );
+    }
+
+    /// llama-server processes started by this app instance.
+    fn servers(&self) -> Vec<String> {
+        let Some(app) = self.app.as_ref() else {
+            return Vec::new();
+        };
+        let out = Command::new("pgrep")
+            .args(["-P", &app.id().to_string(), "-f", "llama-server"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(String::from)
+            .collect()
+    }
+
+    /// Kill the app the way a crash would and check its llama-server goes with it.
+    fn kill_app_and_check_server_exits(&mut self) {
+        let servers = self.servers();
+        assert!(!servers.is_empty(), "expected a running llama-server child");
+        let mut app = self.app.take().unwrap();
+        app.kill().unwrap();
+        app.wait().unwrap();
+        let t = Instant::now();
+        loop {
+            let alive: Vec<&String> = servers
+                .iter()
+                .filter(|p| Path::new(&format!("/proc/{p}")).exists())
+                .collect();
+            if alive.is_empty() {
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "llama-server {alive:?} outlived the app (orphaned)"
+            );
+            sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn app_exited(&mut self, secs: u64) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(secs) {
+            if let Some(Ok(Some(_))) = self.app.as_mut().map(|a| a.try_wait()) {
+                return true;
+            }
+            sleep(Duration::from_millis(100));
+        }
+        false
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(mut a) = self.app.take() {
+            let _ = a.kill();
+            let _ = a.wait();
+        }
+        let _ = self.wm.kill();
+        let _ = self.wm.wait();
+        let _ = self.xvfb.kill();
+        let _ = self.xvfb.wait();
+    }
+}
+
+fn near(a: i32, b: i32, tol: i32) -> bool {
+    (a - b).abs() <= tol
+}
+
+// ---------------------------------------------------------------- tests
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn window_drag_resize_and_controls() {
+    let mut h = Harness::start("window", Opts::default()).unwrap();
+    // The WM picks the initial position; pin it so every edge stays on screen.
+    h.xdo(&["windowmove", "--sync", &h.wid(), "0", "0"]);
+    h.settle();
+    let (x0, y0, w0, h0) = h.geometry();
+    assert_eq!((x0, y0), (0, 0), "window could not be placed at the origin");
+
+    // Resize from the bottom-right corner handle (shrink).
+    let corner = h.point(".rz-se", None, 0.5, 0.5);
+    h.drag(corner, -200, -120);
+    let (_, _, w1, h1) = h.geometry();
+    assert!(
+        near(w0 - w1, 200, 25) && near(h0 - h1, 120, 25),
+        "corner resize: {w0}x{h0} -> {w1}x{h1}"
+    );
+    let st = h.window("state");
+    assert!(
+        near(st["width"].as_i64().unwrap() as i32, w1, 4),
+        "app sees new size: {st}"
+    );
+
+    // Drag the window by an empty spot of the title bar.
+    let grip = h.point(".tb-main", None, 0.92, 0.5);
+    h.drag(grip, 150, 100);
+    let (x2, y2, w2, h2) = h.geometry();
+    assert!(
+        near(x2 - x0, 150, 25) && near(y2 - y0, 100, 25),
+        "title-bar drag moved window from ({x0},{y0}) to ({x2},{y2})"
+    );
+    assert_eq!((w2, h2), (w1, h1), "drag must not resize");
+
+    // Resize from the left edge.
+    let left = h.point(".rz-w", None, 0.5, 0.5);
+    h.drag(left, 60, 0);
+    let (x3, _, w3, _) = h.geometry();
+    assert!(
+        near(w2 - w3, 60, 20) && x3 > x2,
+        "left-edge resize: width {w2} -> {w3}, x {x2} -> {x3}"
+    );
+
+    // Maximize / restore with the title-bar button.
+    h.click(".win-btn[title=Maximize]");
+    h.wait_window("maximized", |s| s["maximized"] == true, 10);
+    let (_, _, wm, hm) = h.geometry();
+    assert!(wm >= 1590 && hm >= 990, "maximized size {wm}x{hm}");
+    h.click(".win-btn[title=Maximize]");
+    h.wait_window("unmaximized", |s| s["maximized"] == false, 10);
+
+    // Double-click on the title bar toggles maximize.
+    let grip = h.point(".tb-main", None, 0.92, 0.5);
+    h.move_to(grip);
+    h.xdo(&["click", "--repeat", "2", "--delay", "80", "1"]);
+    h.wait_window("maximized by double-click", |s| s["maximized"] == true, 10);
+    h.window("unmaximize");
+    h.wait_window("unmaximized again", |s| s["maximized"] == false, 10);
+
+    // Minimize, then restore.
+    h.click(".win-btn[title=Minimize]");
+    h.wait_window(
+        "minimized",
+        |s| s["minimized"] == true || s["visible"] == false,
+        10,
+    );
+    h.window("restore");
+    h.wait_window("restored", |s| s["minimized"] == false, 10);
+    sleep(Duration::from_millis(500));
+
+    // Close button quits the app.
+    h.click(".win-btn.close");
+    assert!(h.app_exited(15), "close button did not quit the app");
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn terminal_pane_runs_commands() {
+    let h = Harness::start("terminal", Opts::default()).unwrap();
+    h.click(".tb-btn[title=Terminal]");
+    h.wait_js(
+        "terminal pane",
+        "!!document.querySelector('.term-input')",
+        10,
+    );
+
+    h.click(".term-input");
+    h.type_text("echo hello-from-terminal");
+    h.key("Return");
+    h.wait_js(
+        "echo output",
+        "[...document.querySelectorAll('.term-out')].some(e => e.textContent.trim() === 'hello-from-terminal')",
+        20,
+    );
+
+    // cwd persists between commands and shows in the prompt.
+    h.type_text("mkdir -p subdir && cd subdir");
+    h.key("Return");
+    h.wait_js(
+        "cwd label",
+        "document.querySelector('.term-cwd')?.textContent === 'subdir'",
+        20,
+    );
+    h.type_text("pwd");
+    h.key("Return");
+    h.wait_js(
+        "pwd output",
+        "[...document.querySelectorAll('.term-out')].some(e => e.textContent.trim().endsWith('/project/subdir'))",
+        20,
+    );
+
+    // Failing commands are marked as errors.
+    h.type_text("ls /definitely-not-here");
+    h.key("Return");
+    h.wait_js(
+        "error output",
+        "!!document.querySelector('.term-out.err')",
+        20,
+    );
+
+    // Long-running command can be interrupted.
+    h.type_text("sleep 60");
+    h.key("Return");
+    h.wait_js("running", "!!document.querySelector('.term-running')", 10);
+    h.click(".pane-actions .tb-btn[title=Interrupt]");
+    h.wait_js(
+        "interrupted",
+        "!document.querySelector('.term-running') && document.body.textContent.includes('interrupted')",
+        15,
+    );
+
+    h.type_text("clear");
+    h.key("Return");
+    h.wait_js(
+        "cleared",
+        "document.querySelectorAll('.term-entry').length === 0",
+        10,
+    );
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn navigation_pages_panes_and_menus() {
+    let h = Harness::start("navigation", Opts::default()).unwrap();
+
+    // Models page lists the user's model (if one is configured).
+    h.click_text(".side-item", "Models");
+    h.wait_js(
+        "models page",
+        "document.querySelector('.page-inner h1')?.textContent === 'Models'",
+        10,
+    );
+    if let Some(m) = user_model() {
+        let stem = m.file_stem().unwrap().to_string_lossy().to_string();
+        h.wait_js(
+            "model listed",
+            &format!("document.body.textContent.includes({:?})", stem),
+            15,
+        );
+    }
+
+    // Settings: theme switch is applied immediately.
+    h.click_text(".side-item", "Settings");
+    h.wait_js(
+        "settings page",
+        "document.querySelector('.page-inner h1')?.textContent === 'Settings'",
+        10,
+    );
+    h.click_text(".segmented button", "Light");
+    h.wait_js(
+        "light theme",
+        "!!document.querySelector('.app.theme-light')",
+        5,
+    );
+    h.click_text(".segmented button", "Dark");
+    h.wait_js(
+        "dark theme",
+        "!!document.querySelector('.app.theme-dark')",
+        5,
+    );
+
+    // New session returns to the chat view.
+    h.click_text(".side-item", "New");
+    h.wait_js("empty chat", "!!document.querySelector('.empty')", 5);
+
+    // App menu opens and Escape closes it.
+    h.click(".tb-btn[title=Menu]");
+    h.wait_js("menu open", "!!document.querySelector('.menu')", 5);
+    h.key("Escape");
+    h.wait_js("menu closed", "!document.querySelector('.menu')", 5);
+
+    // Panes.
+    h.click(".tb-btn[title='Session details']");
+    h.wait_js("info pane", "!!document.querySelector('.info-pane') && document.body.textContent.includes('This computer')", 10);
+    h.wait_js("git branch shown", "[...document.querySelectorAll('.info-row')].some(r => r.textContent.trim() === 'master' || r.textContent.trim() === 'main')", 10);
+    h.click(".tb-btn[title=Changes]");
+    h.wait_js(
+        "diff pane clean",
+        "document.querySelector('.pane-empty')?.textContent === 'No changes to show'",
+        10,
+    );
+    std::fs::write(
+        h.project.join("calc.py"),
+        "def add(a, b):\n    return a + b\n",
+    )
+    .unwrap();
+    h.click(".pane-actions .tb-btn[title=Refresh]");
+    h.wait_js("diff shows change", "!!document.querySelector('.diff-file') && document.querySelector('.dl-add')?.textContent.includes('a + b')", 10);
+    h.click(".tb-btn[title=Files]");
+    h.wait_js(
+        "files tree",
+        "[...document.querySelectorAll('.tree-row')].some(r => r.textContent.includes('calc.py'))",
+        10,
+    );
+    h.click_text(".tree-row", "calc.py");
+    h.wait_js("file viewer", "!!document.querySelector('.code-frame') && document.querySelector('.code-frame').textContent.includes('def add')", 10);
+    h.click(".pane-actions .tb-btn[title=Close]");
+    h.wait_js("pane closed", "!document.querySelector('.pane')", 5);
+
+    // Sidebar toggle hides and shows the sidebar.
+    h.click(".tb-btn[title='Toggle sidebar']");
+    h.wait_js("sidebar hidden", "!document.querySelector('.sidebar')", 5);
+    h.click(".tb-btn[title='Toggle sidebar']");
+    h.wait_js("sidebar shown", "!!document.querySelector('.sidebar')", 5);
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn permission_prompt_allow_and_deny() {
+    let Some(h) = Harness::start(
+        "permission",
+        Opts {
+            mode: "ask",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    h.send_prompt("Use the Write tool to create a file named allowed.txt containing the word yes. Do nothing else.");
+    h.wait_js(
+        "permission card for Write",
+        "!!document.querySelector('.perm-card')",
+        240,
+    );
+    assert!(
+        !h.project.join("allowed.txt").exists(),
+        "file written before permission was granted"
+    );
+    h.click(".perm-card .btn.primary");
+    h.wait_idle(240);
+    let content = std::fs::read_to_string(h.project.join("allowed.txt"))
+        .expect("allowed.txt created after Allow once");
+    assert!(content.to_lowercase().contains("yes"));
+
+    h.send_prompt("Use the Bash tool to run exactly this command: touch denied.txt");
+    h.wait_js("permission card for Bash", "!!document.querySelector('.perm-card') && document.querySelector('.perm-card').textContent.includes('touch')", 240);
+    h.click_text(".perm-actions .btn", "Deny");
+    h.wait_js(
+        "card dismissed",
+        "!document.querySelector('.perm-card')",
+        30,
+    );
+    // The model may retry; deny any further prompts until it stops.
+    let t = Instant::now();
+    while h.js_bool("!!document.querySelector('.cmp-icon.stop')")
+        && t.elapsed() < Duration::from_secs(240)
+    {
+        if h.js_bool("!!document.querySelector('.perm-card')") {
+            h.click_text(".perm-actions .btn", "Deny");
+        }
+        sleep(Duration::from_millis(500));
+    }
+    h.wait_idle(60);
+    assert!(
+        !h.project.join("denied.txt").exists(),
+        "denied command still ran"
+    );
+    h.screenshot("done");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn queued_message_is_sent_after_current_run() {
+    let Some(h) = Harness::start(
+        "queue",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    h.send_prompt("Write a short poem about llamas, about 12 lines.");
+    h.wait_js(
+        "run started",
+        "!!document.querySelector('.cmp-icon.stop')",
+        10,
+    );
+    h.type_text("Reply with only the word banana.");
+    h.key("Return");
+    h.wait_js(
+        "message queued",
+        "document.querySelectorAll('.queued-item').length === 1",
+        5,
+    );
+    assert!(
+        h.js_bool("document.querySelectorAll('.user-bubble').length === 1"),
+        "queued message must not be sent yet"
+    );
+
+    h.wait_js(
+        "queued message sent",
+        "document.querySelectorAll('.user-bubble').length === 2",
+        300,
+    );
+    h.wait_js(
+        "queue empty",
+        "document.querySelectorAll('.queued-item').length === 0",
+        5,
+    );
+    h.wait_idle(300);
+    h.wait_js(
+        "second answer",
+        "[...document.querySelectorAll('.md')].pop()?.textContent.toLowerCase().includes('banana')",
+        10,
+    );
+    h.screenshot("done");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "builds llama.cpp from upstream (updates the real install); run explicitly"]
+fn update_llama_cpp_from_banner() {
+    let before = installed_sha().expect("llama.cpp must already be installed");
+    let remote = remote_sha();
+    assert_eq!(remote.len(), 40, "could not read upstream HEAD");
+    if remote == before {
+        eprintln!("llama.cpp is already at {remote}; nothing to update");
+        return;
+    }
+    let Some(h) = Harness::start(
+        "update",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            check_updates: true,
+        },
+    ) else {
+        return;
+    };
+
+    h.wait_js("update banner", "!!document.querySelector('.strip') && document.querySelector('.strip').textContent.includes('update available')", 60);
+    assert!(h.js_bool(&format!(
+        "document.querySelector('.strip').textContent.includes({:?})",
+        &remote[..7]
+    )));
+    h.click_text(".strip .btn", "Build update");
+    h.wait_js(
+        "build started",
+        "document.querySelector('.strip')?.textContent.includes('Building')",
+        30,
+    );
+    h.screenshot("building");
+
+    // Wait for the build to finish (incremental CUDA builds take minutes).
+    let t = Instant::now();
+    loop {
+        if h.js_bool("!!document.querySelector('.strip.error')") {
+            let shot = h.screenshot("build-error");
+            panic!("build failed, see {}", shot.display());
+        }
+        if !h.js_bool("!!document.querySelector('.strip')") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60 * 60),
+            "build did not finish within an hour"
+        );
+        sleep(Duration::from_secs(5));
+    }
+    let after = installed_sha().unwrap();
+    assert_eq!(
+        after, remote,
+        "builds/current should point at upstream HEAD"
+    );
+    assert!(
+        user_data_dir()
+            .join("builds")
+            .join(&before)
+            .join("llama-server")
+            .is_file(),
+        "previous build kept as fallback"
+    );
+    h.wait_js(
+        "footer shows new commit",
+        &format!(
+            "document.querySelector('.side-footer-sub')?.textContent.includes({:?})",
+            &after[..7]
+        ),
+        10,
+    );
+
+    // The next message starts llama-server from the new build.
+    h.send_prompt("Reply with only the word ready.");
+    h.wait_idle(300);
+    h.wait_js(
+        "answer",
+        "[...document.querySelectorAll('.md')].pop()?.textContent.toLowerCase().includes('ready')",
+        10,
+    );
+    let procs = Command::new("pgrep")
+        .args(["-af", "llama-server"])
+        .output()
+        .unwrap();
+    let procs = String::from_utf8_lossy(&procs.stdout);
+    assert!(
+        procs.contains(&format!("builds/{after}/llama-server")),
+        "llama-server not running from new build:\n{procs}"
+    );
+    h.screenshot("done");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}

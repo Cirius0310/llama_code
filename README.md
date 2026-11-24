@@ -63,6 +63,19 @@ llama_code run "fix the failing test" --cwd ./proj --mode ask   # headless agent
 cargo test
 ```
 
+GUI end-to-end tests run the real app in a private Xvfb display (openbox window manager)
+and drive it with real X input via `xdotool`, reading state through an opt-in automation
+bridge (`LLAMA_CODE_AUTOMATION_PORT`, localhost only). Config, sessions and the test
+project live in a temp dir. Needs `xvfb openbox xdotool imagemagick`.
+
+```bash
+cargo test --test gui -- --ignored --test-threads=1 --skip update   # window, terminal, panes, permissions, queue
+cargo test --test gui -- --ignored --test-threads=1 update           # builds the latest llama.cpp via the banner
+```
+
+Tests that need a model use the one in your config and are skipped without it. Failure
+screenshots go to `target/tmp/gui-shots/`.
+
 Dev aids for smoke tests: `LLAMA_CODE_AUTOPROMPT="..."` sends a prompt on startup,
 `LLAMA_CODE_PANE=info|diff|terminal|files` opens a pane, `LLAMA_CODE_EXPAND_TOOLS=1` expands
 tool groups.

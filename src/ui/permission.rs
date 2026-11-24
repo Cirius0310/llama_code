@@ -7,6 +7,7 @@ use super::diffview::{CodeBlock, DiffBlock};
 use super::highlight;
 use super::icons::Icon;
 use super::state::use_app;
+use super::widgets::set_input_value;
 use crate::agent::PermissionReply;
 use crate::agent::permissions::rule_key;
 use crate::tools::{self, ToolContext};
@@ -84,6 +85,7 @@ pub fn PermissionCard() -> Element {
     let mut deny = move || {
         let f = feedback();
         feedback.set(String::new());
+        set_input_value("perm-input", "");
         actions::reply_permission(app, PermissionReply::Deny(Some(f)));
     };
     rsx! {
@@ -99,7 +101,7 @@ pub fn PermissionCard() -> Element {
                 }
                 button { class: "btn", onclick: move |_| actions::reply_permission(app, PermissionReply::AlwaysAllow), "{always}" }
                 input { class: "perm-input", placeholder: "Or tell it what to do instead",
-                    value: "{feedback}",
+                    id: "perm-input",
                     oninput: move |e| feedback.set(e.value()),
                     onkeydown: move |e: KeyboardEvent| if e.key() == Key::Enter { deny() },
                 }

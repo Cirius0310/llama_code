@@ -1,0 +1,141 @@
+//! Opt-in test automation bridge.
+//!
+//! When `LLAMA_CODE_AUTOMATION_PORT` is set, a tiny HTTP server on 127.0.0.1 lets
+//! integration tests query the UI:
+//!   POST /eval    body = JavaScript (runs in the webview; `return` a JSON value)
+//!   POST /window  body = state | restore | unmaximize
+//! It is never started unless that variable is set.
+
+use dioxus::desktop::use_window;
+use dioxus::prelude::*;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+
+enum Request {
+    Eval(String),
+    Window(String),
+}
+
+type Job = (Request, oneshot::Sender<Value>);
+
+pub fn use_automation() {
+    let window = use_window();
+    use_hook(move || {
+        let Some(port) = std::env::var("LLAMA_CODE_AUTOMATION_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+        else {
+            return;
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
+        tokio::spawn(serve(port, tx));
+        spawn(async move {
+            while let Some((req, reply)) = rx.recv().await {
+                let out = match req {
+                    Request::Eval(js) => match document::eval(&js).await {
+                        Ok(v) => json!({ "ok": v }),
+                        Err(e) => json!({ "error": e.to_string() }),
+                    },
+                    Request::Window(action) => {
+                        let w = &window.window;
+                        match action.trim() {
+                            "restore" => w.set_minimized(false),
+                            "unmaximize" => w.set_maximized(false),
+                            _ => {}
+                        }
+                        let size = w.inner_size();
+                        json!({ "ok": {
+                            "maximized": w.is_maximized(),
+                            "minimized": w.is_minimized(),
+                            "visible": w.is_visible(),
+                            "width": size.width,
+                            "height": size.height,
+                        }})
+                    }
+                };
+                let _ = reply.send(out);
+            }
+        });
+    });
+}
+
+async fn serve(port: u16, tx: mpsc::UnboundedSender<Job>) {
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
+        eprintln!("automation: could not bind 127.0.0.1:{port}");
+        return;
+    };
+    loop {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            continue;
+        };
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let Some((path, body)) = read_request(&mut sock).await else {
+                return;
+            };
+            let req = match path.as_str() {
+                "/eval" => Request::Eval(body),
+                "/window" => Request::Window(body),
+                _ => {
+                    let _ = respond(&mut sock, 404, &json!({"error": "not found"})).await;
+                    return;
+                }
+            };
+            let (rtx, rrx) = oneshot::channel();
+            let _ = tx.send((req, rtx));
+            let out = rrx.await.unwrap_or_else(|_| json!({"error": "ui gone"}));
+            let _ = respond(&mut sock, 200, &out).await;
+        });
+    }
+}
+
+async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let header_end = loop {
+        let n = sock.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if buf.len() > 1 << 20 {
+            return None;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let path = head.split_whitespace().nth(1)?.to_string();
+    let len = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + len {
+        let n = sock.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body =
+        String::from_utf8_lossy(&buf[header_end..(header_end + len).min(buf.len())]).to_string();
+    Some((path, body))
+}
+
+async fn respond(sock: &mut tokio::net::TcpStream, status: u16, v: &Value) -> std::io::Result<()> {
+    let body = v.to_string();
+    let head = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    sock.write_all(head.as_bytes()).await?;
+    sock.write_all(body.as_bytes()).await?;
+    sock.shutdown().await
+}

@@ -90,10 +90,12 @@ impl Server {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         // Make sure the server dies with us even if we exit without running destructors.
+        // SIGKILL, not SIGTERM: llama-server handles SIGTERM itself and can hang once
+        // its parent is gone, leaving the model loaded in VRAM.
         // SAFETY: prctl is async-signal-safe and only affects the child.
         unsafe {
             cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 Ok(())
             });
         }

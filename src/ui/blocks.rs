@@ -185,6 +185,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 pub fn summarize(steps: &[Step]) -> String {
     let mut reads = Vec::new();
     let mut edits: Vec<String> = Vec::new();
+    let mut created: Vec<String> = Vec::new();
     let mut commands = 0;
     let mut searches = 0;
     let mut lists = 0;
@@ -193,9 +194,19 @@ pub fn summarize(steps: &[Step]) -> String {
     for s in steps {
         match s.name() {
             "Read" => reads.push(s.file_name()),
+            "Write"
+                if s.result
+                    .as_ref()
+                    .is_some_and(|r| r.content.starts_with("Created")) =>
+            {
+                let f = s.file_name();
+                if !created.contains(&f) {
+                    created.push(f);
+                }
+            }
             "Edit" | "Write" => {
                 let f = s.file_name();
-                if !edits.contains(&f) {
+                if !edits.contains(&f) && !created.contains(&f) {
                     edits.push(f);
                 }
             }
@@ -211,6 +222,11 @@ pub fn summarize(steps: &[Step]) -> String {
         0 => {}
         1 => parts.push(format!("read {}", reads[0])),
         n => parts.push(format!("read {n} files")),
+    }
+    match created.len() {
+        0 => {}
+        1 => parts.push(format!("created {}", created[0])),
+        n => parts.push(format!("created {n} files")),
     }
     match edits.len() {
         0 => {}
@@ -328,5 +344,9 @@ mod tests {
             mk("Grep", r#"{"pattern":"x"}"#),
         ];
         assert_eq!(summarize(&s), "Read 2 files, ran 2 commands, searched once");
+        let mut w = mk("Write", r#"{"file_path":"new.txt"}"#);
+        w.result = Some(ToolOutput::ok("Created new.txt (1 lines)"));
+        let e = mk("Edit", r#"{"file_path":"new.txt"}"#);
+        assert_eq!(summarize(&[w, e]), "Created new.txt");
     }
 }

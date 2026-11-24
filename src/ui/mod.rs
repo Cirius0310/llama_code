@@ -1,6 +1,7 @@
 //! Desktop UI (Dioxus).
 
 mod actions;
+mod automation;
 mod blocks;
 mod composer;
 mod diffview;
@@ -103,6 +104,7 @@ fn App() -> Element {
             actions::send_message(app, core.clone(), prompt);
         }
     });
+    automation::use_automation();
     // Once-a-second tick while the agent runs, for elapsed timers.
     use_future(move || async move {
         loop {

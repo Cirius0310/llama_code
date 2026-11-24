@@ -28,6 +28,7 @@ pub fn TitleBar() -> Element {
         View::Settings => "Settings".to_string(),
     };
     let mut renaming = use_signal(|| None::<String>);
+    let mut press_pending = use_signal(|| false);
     let can_back = app.nav.read().1 > 0;
     let can_fwd = {
         let n = app.nav.read();
@@ -47,8 +48,23 @@ pub fn TitleBar() -> Element {
 
     rsx! {
         header { class: "titlebar",
-            onmousedown: move |_| w_drag.drag(),
-            ondoubleclick: move |_| w_dbl.toggle_maximized(),
+            // Start the window-manager move only once the pointer moves with the button held,
+            // so plain clicks and double-clicks (maximize) still reach the app.
+            onmousedown: move |e: MouseEvent| {
+                if e.trigger_button() == Some(dioxus::html::input_data::MouseButton::Primary) {
+                    press_pending.set(true);
+                }
+            },
+            onmousemove: move |e: MouseEvent| {
+                if press_pending()
+                    && e.held_buttons().contains(dioxus::html::input_data::MouseButton::Primary)
+                {
+                    press_pending.set(false);
+                    w_drag.drag();
+                }
+            },
+            onmouseup: move |_| press_pending.set(false),
+            ondoubleclick: move |_| { press_pending.set(false); w_dbl.toggle_maximized(); },
             div { class: if sidebar_open { "tb-left" } else { "tb-left collapsed" },
                 onmousedown: move |e: MouseEvent| e.stop_propagation(),
                 Popover { id: "app-menu",
@@ -79,7 +95,7 @@ pub fn TitleBar() -> Element {
             }
             div { class: "tb-main",
                 if let Some(text) = renaming() {
-                    input { class: "tb-rename", value: "{text}", autofocus: true,
+                    input { class: "tb-rename", initial_value: "{text}", autofocus: true,
                         onmousedown: move |e: MouseEvent| e.stop_propagation(),
                         oninput: move |e| renaming.set(Some(e.value())),
                         onkeydown: move |e: KeyboardEvent| {

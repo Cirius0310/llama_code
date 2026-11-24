@@ -30,6 +30,9 @@ pub fn models_dir() -> PathBuf {
 }
 
 pub fn sessions_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("LLAMA_CODE_SESSIONS_DIR") {
+        return PathBuf::from(dir);
+    }
     data_dir().join("sessions")
 }
 

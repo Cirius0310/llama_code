@@ -8,6 +8,7 @@ use super::PaneHeader;
 use crate::tools::bash;
 use crate::ui::icons::{Icon, Spinner};
 use crate::ui::state::{TermEntry, use_app, use_core};
+use crate::ui::widgets::set_input_value;
 
 #[component]
 pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
@@ -30,6 +31,7 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
             return;
         }
         input.set(String::new());
+        set_input_value("term-input", "");
         if cmd == "clear" {
             entries.write().clear();
             return;
@@ -59,6 +61,7 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
                 last.is_error = err;
             }
             running.set(None);
+            document::eval("document.getElementById('term-input')?.focus()");
         });
     };
 
@@ -68,7 +71,10 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
             wide, on_expand,
             actions: rsx! {
                 if busy {
-                    button { class: "tb-btn small", title: "Interrupt", onclick: move |_| { if let Some(c) = running.read().as_ref() { c.cancel(); } }, Icon { name: "stop", size: 15 } }
+                    button { class: "tb-btn small", title: "Interrupt", onclick: move |_| {
+                            if let Some(c) = running.read().as_ref() { c.cancel(); }
+                            document::eval("document.getElementById('term-input')?.focus()");
+                        }, Icon { name: "stop", size: 15 } }
                 }
             },
         }
@@ -90,7 +96,7 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
             div { class: "term-input-row",
                 span { class: "term-cwd", "{cwd_name}" }
                 span { class: "prompt", "$" }
-                input { class: "term-input", value: "{input}", placeholder: if busy { "running…" } else { "" },
+                input { class: "term-input", id: "term-input", placeholder: if busy { "running…" } else { "" },
                     spellcheck: false,
                     oninput: move |e| input.set(e.value()),
                     onkeydown: move |e: KeyboardEvent| if e.key() == Key::Enter { run_cmd() },

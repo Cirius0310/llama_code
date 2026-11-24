@@ -184,7 +184,6 @@ fn HfBrowser() -> Element {
             div { class: "card-head", h2 { "Download from Hugging Face" } }
             div { class: "search-row",
                 input { class: "input", placeholder: "Search GGUF models, e.g. qwen coder",
-                    value: "{query}",
                     oninput: move |e| query.set(e.value()),
                     onkeydown: move |e: KeyboardEvent| if e.key() == Key::Enter { do_search(query()) },
                 }

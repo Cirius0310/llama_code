@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use super::actions;
 use super::icons::Icon;
 use super::state::{ServerStatus, View, use_app, use_core};
-use super::widgets::{MenuHeading, MenuItem, MenuSeparator, Popover};
+use super::widgets::{MenuHeading, MenuItem, MenuSeparator, Popover, set_input_value};
 use crate::agent::permissions::PermissionMode;
 use crate::llama::server::model_alias;
 use crate::models::download::{self, human_size};
@@ -61,6 +61,7 @@ pub fn Composer() -> Element {
             return;
         }
         text.set(String::new());
+        set_input_value("cmp-input", "");
         if app.run.read().running {
             app.queue.write().push(t);
         } else {
@@ -95,7 +96,9 @@ pub fn Composer() -> Element {
                                 let shown = p.strip_prefix(&project).map(|r| r.to_path_buf()).unwrap_or(p);
                                 let cur = text();
                                 let sep = if cur.is_empty() || cur.ends_with(' ') { "" } else { " " };
-                                text.set(format!("{cur}{sep}@{} ", shown.display()));
+                                let v = format!("{cur}{sep}@{} ", shown.display());
+                                set_input_value("cmp-input", &v);
+                                text.set(v);
                             }
                         });
                     } }
@@ -105,7 +108,7 @@ pub fn Composer() -> Element {
                     class: "cmp-input",
                     rows: "{rows}",
                     placeholder: if running { "Enter to queue" } else { "Describe a task or ask a question" },
-                    value: "{text}",
+                    id: "cmp-input",
                     autofocus: true,
                     oninput: move |e| text.set(e.value()),
                     onkeydown: move |e: KeyboardEvent| {
