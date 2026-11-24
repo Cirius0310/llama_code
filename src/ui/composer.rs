@@ -65,12 +65,47 @@ pub fn Composer() -> Element {
         if app.run.read().running {
             app.queue.write().push(t);
         } else {
-            actions::send_message(app, core, t);
+            actions::submit(app, core, t);
         }
     };
+    let typed = text.read().trim().to_string();
+    let slash_hits: Vec<(&str, &str)> = if typed.starts_with('/') && !typed.contains(' ') {
+        actions::COMMANDS
+            .iter()
+            .copied()
+            .filter(|(c, _)| c.starts_with(typed.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let core_c = core.clone();
 
     rsx! {
         div { class: "composer-wrap",
+            if !slash_hits.is_empty() {
+                div { class: "slash-menu",
+                    for (cmd, desc) in slash_hits.into_iter() {
+                        {
+                            let core = core_c.clone();
+                            rsx! {
+                                button { key: "{cmd}", class: "slash-item",
+                                    onclick: move |_| {
+                                        text.set(String::new());
+                                        set_input_value("cmp-input", "");
+                                        if app.run.read().running {
+                                            app.queue.write().push(cmd.to_string());
+                                        } else {
+                                            actions::submit(app, core.clone(), cmd.to_string());
+                                        }
+                                    },
+                                    span { class: "slash-cmd", "{cmd}" }
+                                    span { class: "slash-desc", "{desc}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !queue.is_empty() {
                 div { class: "queued",
                     for (i, q) in queue.into_iter().enumerate() {
@@ -226,13 +261,37 @@ fn ContextRing() -> Element {
         "var(--blue)"
     };
     let title = format!("Context: {used} / {n_ctx} tokens ({:.0}%)", frac * 100.0);
+    let core = use_core();
+    let compactions = app.session.read().compactions.len();
+    let k = |n: u64| {
+        if n >= 1000 {
+            format!("{:.1}k", n as f64 / 1000.0)
+        } else {
+            n.to_string()
+        }
+    };
+    let label = format!("{} of {} tokens ({:.0}%)", k(used), k(n_ctx), frac * 100.0);
+    let auto_at = k((n_ctx as f64 * crate::agent::compact::COMPACT_AT) as u64);
     rsx! {
-        span { class: if running { "ctx-ring spinning" } else { "ctx-ring" }, title: "{title}",
-            svg { width: "18", height: "18", view_box: "0 0 18 18",
-                circle { cx: "9", cy: "9", r: "{r}", fill: "none", stroke: "var(--ring-track)", stroke_width: "2" }
-                circle { cx: "9", cy: "9", r: "{r}", fill: "none", stroke: "{color}", stroke_width: "2",
-                    stroke_dasharray: "{dash} {circ}", stroke_linecap: "round", transform: "rotate(-90 9 9)" }
+        Popover { id: "ctx-menu", placement: "above-right",
+            trigger: rsx! {
+                button { class: if running { "ctx-ring spinning" } else { "ctx-ring" }, title: "{title}",
+                    svg { width: "18", height: "18", view_box: "0 0 18 18",
+                        circle { cx: "9", cy: "9", r: "{r}", fill: "none", stroke: "var(--ring-track)", stroke_width: "2" }
+                        circle { cx: "9", cy: "9", r: "{r}", fill: "none", stroke: "{color}", stroke_width: "2",
+                            stroke_dasharray: "{dash} {circ}", stroke_linecap: "round", transform: "rotate(-90 9 9)" }
+                    }
+                }
+            },
+            MenuHeading { label: "Context" }
+            div { class: "menu-note", "{label}" }
+            div { class: "menu-note muted", "Compacts automatically at {auto_at} tokens" }
+            if compactions > 0 {
+                div { class: "menu-note muted", "Compacted {compactions} time(s) this session" }
             }
+            MenuSeparator {}
+            MenuItem { label: "Compact now", hint: "/compact",
+                onclick: move |_| actions::compact_now(app, core.clone()) }
         }
     }
 }

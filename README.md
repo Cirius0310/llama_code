@@ -23,6 +23,11 @@ set of coding tools to work on a project folder — all on your machine.
 - **Agent harness**: OpenAI-style tool calling via `llama-server --jinja` with tools
   `Read`, `Write`, `Edit`, `Bash` (persistent cwd, timeouts), `Glob`, `Grep`, `LS`,
   `TodoWrite`. Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`.
+- **Context compaction**: above 60% of the context window old tool outputs are shortened;
+  above 80% (or if the server reports the context is full) older turns are summarized by the
+  model and replaced in the prompt, keeping the latest turns verbatim. The full history stays
+  visible with a "Context compacted" divider. `/compact` (or the context ring menu) compacts
+  on demand; `/clear` starts a new session.
 - **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session
   "always allow" rules (per tool, or per program for Bash).
 - **Sessions** persisted as JSON and reloadable.

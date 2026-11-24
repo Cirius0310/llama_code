@@ -383,3 +383,17 @@ select.input { appearance: none; -webkit-appearance: none; }
 .segmented { display: inline-flex; background: var(--raised); border: 1px solid var(--line-2); border-radius: 9px; padding: 2px; gap: 2px; }
 .segmented button { padding: 5px 12px; border-radius: 7px; font-size: 13.5px; color: var(--text-2); }
 .segmented button.on { background: var(--active); color: var(--text); }
+
+/* ---------- Compaction ---------- */
+.compact-divider { margin: 6px 0; }
+.compact-line { width: 100%; display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 13.5px; }
+.compact-line:hover { color: var(--text-2); }
+.compact-rule { flex: 1; height: 1px; background: var(--line-2); }
+.compact-label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.compact-summary { margin-top: 12px; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; font-size: 14.5px; background: var(--raised); }
+.slash-menu { display: flex; flex-direction: column; background: var(--menu); border: 1px solid var(--line-2); border-radius: 12px; padding: 6px; box-shadow: var(--shadow); }
+.slash-item { display: flex; align-items: baseline; gap: 14px; padding: 8px 10px; border-radius: 8px; text-align: left; }
+.slash-item:hover { background: var(--hover); }
+.slash-cmd { font-family: "Noto Sans Mono", ui-monospace, monospace; font-size: 14px; color: var(--text); }
+.slash-desc { color: var(--muted); font-size: 13.5px; }
+.menu-note { padding: 2px 10px 6px; font-size: 13.5px; }

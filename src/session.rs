@@ -29,6 +29,9 @@ pub struct Session {
     pub always_allow: HashSet<String>,
     #[serde(default)]
     pub last_usage: Option<Usage>,
+    /// Context compactions, oldest first (the last one is in effect).
+    #[serde(default)]
+    pub compactions: Vec<crate::agent::compact::Compaction>,
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -55,6 +58,7 @@ impl Session {
             todos: Vec::new(),
             always_allow: HashSet::new(),
             last_usage: None,
+            compactions: Vec::new(),
             model: None,
         }
     }

@@ -17,6 +17,41 @@ use crate::models::download;
 use crate::models::hf::Variant;
 use crate::session::Session;
 
+/// Slash commands understood by the composer.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/compact", "Summarize the conversation to free up context"),
+    ("/clear", "Start a new session in this folder"),
+];
+
+/// Resolve "/comp" to "/compact" when unambiguous.
+pub fn match_command(text: &str) -> Option<&'static str> {
+    let t = text.trim();
+    if !t.starts_with('/') || t.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some((c, _)) = COMMANDS.iter().find(|(c, _)| *c == t) {
+        return Some(c);
+    }
+    let hits: Vec<&str> = COMMANDS
+        .iter()
+        .map(|(c, _)| *c)
+        .filter(|c| c.starts_with(t))
+        .collect();
+    (hits.len() == 1).then(|| hits[0])
+}
+
+/// Handle composer input: run a slash command or send it to the agent.
+pub fn submit(app: AppState, core: Arc<Core>, text: String) {
+    match match_command(&text) {
+        Some("/compact") => compact_now(app, core),
+        Some("/clear") => {
+            let p = app.session.read().project.clone();
+            new_session(app, Some(p));
+        }
+        _ => send_message(app, core, text),
+    }
+}
+
 pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
     let text = text.trim().to_string();
     if text.is_empty() || app.run.read().running {
@@ -53,40 +88,10 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
             w.status = None;
             w.error = Some(msg);
         };
-        let Some(binary) = build::server_binary() else {
-            fail("llama.cpp isn't built yet. Use “Build now” in the banner or Settings.".into());
-            return;
-        };
-        let Some(spec) = ServerSpec::from_config(binary, &cfg) else {
-            fail("No model selected. Pick or download one on the Models page.".into());
-            return;
-        };
-
-        // Start (or reuse) llama-server, streaming status lines into the UI.
-        let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let core2 = core.clone();
-        let spec2 = spec.clone();
-        let ensure = tokio::spawn(async move {
-            core2
-                .server
-                .ensure(&spec2, move |s| {
-                    let _ = stx.send(s);
-                })
-                .await
-        });
-        while let Some(s) = srx.recv().await {
-            server.set(ServerStatus::Starting(s.clone()));
-            run.write().status = Some(s);
-        }
-        let info = match ensure.await {
-            Ok(Ok(i)) => i,
-            Ok(Err(e)) => {
-                server.set(ServerStatus::Error(e.to_string()));
-                fail(format!("Could not start llama-server: {e}"));
-                return;
-            }
+        let info = match start_server(app, core.clone(), &cfg).await {
+            Ok(i) => i,
             Err(e) => {
-                fail(format!("Server task failed: {e}"));
+                fail(e);
                 return;
             }
         };
@@ -107,7 +112,13 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
         let session_id = snapshot.id.clone();
         let mut ctx = core.tool_context(&snapshot.id, &snapshot.project);
         ctx.cancel = cancel.clone();
+        let last_tokens = snapshot
+            .last_usage
+            .map_or(0, |u| u.prompt_tokens + u.completion_tokens);
         let agent_run = AgentRun {
+            n_ctx: info.n_ctx.unwrap_or(cfg.ctx_size as u64),
+            compactions: snapshot.compactions,
+            last_tokens,
             base_url: info.base_url,
             system_prompt: agent::system_prompt(&snapshot.project, &model_name),
             messages: snapshot.messages,
@@ -130,6 +141,7 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
                         s.messages = r.messages;
                         s.tool_results = r.tool_results;
                         s.always_allow = r.always_allow;
+                        s.compactions = r.compactions;
                         let _ = s.save();
                     }
                     *run.write() = RunState::default();
@@ -185,6 +197,18 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
                 }
                 AgentEvent::Todos(t) => session.write().todos = t,
                 AgentEvent::Usage(u) => session.write().last_usage = Some(u),
+                AgentEvent::Compacting => {
+                    run.write().status = Some("Compacting conversation".into())
+                }
+                AgentEvent::Compacted(c) => {
+                    run.write().status = None;
+                    let mut s = session.write();
+                    s.last_usage = Some(crate::llama::client::Usage {
+                        prompt_tokens: c.tokens_after,
+                        completion_tokens: 0,
+                    });
+                    s.compactions.push(c);
+                }
                 AgentEvent::Error(e) => run.write().error = Some(e),
                 AgentEvent::Finished(r) => {
                     {
@@ -192,6 +216,7 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
                         s.messages = r.messages;
                         s.tool_results = r.tool_results;
                         s.always_allow = r.always_allow;
+                        s.compactions = r.compactions;
                         let _ = s.save();
                     }
                     let mut w = run.write();
@@ -209,7 +234,7 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
                     // Send the next queued message, unless the user pressed Stop.
                     if !cancelled && !app.queue.read().is_empty() {
                         let next = app.queue.write().remove(0);
-                        send_message(app, core.clone(), next);
+                        submit(app, core.clone(), next);
                     }
                     break;
                 }
@@ -520,4 +545,133 @@ pub fn rename_session(app: AppState, id: &str, title: String) {
 pub fn rename_current(app: AppState, title: String) {
     let id = app.session.read().id.clone();
     rename_session(app, &id, title);
+}
+
+/// Start (or reuse) llama-server for the configured model, streaming status lines
+/// into the UI.
+async fn start_server(
+    app: AppState,
+    core: Arc<Core>,
+    cfg: &crate::config::Config,
+) -> Result<crate::llama::server::ServerInfo, String> {
+    let mut run = app.run;
+    let mut server = app.server;
+    let Some(binary) = build::server_binary() else {
+        return Err("llama.cpp isn't built yet. Use “Build now” in the banner or Settings.".into());
+    };
+    let Some(spec) = ServerSpec::from_config(binary, cfg) else {
+        return Err("No model selected. Pick or download one on the Models page.".into());
+    };
+    let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let ensure = tokio::spawn(async move {
+        core.server
+            .ensure(&spec, move |s| {
+                let _ = stx.send(s);
+            })
+            .await
+    });
+    while let Some(s) = srx.recv().await {
+        server.set(ServerStatus::Starting(s.clone()));
+        run.write().status = Some(s);
+    }
+    match ensure.await {
+        Ok(Ok(i)) => Ok(i),
+        Ok(Err(e)) => {
+            server.set(ServerStatus::Error(e.to_string()));
+            Err(format!("Could not start llama-server: {e}"))
+        }
+        Err(e) => Err(format!("Server task failed: {e}")),
+    }
+}
+
+/// Summarize the conversation now (the `/compact` command).
+pub fn compact_now(app: AppState, core: Arc<Core>) {
+    if app.run.read().running {
+        return;
+    }
+    let mut run = app.run;
+    let mut session = app.session;
+    let mut server = app.server;
+    let mut app = app;
+    if session.read().messages.is_empty() {
+        run.write().error = Some("Nothing to compact yet.".into());
+        return;
+    }
+    let cancel = CancellationToken::new();
+    *run.write() = RunState {
+        running: true,
+        started: Some(std::time::Instant::now()),
+        status: Some("Compacting conversation".into()),
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let cfg = app.config.read().clone();
+    spawn(async move {
+        let result: Result<Option<crate::agent::compact::Compaction>, String> = async {
+            let info = start_server(app, core.clone(), &cfg).await?;
+            let model_name = model_alias(&info.model);
+            server.set(ServerStatus::Ready {
+                model: model_name.clone(),
+                n_ctx: info.n_ctx,
+            });
+            run.write().status = Some("Compacting conversation".into());
+            let snap = session.read().clone();
+            let n_ctx = info.n_ctx.unwrap_or(cfg.ctx_size as u64);
+            let before = snap
+                .last_usage
+                .map_or(0, |u| u.prompt_tokens + u.completion_tokens);
+            let system = agent::system_prompt(&snap.project, &model_name);
+            let c2 = cancel.clone();
+            tokio::spawn(async move {
+                agent::compact_messages(
+                    &info.base_url,
+                    &snap.messages,
+                    snap.compactions.last(),
+                    &system,
+                    n_ctx,
+                    before,
+                    true,
+                    &c2,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Could not compact the conversation: {e}"))
+        }
+        .await;
+        let mut w = run.write();
+        w.running = false;
+        w.status = None;
+        w.cancel = None;
+        w.started = None;
+        match result {
+            Ok(Some(c)) => {
+                drop(w);
+                let mut s = session.write();
+                s.last_usage = Some(crate::llama::client::Usage { prompt_tokens: c.tokens_after, completion_tokens: 0 });
+                s.compactions.push(c);
+                let _ = s.save();
+                drop(s);
+                app.refresh_sessions();
+            }
+            Ok(None) => w.error = Some("Nothing older to summarize yet — the conversation is already as short as it can be.".into()),
+            Err(_) if cancel.is_cancelled() => {}
+            Err(e) => w.error = Some(e),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_command;
+
+    #[test]
+    fn slash_commands() {
+        assert_eq!(match_command("/compact"), Some("/compact"));
+        assert_eq!(match_command(" /comp "), Some("/compact"));
+        assert_eq!(match_command("/c"), None, "ambiguous");
+        assert_eq!(match_command("/compact now please"), None);
+        assert_eq!(match_command("compact"), None);
+    }
 }

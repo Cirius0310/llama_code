@@ -30,6 +30,7 @@ pub fn ChatView() -> Element {
     let list = blocks::build(
         &session.messages,
         &session.tool_results,
+        &session.compactions,
         &RunView {
             running: run.running,
             running_tools: &run.running_tools,
@@ -64,6 +65,7 @@ pub fn ChatView() -> Element {
                             Block::User(t) => rsx! { UserBubble { key: "{i}", text: t } },
                             Block::Text(t) => rsx! { div { key: "{i}", class: "md", dangerous_inner_html: to_html(&t, dark) } },
                             Block::Thinking(t) => rsx! { Thinking { key: "{i}", text: t, live: false } },
+                            Block::Compacted(c) => rsx! { CompactedDivider { key: "{i}", compaction: c, dark } },
                             Block::Tools(steps) => rsx! {
                                 ToolGroup {
                                     key: "{i}",
@@ -406,6 +408,40 @@ fn TaskList(todos: Vec<Todo>) -> Element {
         div { class: "tasklist",
             div { class: "tasklist-head", span { "Tasks" } span { class: "muted", "{done} of {total}" } }
             Checklist { todos }
+        }
+    }
+}
+
+#[component]
+fn CompactedDivider(compaction: crate::agent::compact::Compaction, dark: bool) -> Element {
+    let mut open = use_signal(|| false);
+    let html = to_html(&compaction.summary, dark);
+    let k = |n: u64| {
+        if n >= 1000 {
+            format!("{:.1}k", n as f64 / 1000.0)
+        } else {
+            n.to_string()
+        }
+    };
+    let label = if compaction.manual {
+        "Conversation compacted"
+    } else {
+        "Context compacted automatically"
+    };
+    rsx! {
+        div { class: "compact-divider",
+            button { class: "compact-line", onclick: move |_| open.set(!open()),
+                span { class: "compact-rule" }
+                span { class: "compact-label",
+                    "{label}"
+                    span { class: "muted", " · ~{k(compaction.tokens_before)} → ~{k(compaction.tokens_after)} tokens" }
+                    Icon { name: if open() { "chevron-down" } else { "chevron-right" }, size: 13 }
+                }
+                span { class: "compact-rule" }
+            }
+            if open() {
+                div { class: "compact-summary md", dangerous_inner_html: "{html}" }
+            }
         }
     }
 }

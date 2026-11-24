@@ -76,6 +76,24 @@ fn user_model() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// llama-server arguments from the user's config (e.g. "-ub 128" for big models).
+fn user_extra_args() -> String {
+    let Some(cfg) = dirs::config_dir().map(|d| d.join("llama_code/config.toml")) else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(cfg) else {
+        return String::new();
+    };
+    toml::from_str::<toml::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("extra_args")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+        })
+        .unwrap_or_default()
+}
+
 fn user_data_dir() -> PathBuf {
     dirs::data_dir().unwrap().join("llama_code")
 }
@@ -167,7 +185,8 @@ impl Harness {
         std::fs::write(
             cfg.join("config.toml"),
             format!(
-                "{model_line}ctx_size = 16384\nn_gpu_layers = 99\nextra_args = \"\"\npermission_mode = \"{}\"\nmax_iterations = 20\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n",
+                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\nextra_args = {:?}\npermission_mode = \"{}\"\nmax_iterations = 20\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n",
+                user_extra_args(),
                 opts.mode,
                 project.display().to_string(),
                 opts.check_updates
@@ -947,6 +966,67 @@ fn update_llama_cpp_from_banner() {
     assert!(
         procs.contains(&format!("builds/{after}/llama-server")),
         "llama-server not running from new build:\n{procs}"
+    );
+    h.screenshot("done");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn compact_command_keeps_earlier_facts() {
+    let Some(h) = Harness::start(
+        "compact",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    h.send_prompt("Remember this secret code word for later: PELICAN-42. Reply with just OK.");
+    h.wait_idle(300);
+    h.send_prompt("Also note that the deploy target is staging-7. Reply with just OK.");
+    h.wait_idle(300);
+
+    // Typing a slash shows the command menu.
+    h.click(".cmp-input");
+    h.type_text("/comp");
+    h.wait_js("slash menu", "!!document.querySelector('.slash-menu') && document.querySelector('.slash-menu').textContent.includes('/compact')", 5);
+    h.key("Return");
+    h.wait_js(
+        "compaction divider",
+        "!!document.querySelector('.compact-divider')",
+        300,
+    );
+    h.wait_idle(60);
+    assert!(
+        h.js_bool("document.querySelectorAll('.user-bubble').length === 2"),
+        "/compact must not be sent as a message"
+    );
+
+    // The summary is shown on demand and contains the fact.
+    h.click(".compact-line");
+    h.wait_js(
+        "summary visible",
+        "!!document.querySelector('.compact-summary')",
+        5,
+    );
+    assert!(
+        h.js_bool("document.querySelector('.compact-summary').textContent.includes('PELICAN-42')"),
+        "summary should keep the secret word"
+    );
+    h.screenshot("divider");
+
+    // After compaction the model still knows it (only via the summary).
+    h.send_prompt("What was the secret code word I gave you earlier? Reply with just the word.");
+    h.wait_idle(300);
+    h.wait_js(
+        "answer from summary",
+        "[...document.querySelectorAll('.md')].pop()?.textContent.includes('PELICAN-42')",
+        10,
     );
     h.screenshot("done");
     let mut h = h;

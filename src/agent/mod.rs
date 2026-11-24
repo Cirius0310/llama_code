@@ -1,5 +1,6 @@
 //! The agent loop: stream a completion, run requested tools, feed results back.
 
+pub mod compact;
 pub mod permissions;
 
 use std::collections::{HashMap, HashSet};
@@ -12,6 +13,7 @@ use tokio::sync::oneshot;
 
 use crate::llama::client::{self, ChatMessage, ChatRequest, StreamEvent, Usage};
 use crate::tools::{self, Todo, ToolContext, ToolOutput};
+use compact::{COMPACT_AT, Compaction, TRIM_AT};
 use permissions::{Decision, PermissionMode, decide, rule_key};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +47,9 @@ pub enum AgentEvent {
     },
     Todos(Vec<Todo>),
     Usage(Usage),
+    /// The context is being summarized.
+    Compacting,
+    Compacted(Compaction),
     Error(String),
     Finished(RunResult),
 }
@@ -54,6 +59,7 @@ pub struct RunResult {
     pub messages: Vec<ChatMessage>,
     pub tool_results: HashMap<String, ToolOutput>,
     pub always_allow: HashSet<String>,
+    pub compactions: Vec<Compaction>,
     pub cancelled: bool,
 }
 
@@ -68,6 +74,49 @@ pub struct AgentRun {
     pub temperature: Option<f32>,
     pub max_iterations: u32,
     pub ctx: ToolContext,
+    /// Context window of the loaded model, in tokens.
+    pub n_ctx: u64,
+    /// Earlier compactions (the last one defines what is sent to the model).
+    pub compactions: Vec<Compaction>,
+    /// Tokens used by the previous request (prompt + completion), if known.
+    pub last_tokens: u64,
+}
+
+/// Summarize everything before a new split point. `Ok(None)` if nothing can be dropped.
+pub async fn compact_messages(
+    base_url: &str,
+    messages: &[ChatMessage],
+    previous: Option<&Compaction>,
+    system_prompt: &str,
+    n_ctx: u64,
+    tokens_before: u64,
+    manual: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<Option<Compaction>> {
+    let start = previous.map(|c| c.at).unwrap_or(0);
+    // Keep roughly a quarter of the window verbatim.
+    let keep_chars = (n_ctx as f64 * 0.25 * compact::CHARS_PER_TOKEN) as usize;
+    let Some(at) = compact::split_point(messages, start, keep_chars) else {
+        return Ok(None);
+    };
+    let summary = compact::summarize(
+        base_url,
+        &messages[start..at],
+        previous.map(|c| c.summary.as_str()),
+        n_ctx,
+        cancel,
+    )
+    .await?;
+    let mut c = Compaction {
+        at,
+        summary,
+        tokens_before,
+        tokens_after: 0,
+        manual,
+    };
+    let sys = compact::system_with_summary(system_prompt, Some(&c));
+    c.tokens_after = compact::estimate_tokens(sys.len() + compact::messages_chars(&messages[at..]));
+    Ok(Some(c))
 }
 
 /// Build the system prompt with environment info and project instructions.
@@ -113,11 +162,36 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let cancel = run.ctx.cancel.clone();
     let tool_defs = tools::definitions();
     let mut cancelled = false;
+    let n_ctx = run.n_ctx.max(2048) as f64;
+    // Estimated size of the next request, in tokens.
+    let mut est = run.last_tokens.max(compact::estimate_tokens(
+        run.system_prompt.len()
+            + compact::messages_chars(
+                &run.messages[run
+                    .compactions
+                    .last()
+                    .map_or(0, |c| c.at)
+                    .min(run.messages.len())..],
+            ),
+    ));
+    let mut overflow_retried = false;
 
     'outer: for iteration in 0..run.max_iterations {
-        let mut all = Vec::with_capacity(run.messages.len() + 1);
-        all.push(ChatMessage::system(&run.system_prompt));
-        all.extend(run.messages.iter().cloned());
+        if est as f64 > COMPACT_AT * n_ctx {
+            compact_in_run(&mut run, &events, &mut est, &cancel).await;
+            if cancel.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+        }
+        let current = run.compactions.last();
+        let start = current.map_or(0, |c| c.at);
+        let trim = est as f64 > TRIM_AT * n_ctx;
+        let mut all = vec![ChatMessage::system(compact::system_with_summary(
+            &run.system_prompt,
+            current,
+        ))];
+        all.extend(compact::build_context(&run.messages, start, trim));
 
         let ev = events.clone();
         let result = client::stream_chat(
@@ -140,6 +214,17 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
 
         let (msg, usage, finish) = match result {
             Ok(r) => r,
+            Err(e)
+                if !cancel.is_cancelled()
+                    && !overflow_retried
+                    && compact::is_context_error(&e.to_string()) =>
+            {
+                // The estimate was off; compact now and retry this step once.
+                overflow_retried = true;
+                est = (n_ctx as u64).max(est);
+                compact_in_run(&mut run, &events, &mut est, &cancel).await;
+                continue;
+            }
             Err(e) => {
                 if cancel.is_cancelled() {
                     cancelled = true;
@@ -149,8 +234,15 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                 break;
             }
         };
-        if let Some(u) = usage {
-            let _ = events.send(AgentEvent::Usage(u));
+        overflow_retried = false;
+        match usage {
+            Some(u) => {
+                est = u.prompt_tokens + u.completion_tokens;
+                let _ = events.send(AgentEvent::Usage(u));
+            }
+            None => {
+                est += compact::estimate_tokens(compact::messages_chars(std::slice::from_ref(&msg)))
+            }
         }
         let calls = msg.tool_calls.clone().unwrap_or_default();
         run.messages.push(msg.clone());
@@ -246,6 +338,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                 let _ = events.send(AgentEvent::Todos(run.ctx.todos.lock().unwrap().clone()));
             }
             let m = ChatMessage::tool(&call.id, &output.content);
+            est += compact::estimate_tokens(output.content.len() + 16);
             run.messages.push(m.clone());
             run.tool_results.insert(call.id.clone(), output.clone());
             let _ = events.send(AgentEvent::ToolResult {
@@ -267,6 +360,293 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
         messages: run.messages,
         tool_results: run.tool_results,
         always_allow: run.always_allow,
+        compactions: run.compactions,
         cancelled: cancelled || cancel.is_cancelled(),
     }));
+}
+
+/// Compact during a run, reporting progress through `events`.
+async fn compact_in_run(
+    run: &mut AgentRun,
+    events: &UnboundedSender<AgentEvent>,
+    est: &mut u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    let _ = events.send(AgentEvent::Compacting);
+    let res = compact_messages(
+        &run.base_url,
+        &run.messages,
+        run.compactions.last(),
+        &run.system_prompt,
+        run.n_ctx,
+        *est,
+        false,
+        cancel,
+    )
+    .await;
+    match res {
+        Ok(Some(c)) => {
+            *est = c.tokens_after;
+            run.compactions.push(c.clone());
+            let _ = events.send(AgentEvent::Compacted(c));
+        }
+        Ok(None) => {
+            // Nothing older to drop; trimming old tool output is all we can do.
+            let _ = events.send(AgentEvent::Error(
+                "The context is nearly full and there is nothing older to summarize. Consider starting a new session.".into(),
+            ));
+        }
+        Err(e) if !cancel.is_cancelled() => {
+            let _ = events.send(AgentEvent::Error(format!(
+                "Could not compact the conversation: {e}"
+            )));
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    enum Reply {
+        Text(&'static str, u64),
+        Error(&'static str),
+    }
+
+    /// A fake llama-server: records request bodies, answers via `script(request, index)`.
+    async fn mock_server(script: fn(&Value, usize) -> Reply) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 65536];
+                    let body_start;
+                    loop {
+                        let n = s.read(&mut tmp).await.unwrap();
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            body_start = i + 4;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..body_start]).to_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < body_start + len {
+                        let n = s.read(&mut tmp).await.unwrap();
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req: Value =
+                        serde_json::from_slice(&buf[body_start..body_start + len]).unwrap();
+                    let idx = {
+                        let mut v = seen.lock().unwrap();
+                        v.push(req.clone());
+                        v.len() - 1
+                    };
+                    let resp = match script(&req, idx) {
+                        Reply::Error(msg) => {
+                            let body = json!({"error": {"code": 400, "message": msg}}).to_string();
+                            format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        Reply::Text(text, prompt_tokens) => {
+                            let c1 = json!({"choices":[{"delta":{"content": text}}]});
+                            let c2 = json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
+                            let c3 = json!({"choices":[],"usage":{"prompt_tokens": prompt_tokens, "completion_tokens": 10}});
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n"
+                            )
+                        }
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn is_summary_request(req: &Value) -> bool {
+        req.get("tools").is_none()
+    }
+
+    fn agent(
+        base_url: String,
+        messages: Vec<ChatMessage>,
+        n_ctx: u64,
+    ) -> (AgentRun, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let run = AgentRun {
+            base_url,
+            system_prompt: "SYSTEM".into(),
+            messages,
+            tool_results: HashMap::new(),
+            always_allow: HashSet::new(),
+            mode: Arc::new(Mutex::new(PermissionMode::Bypass)),
+            temperature: None,
+            max_iterations: 5,
+            ctx: ToolContext::new(dir.path().to_path_buf()),
+            n_ctx,
+            compactions: Vec::new(),
+            last_tokens: 0,
+        };
+        (run, dir)
+    }
+
+    async fn run_collect(run: AgentRun) -> (RunResult, Vec<String>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(super::run(run, tx));
+        let mut notes = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::Error(e) => notes.push(format!("error: {e}")),
+                AgentEvent::Compacting => notes.push("compacting".into()),
+                AgentEvent::Compacted(_) => notes.push("compacted".into()),
+                AgentEvent::Finished(r) => return (r, notes),
+                _ => {}
+            }
+        }
+        panic!("agent ended without Finished");
+    }
+
+    fn sent_text(req: &Value) -> String {
+        req["messages"].to_string()
+    }
+
+    fn long_history() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::user("task one: refactor the parser"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(format!("OLD-DETAIL {}", "p".repeat(20_000))),
+                ..Default::default()
+            },
+            ChatMessage::user("task two: now add tests"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn compacts_before_request_when_context_is_nearly_full() {
+        let (url, seen) = mock_server(|req, _| {
+            if is_summary_request(req) {
+                Reply::Text(
+                    "## Goal\nRefactor the parser (task one) and then add tests. SUMMARY-MARKER",
+                    900,
+                )
+            } else {
+                Reply::Text("Tests added.", 500)
+            }
+        })
+        .await;
+        // ~20k chars of history ≈ 6k tokens > 80% of a 4k window.
+        let (run, _d) = agent(url, long_history(), 4000);
+        let (res, notes) = run_collect(run).await;
+        assert_eq!(notes, vec!["compacting", "compacted"]);
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert!(is_summary_request(&reqs[0]));
+        assert!(
+            sent_text(&reqs[0]).contains("task one"),
+            "summarizer sees the old turns"
+        );
+        let next = sent_text(&reqs[1]);
+        assert!(
+            next.contains("SUMMARY-MARKER"),
+            "summary is in the system prompt"
+        );
+        assert!(!next.contains("OLD-DETAIL"), "old turns are no longer sent");
+        assert!(next.contains("task two"), "latest turn kept verbatim");
+        assert_eq!(res.compactions.len(), 1);
+        assert_eq!(res.compactions[0].at, 2);
+        assert_eq!(res.messages.len(), 4, "full history is kept for display");
+    }
+
+    #[tokio::test]
+    async fn retries_after_context_overflow_error() {
+        let (url, seen) = mock_server(|req, idx| {
+            if is_summary_request(req) {
+                Reply::Text("## Goal\nEarlier work summarized here. SUMMARY-MARKER", 300)
+            } else if idx == 0 {
+                Reply::Error("the request exceeds the available context size, try increasing it")
+            } else {
+                Reply::Text("Done after compaction.", 300)
+            }
+        })
+        .await;
+        // Large window: no proactive compaction, the server error triggers it.
+        let (run, _d) = agent(url, long_history(), 200_000);
+        let (res, notes) = run_collect(run).await;
+        assert_eq!(
+            notes,
+            vec!["compacting", "compacted"],
+            "no error surfaced to the user"
+        );
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            !is_summary_request(&reqs[0])
+                && is_summary_request(&reqs[1])
+                && !is_summary_request(&reqs[2])
+        );
+        assert!(sent_text(&reqs[2]).contains("SUMMARY-MARKER"));
+        assert_eq!(
+            res.messages.last().unwrap().content.as_deref(),
+            Some("Done after compaction.")
+        );
+    }
+
+    #[tokio::test]
+    async fn trims_old_tool_output_between_thresholds() {
+        let (url, seen) = mock_server(|_, _| Reply::Text("ok", 100)).await;
+        let mut history = vec![ChatMessage::user("investigate")];
+        for i in 0..8 {
+            history.push(ChatMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![crate::llama::client::ToolCall {
+                    id: format!("c{i}"),
+                    kind: "function".into(),
+                    function: crate::llama::client::FunctionCall {
+                        name: "Read".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+                ..Default::default()
+            });
+            history.push(ChatMessage::tool(
+                format!("c{i}"),
+                format!("OUT{i} {}", "q".repeat(3000)),
+            ));
+        }
+        // ~24.5k chars ≈ 7.7k tokens: above 60% but below 80% of 11k.
+        let (run, _d) = agent(url, history, 11_000);
+        let (_res, notes) = run_collect(run).await;
+        assert!(notes.is_empty(), "no compaction expected: {notes:?}");
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        let msgs = reqs[0]["messages"].as_array().unwrap();
+        let tools: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools.len(), 8);
+        assert!(tools[0].contains("shortened") && tools[1].contains("shortened"));
+        assert!(!tools[7].contains("shortened") && tools[7].len() > 3000);
+    }
 }

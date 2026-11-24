@@ -204,6 +204,9 @@ async fn run_headless(
     });
     let mode = PermissionMode::from_key(mode);
     let run = AgentRun {
+        n_ctx: info.n_ctx.unwrap_or(cfg.ctx_size as u64),
+        compactions: Vec::new(),
+        last_tokens: 0,
         base_url: info.base_url,
         system_prompt: agent::system_prompt(&project, &model_alias(&spec.model)),
         messages: vec![ChatMessage::user(prompt)],
@@ -280,6 +283,11 @@ async fn run_headless(
                 }
                 break;
             }
+            AgentEvent::Compacting => eprintln!("[compacting conversation]"),
+            AgentEvent::Compacted(c) => eprintln!(
+                "[compacted: kept messages from #{}, ~{} -> ~{} tokens]\n--- summary ---\n{}\n---",
+                c.at, c.tokens_before, c.tokens_after, c.summary
+            ),
             AgentEvent::ToolStart { .. }
             | AgentEvent::ToolCallStreaming(_)
             | AgentEvent::Todos(_) => {}

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::agent::compact::Compaction;
 use crate::llama::client::{ChatMessage, ToolCall};
 use crate::tools::{self, Display, ToolOutput};
 
@@ -114,6 +115,8 @@ pub enum Block {
     Thinking(String),
     Text(String),
     Tools(Vec<Step>),
+    /// Earlier messages were summarized at this point.
+    Compacted(Compaction),
 }
 
 pub struct RunView<'a> {
@@ -125,10 +128,14 @@ pub struct RunView<'a> {
 pub fn build(
     messages: &[ChatMessage],
     results: &HashMap<String, ToolOutput>,
+    compactions: &[Compaction],
     run: &RunView,
 ) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
+        for c in compactions.iter().filter(|c| c.at == i) {
+            blocks.push(Block::Compacted(c.clone()));
+        }
         match m.role.as_str() {
             "user" => blocks.push(Block::User(m.content.clone().unwrap_or_default())),
             "assistant" => {
@@ -169,6 +176,9 @@ pub fn build(
             }
             _ => {}
         }
+    }
+    for c in compactions.iter().filter(|c| c.at >= messages.len()) {
+        blocks.push(Block::Compacted(c.clone()));
     }
     blocks
 }
@@ -307,9 +317,31 @@ mod tests {
         results.insert("a".to_string(), ToolOutput::ok("1\tx"));
         results.insert("b".to_string(), ToolOutput::ok("Edited"));
         let running: HashSet<String> = ["c".to_string()].into();
+        let comp = Compaction {
+            at: 4,
+            summary: "s".into(),
+            tokens_before: 9,
+            tokens_after: 1,
+            manual: false,
+        };
+        let with_divider = build(
+            &msgs,
+            &results,
+            std::slice::from_ref(&comp),
+            &RunView {
+                running: false,
+                running_tools: &HashSet::new(),
+                pending: None,
+            },
+        );
+        assert!(
+            matches!(&with_divider[2], Block::Compacted(c) if c.at == 4),
+            "divider before message 4"
+        );
         let blocks = build(
             &msgs,
             &results,
+            &[],
             &RunView {
                 running: true,
                 running_tools: &running,
