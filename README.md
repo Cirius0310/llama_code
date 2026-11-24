@@ -28,6 +28,13 @@ set of coding tools to work on a project folder — all on your machine.
   model and replaced in the prompt, keeping the latest turns verbatim. The full history stays
   visible with a "Context compacted" divider. `/compact` (or the context ring menu) compacts
   on demand; `/clear` starts a new session.
+- **Per-model settings**: sampling (temperature, top-p/k, min-p, penalties, max output tokens —
+  no cap by default), reasoning effort for chat templates that support it (picked from the
+  model menu, like Claude's), context size, GPU layers and llama-server arguments. Vendor
+  presets for known families; empty fields fall back to the defaults stored in the GGUF.
+- **Image input** for models with a vision projector (`mmproj`): attach with the `+` menu,
+  paste, or drag and drop. "Add vision" on the Models page (or `download <repo> --mmproj`)
+  fetches the projector.
 - **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session
   "always allow" rules (per tool, or per program for Bash).
 - **Sessions** persisted as JSON and reloadable.
@@ -53,6 +60,8 @@ llama_code search "qwen coder"                      # search Hugging Face GGUF r
 llama_code download unsloth/Qwen3-4B-Instruct-2507-GGUF                 # list quants
 llama_code download unsloth/Qwen3-4B-Instruct-2507-GGUF --quant Q4_K_M --select
 llama_code models                                   # local GGUF models
+llama_code info                                     # effort levels, sampling defaults, vision of a model
+llama_code run "what's in this?" --image shot.png --effort low
 llama_code run "fix the failing test" --cwd ./proj --mode ask   # headless agent
 ```
 

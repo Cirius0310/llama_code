@@ -51,12 +51,22 @@ fn LocalModels() -> Element {
                         let key = m.path.to_string_lossy().to_string();
                         let key2 = key.clone();
                         let deletable = m.source == "llama_code";
+                        let has_vision = download::find_mmproj(&m.path).is_some();
+                        let repo = hf::repo_for_model(&m.path);
                         let confirming = confirm.read().as_deref() == Some(key.as_str());
                         rsx! {
                             div { key: "{key}", class: if active { "row active" } else { "row" },
                                 div { class: "row-main",
                                     div { class: "row-title", "{m.name}" }
                                     div { class: "row-sub", "{human_size(m.size)} · {m.source} · {m.path.display()}" }
+                                }
+                                if has_vision {
+                                    span { class: "badge subtle", title: "Has a vision projector: can read images", "Vision" }
+                                } else if let Some(r) = repo {
+                                    button { class: "btn small", title: "Download the vision projector (mmproj) from {r}",
+                                        onclick: move |_| actions::start_mmproj_download(app, r.clone()),
+                                        "Add vision"
+                                    }
                                 }
                                 if active {
                                     span { class: "badge", "Active" }

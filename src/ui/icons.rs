@@ -39,6 +39,9 @@ fn path_for(name: &str) -> &'static str {
             r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>"#
         }
         "arrow-up" => r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#,
+        "image" => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-9 9"/>"#
+        }
         "copy" => {
             r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#
         }

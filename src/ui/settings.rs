@@ -1,29 +1,362 @@
-//! Settings page: llama.cpp build, server parameters, agent options.
+//! Settings dialog (modal), laid out like the Claude desktop settings:
+//! search + section list on the left, rows of title / description / control on the right.
 
 use dioxus::prelude::*;
 
 use super::actions;
-use super::state::{ServerStatus, use_app, use_core};
+use super::composer::effort_label;
+use super::icons::Icon;
+use super::state::{AppState, ServerStatus, View, use_app, use_core};
 use crate::agent::permissions::PermissionMode;
+use crate::config::{Sampling, model_key, recommended_sampling};
 use crate::llama::build::{self, short};
+use crate::models::download::find_mmproj;
+use crate::models::gguf;
+
+pub const SECTIONS: &[(&str, &str, &str)] = &[
+    ("general", "General", "settings"),
+    ("model", "Model", "box"),
+    ("sampling", "Sampling", "list"),
+    ("llama", "llama.cpp", "server"),
+];
+
+pub fn open(app: AppState, section: &'static str) {
+    let mut s = app.settings;
+    s.set(Some(section));
+}
 
 #[component]
-pub fn SettingsView() -> Element {
+pub fn SettingsDialog() -> Element {
+    let app = use_app();
+    let mut settings = app.settings;
+    let Some(section) = *settings.read() else {
+        return rsx! {};
+    };
+    let mut query = use_signal(String::new);
+    let q = query.read().trim().to_lowercase();
+    let searching = !q.is_empty();
     rsx! {
-        div { class: "page",
-            div { class: "page-inner",
-                h1 { "Settings" }
-                LlamaSection {}
-                ServerSection {}
-                AgentSection {}
+        div { class: "modal-backdrop", onclick: move |_| settings.set(None),
+            div { class: "modal settings-modal", onclick: move |e: MouseEvent| e.stop_propagation(),
+                onkeydown: move |e: KeyboardEvent| if e.key() == Key::Escape { settings.set(None) },
+                div { class: "modal-head",
+                    span { class: "modal-title", "Settings" }
+                    button { class: "tb-btn small", title: "Close", onclick: move |_| settings.set(None), Icon { name: "close", size: 18 } }
+                }
+                div { class: "modal-body",
+                    nav { class: "settings-nav",
+                        div { class: "settings-search",
+                            Icon { name: "search", size: 16 }
+                            input { placeholder: "Search", id: "settings-search",
+                                oninput: move |e| query.set(e.value()) }
+                        }
+                        for (key, label, icon) in SECTIONS.iter().copied() {
+                            button { key: "{key}",
+                                class: if !searching && section == key { "settings-nav-item active" } else { "settings-nav-item" },
+                                onclick: move |_| { query.set(String::new()); super::widgets::set_input_value("settings-search", ""); settings.set(Some(key)); },
+                                Icon { name: icon, size: 17 }
+                                span { "{label}" }
+                            }
+                        }
+                    }
+                    div { class: "settings-content",
+                        if searching || section == "general" { GeneralSection { q: q.clone() } }
+                        if searching || section == "model" { ModelSection { q: q.clone() } }
+                        if searching || section == "sampling" { SamplingSection { q: q.clone() } }
+                        if searching || section == "llama" { LlamaSection { q: q.clone() } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn matches(q: &str, title: &str, desc: &str) -> bool {
+    q.is_empty() || title.to_lowercase().contains(q) || desc.to_lowercase().contains(q)
+}
+
+/// One settings row: title + description on the left, control on the right.
+#[component]
+fn Row(title: String, #[props(default)] desc: String, q: String, children: Element) -> Element {
+    if !matches(&q, &title, &desc) {
+        return rsx! {};
+    }
+    rsx! {
+        div { class: "set-row",
+            div { class: "set-text",
+                div { class: "set-title", "{title}" }
+                if !desc.is_empty() { div { class: "set-desc", "{desc}" } }
+            }
+            div { class: "set-control", {children} }
+        }
+    }
+}
+
+#[component]
+fn Heading(title: String, q: String) -> Element {
+    if !q.is_empty() {
+        return rsx! {};
+    }
+    rsx! { h2 { class: "set-heading", "{title}" } }
+}
+
+#[component]
+pub fn Toggle(on: bool, onchange: EventHandler<bool>, #[props(default)] id: String) -> Element {
+    rsx! {
+        button { class: if on { "toggle on" } else { "toggle" }, id: "{id}", role: "switch",
+            "aria-checked": "{on}",
+            onclick: move |_| onchange.call(!on),
+            span { class: "toggle-knob" }
+        }
+    }
+}
+
+#[component]
+fn GeneralSection(q: String) -> Element {
+    let app = use_app();
+    let core = use_core();
+    let mut config = app.config;
+    let cfg = config.read().clone();
+    rsx! {
+        Heading { title: "General", q: q.clone() }
+        Row { title: "Theme", desc: "Colors of the app.", q: q.clone(),
+            div { class: "segmented",
+                for (key, label) in [("dark", "Dark"), ("light", "Light")] {
+                    button { key: "{key}", class: if cfg.theme == key { "on" } else { "" },
+                        onclick: move |_| { config.write().theme = key.into(); app.save_config(); },
+                        "{label}"
+                    }
+                }
+            }
+        }
+        Row { title: "Default permission mode", desc: "What the agent may do without asking. Also in the menu under the input.", q: q.clone(),
+            div { class: "segmented",
+                for m in PermissionMode::ALL {
+                    {
+                        let core = core.clone();
+                        rsx! {
+                            button { key: "{m.key()}", class: if m == cfg.permission_mode { "on" } else { "" },
+                                onclick: move |_| {
+                                    *core.mode.lock().unwrap() = m;
+                                    config.write().permission_mode = m;
+                                    app.save_config();
+                                },
+                                "{m.label().split_whitespace().next().unwrap_or(\"\")}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Row { title: "Max tool steps per message", desc: "The agent stops after this many model calls in one turn.", q: q.clone(),
+            input { class: "input set-input", r#type: "number", value: "{cfg.max_iterations}",
+                onchange: move |e| { if let Ok(v) = e.value().parse() { config.write().max_iterations = v; app.save_config(); } } }
+        }
+        Row { title: "Check for llama.cpp updates on launch", desc: "Shows a banner when a newer llama.cpp commit is available.", q: q.clone(),
+            Toggle { on: cfg.check_updates_on_launch, onchange: move |v| { config.write().check_updates_on_launch = v; app.save_config(); } }
+        }
+    }
+}
+
+/// Parse an optional number from a text field ("" = unset).
+fn opt<T: std::str::FromStr>(s: &str) -> Option<T> {
+    let s = s.trim();
+    if s.is_empty() { None } else { s.parse().ok() }
+}
+
+fn fmt<T: ToString>(v: Option<T>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}
+
+#[component]
+fn ModelSection(q: String) -> Element {
+    let app = use_app();
+    let core = use_core();
+    let mut config = app.config;
+    let mut view = app.view;
+    let mut settings = app.settings;
+    let mut server = app.server;
+    let cfg = config.read().clone();
+    let Some(model) = cfg.model_path.clone() else {
+        return rsx! {
+            Heading { title: "Model", q: q.clone() }
+            Row { title: "No model selected", desc: "Download or choose one first.", q: q.clone(),
+                button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Open Models" }
+            }
+        };
+    };
+    let name = model_key(&model);
+    let ms = cfg.model_settings();
+    let mmproj = find_mmproj(&model);
+    let vision_desc = match &mmproj {
+        Some(p) => format!("Loads {} so the model can read images.", p.file_name().unwrap().to_string_lossy()),
+        None => "No vision projector (mmproj) next to this model. Add one on the Models page to enable image input.".into(),
+    };
+    let restart = move |_| {
+        let core = core.clone();
+        spawn(async move {
+            let _ = tokio::spawn(async move { core.server.stop().await }).await;
+            server.set(ServerStatus::Stopped);
+        });
+    };
+    let upd = move |f: Box<dyn FnOnce(&mut crate::config::ModelSettings)>| {
+        if let Some(ms) = config.write().model_settings_mut() {
+            f(ms);
+        }
+        app.save_config();
+    };
+    let mut upd1 = upd;
+    let mut upd2 = upd;
+    let mut upd3 = upd;
+    let mut upd4 = upd;
+    let mut upd5 = upd;
+    rsx! {
+        Heading { title: "Model", q: q.clone() }
+        Row { title: "{name}", desc: "{model.display()}", q: q.clone(),
+            button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Change…" }
+        }
+        Row { title: "Context size", desc: "Tokens the model can see at once (-c). Empty uses the default of {cfg.ctx_size}.", q: q.clone(),
+            input { class: "input set-input", r#type: "number", value: "{fmt(ms.ctx_size)}", placeholder: "{cfg.ctx_size}",
+                onchange: move |e| { let v = opt(&e.value()); upd1(Box::new(move |m| m.ctx_size = v)); } }
+        }
+        Row { title: "GPU layers", desc: "-ngl. -1 lets llama.cpp fit the model to free VRAM.", q: q.clone(),
+            input { class: "input set-input", r#type: "number", value: "{fmt(ms.n_gpu_layers)}", placeholder: "{cfg.n_gpu_layers}",
+                onchange: move |e| { let v = opt(&e.value()); upd2(Box::new(move |m| m.n_gpu_layers = v)); } }
+        }
+        Row { title: "Extra llama-server arguments", desc: "Appended to the command line, e.g. -ub 128 or --n-cpu-moe 20.", q: q.clone(),
+            input { class: "input set-input wide mono", value: "{ms.extra_args.clone().unwrap_or_else(|| cfg.extra_args.clone())}",
+                onchange: move |e| { let v = e.value(); upd3(Box::new(move |m| m.extra_args = Some(v))); } }
+        }
+        Row { title: "Image input", desc: "{vision_desc}", q: q.clone(),
+            Toggle { on: ms.vision && mmproj.is_some(), id: "vision-toggle",
+                onchange: move |v| upd4(Box::new(move |m| m.vision = v)) }
+        }
+        Row { title: "Keep vision projector on CPU", desc: "Leaves its VRAM to the model. Image reading gets slower.", q: q.clone(),
+            Toggle { on: ms.mmproj_on_cpu, onchange: move |v| upd5(Box::new(move |m| m.mmproj_on_cpu = v)) }
+        }
+        Row { title: "Restart llama-server", desc: "Server settings apply the next time it starts.", q: q.clone(),
+            button { class: "btn", onclick: restart, "Restart" }
+        }
+    }
+}
+
+#[component]
+fn SamplingSection(q: String) -> Element {
+    let app = use_app();
+    let mut config = app.config;
+    let cfg = config.read().clone();
+    let Some(model) = cfg.model_path.clone() else {
+        return rsx! { Heading { title: "Sampling", q: q.clone() } };
+    };
+    let name = model_key(&model);
+    let s = cfg.model_settings().sampling;
+    let m2 = model.clone();
+    let info = use_resource(move || {
+        let p = m2.clone();
+        async move {
+            tokio::task::spawn_blocking(move || gguf::cached_info(&p))
+                .await
+                .ok()
+                .flatten()
+        }
+    });
+    let info = info.read().clone().flatten();
+    let file_defaults = info
+        .as_ref()
+        .map(|i| i.sampling.clone())
+        .unwrap_or_default();
+    let effort_levels = info
+        .as_ref()
+        .map(|i| i.effort_levels.clone())
+        .unwrap_or_default();
+    let default_effort = info.as_ref().and_then(|i| i.default_effort.clone());
+    let current_effort = cfg.model_settings().effort;
+    let recommended = recommended_sampling(&name);
+    let ph = |v: Option<String>| {
+        v.map(|x| format!("model default ({x})"))
+            .unwrap_or_else(|| "model default".into())
+    };
+    let set = move |f: Box<dyn FnOnce(&mut Sampling)>| {
+        if let Some(ms) = config.write().model_settings_mut() {
+            f(&mut ms.sampling);
+        }
+        app.save_config();
+    };
+    let (mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7, mut s8, mut s9) =
+        (set, set, set, set, set, set, set, set, set);
+    let rec = recommended.clone();
+    rsx! {
+        Heading { title: "Sampling", q: q.clone() }
+        if q.is_empty() {
+            p { class: "set-note", "For {name}. Empty fields use the model's own defaults." }
+        }
+        Row { title: "Temperature", desc: "Randomness. Higher is more varied, lower more focused.", q: q.clone(),
+            input { class: "input set-input", id: "s-temperature", r#type: "number", step: "0.05", value: "{fmt(s.temperature)}",
+                placeholder: "{ph(file_defaults.temperature.map(|v| v.to_string()))}",
+                onchange: move |e| { let v = opt(&e.value()); s1(Box::new(move |s| s.temperature = v)); } }
+        }
+        Row { title: "Top P", desc: "Keep the most likely tokens up to this total probability. 1 disables it.", q: q.clone(),
+            input { class: "input set-input", id: "s-top_p", r#type: "number", step: "0.05", value: "{fmt(s.top_p)}",
+                placeholder: "{ph(file_defaults.top_p.map(|v| v.to_string()))}",
+                onchange: move |e| { let v = opt(&e.value()); s2(Box::new(move |s| s.top_p = v)); } }
+        }
+        Row { title: "Top K", desc: "Only consider the K most likely tokens. 0 disables it.", q: q.clone(),
+            input { class: "input set-input", id: "s-top_k", r#type: "number", value: "{fmt(s.top_k)}",
+                placeholder: "{ph(file_defaults.top_k.map(|v| v.to_string()))}",
+                onchange: move |e| { let v = opt(&e.value()); s3(Box::new(move |s| s.top_k = v)); } }
+        }
+        Row { title: "Min P", desc: "Drop tokens less likely than this fraction of the top token. 0 disables it.", q: q.clone(),
+            input { class: "input set-input", id: "s-min_p", r#type: "number", step: "0.01", value: "{fmt(s.min_p)}",
+                placeholder: "{ph(file_defaults.min_p.map(|v| v.to_string()))}",
+                onchange: move |e| { let v = opt(&e.value()); s4(Box::new(move |s| s.min_p = v)); } }
+        }
+        Row { title: "Repeat penalty", desc: "Discourage repeating recent tokens. 1 disables it.", q: q.clone(),
+            input { class: "input set-input", id: "s-repeat_penalty", r#type: "number", step: "0.01", value: "{fmt(s.repeat_penalty)}",
+                placeholder: "{ph(file_defaults.repeat_penalty.map(|v| v.to_string()))}",
+                onchange: move |e| { let v = opt(&e.value()); s5(Box::new(move |s| s.repeat_penalty = v)); } }
+        }
+        Row { title: "Presence penalty", desc: "Encourage new topics. 0 disables it.", q: q.clone(),
+            input { class: "input set-input", id: "s-presence_penalty", r#type: "number", step: "0.1", value: "{fmt(s.presence_penalty)}",
+                placeholder: "model default",
+                onchange: move |e| { let v = opt(&e.value()); s6(Box::new(move |s| s.presence_penalty = v)); } }
+        }
+        Row { title: "Max output tokens", desc: "Longest single response. Empty means no limit.", q: q.clone(),
+            input { class: "input set-input", id: "s-max_tokens", r#type: "number", value: "{fmt(s.max_tokens)}", placeholder: "No limit",
+                onchange: move |e| { let v = opt(&e.value()); s7(Box::new(move |s| s.max_tokens = v)); } }
+        }
+        if !effort_levels.is_empty() {
+            Row { title: "Reasoning effort", desc: "How long the model thinks before answering. Also in the model menu.", q: q.clone(),
+                div { class: "segmented",
+                    for l in effort_levels.into_iter() {
+                        {
+                            let on = current_effort.as_deref().or(default_effort.as_deref()) == Some(l.as_str());
+                            let level = l.clone();
+                            rsx! {
+                                button { key: "{l}", class: if on { "on" } else { "" },
+                                    onclick: move |_| actions::set_effort(app, Some(level.clone())),
+                                    "{effort_label(&l)}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Row { title: "Presets", desc: if recommended.is_some() { "Recommended values come from the model's vendor." } else { "No recommended values are known for this model." }, q: q.clone(),
+            div { class: "set-buttons",
+                if let Some(r) = rec {
+                    button { class: "btn", onclick: move |_| { let r = r.clone(); s8(Box::new(move |s| { let keep = s.max_tokens; *s = r; s.max_tokens = keep; })) }, "Use recommended" }
+                }
+                button { class: "btn", onclick: move |_| s9(Box::new(|s| *s = Sampling::default())), "Reset to model defaults" }
             }
         }
     }
 }
 
 #[component]
-fn LlamaSection() -> Element {
+fn LlamaSection(q: String) -> Element {
     let app = use_app();
+    let core = use_core();
     let b = app.build.read().clone();
     let backend = use_hook(|| build::detect_backend().label());
     let mut build_sig = app.build;
@@ -49,45 +382,8 @@ fn LlamaSection() -> Element {
         .cloned()
         .collect::<Vec<_>>()
         .join("\n");
-    rsx! {
-        section { class: "card",
-            div { class: "card-head", h2 { "llama.cpp" } }
-            div { class: "kv",
-                span { "Installed" } code { "{installed}" }
-                span { "Latest on master" } code { "{remote}" }
-                span { "Backend" } span { "{backend}" }
-            }
-            div { class: "actions",
-                button { class: "btn", disabled: b.checking, onclick: move |_| actions::check_updates(app),
-                    if b.checking { "Checking…" } else { "Check for updates" }
-                }
-                button { class: "btn primary", disabled: b.building, onclick: move |_| actions::start_build(app),
-                    if b.building { "Building…" } else if up_to_date { "Rebuild" } else { "Build latest" }
-                }
-                button { class: "btn ghost", onclick: move |_| { let v = !build_sig.read().show_log; build_sig.write().show_log = v; },
-                    if b.show_log { "Hide log" } else { "Show log" }
-                }
-            }
-            if let Some(e) = &b.error { div { class: "error-text", "{e}" } }
-            if b.show_log {
-                div { class: "log", pre { "{log_tail}" } }
-            }
-        }
-    }
-}
-
-#[component]
-fn ServerSection() -> Element {
-    let app = use_app();
-    let core = use_core();
-    let mut config = app.config;
-    let cfg = config.read().clone();
-    let mut server = app.server;
     let mut logs = use_signal(Vec::<String>::new);
-    let mut saved = use_signal(|| false);
-    let core_stop = core.clone();
-    let core_logs = core.clone();
-    let status = match &*server.read() {
+    let status = match &*app.server.read() {
         ServerStatus::Stopped => "Stopped (starts with the next message)".to_string(),
         ServerStatus::Starting(s) => format!("Starting: {s}"),
         ServerStatus::Ready { model, n_ctx } => format!(
@@ -96,114 +392,38 @@ fn ServerSection() -> Element {
         ),
         ServerStatus::Error(e) => format!("Error: {e}"),
     };
-    let temp = cfg.temperature.map(|t| t.to_string()).unwrap_or_default();
     rsx! {
-        section { class: "card",
-            div { class: "card-head", h2 { "Server" } }
-            p { class: "muted", "{status}" }
-            div { class: "form",
-                label { "Context size (tokens)"
-                    input { class: "input", r#type: "number", value: "{cfg.ctx_size}",
-                        onchange: move |e| { if let Ok(v) = e.value().parse() { config.write().ctx_size = v; saved.set(false); } } }
-                }
-                label { "GPU layers (-ngl, -1 = auto-fit to VRAM)"
-                    input { class: "input", r#type: "number", value: "{cfg.n_gpu_layers}",
-                        onchange: move |e| { if let Ok(v) = e.value().parse() { config.write().n_gpu_layers = v; saved.set(false); } } }
-                }
-                label { "Temperature (blank = model default)"
-                    input { class: "input", value: "{temp}",
-                        onchange: move |e| { config.write().temperature = e.value().trim().parse().ok(); saved.set(false); } }
-                }
-                label { class: "wide", "Extra llama-server arguments"
-                    input { class: "input mono", value: "{cfg.extra_args}", placeholder: "e.g. --n-cpu-moe 20 -fa on",
-                        onchange: move |e| { config.write().extra_args = e.value(); saved.set(false); } }
-                }
-            }
-            div { class: "actions",
-                button { class: "btn primary",
-                    onclick: move |_| {
-                        app.save_config();
-                        saved.set(true);
-                        let core = core_stop.clone();
-                        spawn(async move {
-                            let _ = tokio::spawn(async move { core.server.stop().await }).await;
-                            server.set(ServerStatus::Stopped);
-                        });
-                    },
-                    "Save & restart server"
-                }
-                button { class: "btn ghost",
-                    onclick: move |_| {
-                        let core = core_logs.clone();
-                        spawn(async move {
-                            if let Ok(l) = tokio::spawn(async move { core.server.logs(200).await }).await {
-                                logs.set(l);
-                            }
-                        });
-                    },
-                    "Show server log"
-                }
-                if saved() { span { class: "muted", "Saved. The server restarts with the next message." } }
-            }
-            if !logs.read().is_empty() {
-                div { class: "log", pre { "{logs.read().join(\"\\n\")}" } }
+        Heading { title: "llama.cpp", q: q.clone() }
+        Row { title: "Installed build", desc: "Commit {installed} · {backend}", q: q.clone(),
+            button { class: "btn", disabled: b.checking, onclick: move |_| actions::check_updates(app),
+                if b.checking { "Checking…" } else { "Check for updates" }
             }
         }
-    }
-}
-
-#[component]
-fn AgentSection() -> Element {
-    let app = use_app();
-    let core = use_core();
-    let mut config = app.config;
-    let cfg = config.read().clone();
-    rsx! {
-        section { class: "card",
-            div { class: "card-head", h2 { "Agent" } }
-            div { class: "form",
-                label { class: "wide", "Default permission mode"
-                    div { class: "segmented",
-                        for m in PermissionMode::ALL {
-                            {
-                                let core = core.clone();
-                                rsx! {
-                                    button { key: "{m.key()}", class: if m == cfg.permission_mode { "on" } else { "" },
-                                        onclick: move |_| {
-                                            *core.mode.lock().unwrap() = m;
-                                            config.write().permission_mode = m;
-                                            app.save_config();
-                                        },
-                                        "{m.label()}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                label { "Max tool iterations per message"
-                    input { class: "input", r#type: "number", value: "{cfg.max_iterations}",
-                        onchange: move |e| { if let Ok(v) = e.value().parse() { config.write().max_iterations = v; app.save_config(); } } }
-                }
-                label { "Theme"
-                    div { class: "segmented",
-                        for (key, label) in [("dark", "Dark"), ("light", "Light")] {
-                            button { key: "{key}", class: if cfg.theme == key { "on" } else { "" },
-                                onclick: move |_| { config.write().theme = key.into(); app.save_config(); },
-                                "{label}"
-                            }
-                        }
-                    }
-                }
-                label { class: "check",
-                    input { r#type: "checkbox", checked: cfg.check_updates_on_launch,
-                        onchange: move |e| { config.write().check_updates_on_launch = e.checked(); app.save_config(); } }
-                    "Check for llama.cpp updates on launch"
-                }
+        Row { title: "Latest on master", desc: "Commit {remote}", q: q.clone(),
+            button { class: "btn primary", disabled: b.building, onclick: move |_| actions::start_build(app),
+                if b.building { "Building…" } else if up_to_date { "Rebuild" } else { "Build latest" }
             }
-            p { class: "muted small",
-                "Project instructions are read from AGENTS.md, CLAUDE.md or LLAMA.md in the project root."
+        }
+        Row { title: "Build log", desc: "Output of the last build.", q: q.clone(),
+            button { class: "btn", onclick: move |_| { let v = !build_sig.read().show_log; build_sig.write().show_log = v; },
+                if b.show_log { "Hide" } else { "Show" }
             }
+        }
+        if let Some(e) = &b.error { div { class: "error-text", "{e}" } }
+        if b.show_log && q.is_empty() { div { class: "log", pre { "{log_tail}" } } }
+        Row { title: "llama-server", desc: "{status}", q: q.clone(),
+            button { class: "btn",
+                onclick: move |_| {
+                    let core = core.clone();
+                    spawn(async move {
+                        if let Ok(l) = tokio::spawn(async move { core.server.logs(200).await }).await { logs.set(l); }
+                    });
+                },
+                "Show log"
+            }
+        }
+        if !logs.read().is_empty() && q.is_empty() {
+            div { class: "log", pre { "{logs.read().join(\"\\n\")}" } }
         }
     }
 }

@@ -44,6 +44,12 @@ pub enum Command {
         /// Permission mode: ask, accept_edits, plan, bypass. In `ask` mode prompts on stdin.
         #[arg(long, default_value = "bypass")]
         mode: String,
+        /// Attach an image to the prompt (needs a model with a vision projector).
+        #[arg(long)]
+        image: Vec<PathBuf>,
+        /// Reasoning effort (if the model supports it), e.g. low / high.
+        #[arg(long)]
+        effort: Option<String>,
     },
     /// Fetch and build the latest llama.cpp commit.
     Build,
@@ -61,6 +67,14 @@ pub enum Command {
         /// Make the downloaded model the default in config.
         #[arg(long)]
         select: bool,
+        /// Download the repo's vision projector (mmproj) instead of a model.
+        #[arg(long)]
+        mmproj: bool,
+    },
+    /// Show what the app reads from a model file (effort levels, sampling defaults, vision).
+    Info {
+        /// Model path (default: the configured model).
+        model: Option<PathBuf>,
     },
 }
 
@@ -71,7 +85,9 @@ pub async fn main(cmd: Command) -> Result<()> {
             cwd,
             model,
             mode,
-        } => run_headless(prompt, cwd, model, &mode).await,
+            image,
+            effort,
+        } => run_headless(prompt, cwd, model, &mode, image, effort).await,
         Command::Build => {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let printer = tokio::spawn(async move {
@@ -110,11 +126,51 @@ pub async fn main(cmd: Command) -> Result<()> {
             }
             Ok(())
         }
+        Command::Info { model } => {
+            let cfg = Config::load();
+            let path = model
+                .or(cfg.model_path.clone())
+                .ok_or_else(|| anyhow!("no model given or configured"))?;
+            let info = crate::models::gguf::model_info(&path)?;
+            println!("model:          {}", path.display());
+            println!("architecture:   {}", info.architecture.unwrap_or_default());
+            println!(
+                "context length: {}",
+                info.context_length
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            );
+            println!(
+                "effort levels:  {:?} (default {:?})",
+                info.effort_levels, info.default_effort
+            );
+            println!("file sampling:  {:?}", info.sampling);
+            println!(
+                "vision:         {}",
+                download::find_mmproj(&path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "no mmproj".into())
+            );
+            let mut c2 = cfg.clone();
+            c2.model_path = Some(path.clone());
+            println!("app settings:   {:?}", c2.model_settings());
+            Ok(())
+        }
         Command::Download {
             repo,
             quant,
             select,
+            mmproj,
         } => {
+            if mmproj {
+                let path = download::download_mmproj(&repo, CancellationToken::new(), |p| {
+                    print!("\r{:>3}%", p.downloaded * 100 / p.total.max(1));
+                    let _ = std::io::stdout().flush();
+                })
+                .await?;
+                println!("\nSaved to {}", path.display());
+                return Ok(());
+            }
             let variants = hf::list_variants(&repo).await?;
             let Some(q) = quant else {
                 for v in variants {
@@ -178,6 +234,8 @@ async fn run_headless(
     cwd: Option<PathBuf>,
     model: Option<PathBuf>,
     mode: &str,
+    images: Vec<PathBuf>,
+    effort: Option<String>,
 ) -> Result<()> {
     let mut cfg = Config::load();
     if let Some(m) = model {
@@ -203,17 +261,27 @@ async fn run_headless(
         cancel.cancel();
     });
     let mode = PermissionMode::from_key(mode);
+    if !images.is_empty() && !info.vision {
+        bail!("this model has no vision projector loaded (download an mmproj file next to it)");
+    }
+    let mut first = ChatMessage::user(prompt);
+    for img in &images {
+        first.images.push(agent::image_data_url(img)?);
+    }
+    let (sampling, cfg_effort, summary_effort) = agent::model_run_settings(&cfg);
     let run = AgentRun {
-        n_ctx: info.n_ctx.unwrap_or(cfg.ctx_size as u64),
+        sampling,
+        effort: effort.or(cfg_effort),
+        summary_effort,
+        n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
         compactions: Vec::new(),
         last_tokens: 0,
         base_url: info.base_url,
         system_prompt: agent::system_prompt(&project, &model_alias(&spec.model)),
-        messages: vec![ChatMessage::user(prompt)],
+        messages: vec![first],
         tool_results: HashMap::new(),
         always_allow: Default::default(),
         mode: Arc::new(Mutex::new(mode)),
-        temperature: cfg.temperature,
         max_iterations: cfg.max_iterations,
         ctx: ctx.clone(),
     };

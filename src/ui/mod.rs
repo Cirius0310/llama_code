@@ -43,6 +43,8 @@ pub fn launch() {
                 .with_min_inner_size(LogicalSize::new(860.0, 560.0)),
         )
         .with_menu(None)
+        // Let the webview receive dropped files (image attachments).
+        .with_disable_drag_drop_handler(true)
         .with_background_color((31, 31, 31, 255))
         .with_data_directory(data_dir().join("webview"));
     dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
@@ -92,6 +94,7 @@ fn App() -> Element {
             terminal: Signal::new(Vec::new()),
             tick: Signal::new(0),
             menu: Signal::new(None),
+            settings: Signal::new(None),
             nav: Signal::new((Vec::new(), 0)),
         }
     });
@@ -101,7 +104,14 @@ fn App() -> Element {
         }
         // Dev aid: send a prompt on startup (used for smoke-testing the GUI).
         if let Ok(prompt) = std::env::var("LLAMA_CODE_AUTOPROMPT") {
-            actions::send_message(app, core.clone(), prompt);
+            actions::send_message(
+                app,
+                core.clone(),
+                state::Draft {
+                    text: prompt,
+                    images: Vec::new(),
+                },
+            );
         }
     });
     automation::use_automation();
@@ -138,11 +148,11 @@ fn App() -> Element {
                     match view {
                         View::Chat => rsx! { transcript::ChatView {} },
                         View::Models => rsx! { models::ModelsView {} },
-                        View::Settings => rsx! { settings::SettingsView {} },
                     }
                 }
                 panes::PaneHost {}
             }
+            settings::SettingsDialog {}
             if menu_open {
                 div { class: "menu-backdrop", onclick: move |_| app.menu.set(None) }
             }

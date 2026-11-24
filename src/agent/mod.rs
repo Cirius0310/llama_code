@@ -71,7 +71,11 @@ pub struct AgentRun {
     pub always_allow: HashSet<String>,
     /// Shared so the UI can switch modes while the agent runs.
     pub mode: Arc<Mutex<PermissionMode>>,
-    pub temperature: Option<f32>,
+    pub sampling: crate::config::Sampling,
+    /// Reasoning effort for the chat template (`None` = template default).
+    pub effort: Option<String>,
+    /// Effort used when writing compaction summaries (e.g. "low"), if supported.
+    pub summary_effort: Option<String>,
     pub max_iterations: u32,
     pub ctx: ToolContext,
     /// Context window of the loaded model, in tokens.
@@ -83,6 +87,52 @@ pub struct AgentRun {
 }
 
 /// Summarize everything before a new split point. `Ok(None)` if nothing can be dropped.
+/// Sampling, effort and summary effort for the configured model.
+/// Effort values the model's chat template doesn't know are dropped.
+pub fn model_run_settings(
+    cfg: &crate::config::Config,
+) -> (crate::config::Sampling, Option<String>, Option<String>) {
+    let ms = cfg.model_settings();
+    let levels = cfg
+        .model_path
+        .as_deref()
+        .and_then(crate::models::gguf::cached_info)
+        .map(|i| i.effort_levels)
+        .unwrap_or_default();
+    let effort = ms.effort.filter(|e| levels.contains(e));
+    let summary = levels.iter().find(|l| l.as_str() == "low").cloned();
+    (ms.sampling, effort, summary)
+}
+
+/// Data URL for an image file.
+pub fn image_data_url(path: &Path) -> anyhow::Result<String> {
+    use base64::Engine;
+    let bytes = std::fs::read(path)?;
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        _ => anyhow::bail!("unsupported image type: {}", path.display()),
+    };
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+/// `chat_template_kwargs` carrying a reasoning effort.
+pub fn effort_kwargs(effort: Option<&str>) -> Option<Value> {
+    effort.map(|e| serde_json::json!({ "reasoning_effort": e }))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn compact_messages(
     base_url: &str,
     messages: &[ChatMessage],
@@ -91,6 +141,7 @@ pub async fn compact_messages(
     n_ctx: u64,
     tokens_before: u64,
     manual: bool,
+    summary_effort: Option<&str>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Option<Compaction>> {
     let start = previous.map(|c| c.at).unwrap_or(0);
@@ -104,6 +155,7 @@ pub async fn compact_messages(
         &messages[start..at],
         previous.map(|c| c.summary.as_str()),
         n_ctx,
+        effort_kwargs(summary_effort),
         cancel,
     )
     .await?;
@@ -199,7 +251,8 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             ChatRequest {
                 messages: &all,
                 tools: &tool_defs,
-                temperature: run.temperature,
+                sampling: &run.sampling,
+                template_kwargs: effort_kwargs(run.effort.as_deref()),
             },
             &cancel,
             move |e| {
@@ -381,6 +434,7 @@ async fn compact_in_run(
         run.n_ctx,
         *est,
         false,
+        run.summary_effort.as_deref(),
         cancel,
     )
     .await;
@@ -499,7 +553,9 @@ mod tests {
             tool_results: HashMap::new(),
             always_allow: HashSet::new(),
             mode: Arc::new(Mutex::new(PermissionMode::Bypass)),
-            temperature: None,
+            sampling: Default::default(),
+            effort: None,
+            summary_effort: None,
             max_iterations: 5,
             ctx: ToolContext::new(dir.path().to_path_buf()),
             n_ctx,

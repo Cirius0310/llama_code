@@ -21,6 +21,7 @@ globset = "0.4"
 regex = "1"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 similar = "3"
+base64 = "0.22"
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }

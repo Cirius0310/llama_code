@@ -111,7 +111,7 @@ impl Step {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
-    User(String),
+    User(String, Vec<String>),
     Thinking(String),
     Text(String),
     Tools(Vec<Step>),
@@ -137,7 +137,10 @@ pub fn build(
             blocks.push(Block::Compacted(c.clone()));
         }
         match m.role.as_str() {
-            "user" => blocks.push(Block::User(m.content.clone().unwrap_or_default())),
+            "user" => blocks.push(Block::User(
+                m.content.clone().unwrap_or_default(),
+                m.images.clone(),
+            )),
             "assistant" => {
                 if let Some(r) = m
                     .reasoning_content

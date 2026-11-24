@@ -25,7 +25,6 @@ pub fn TitleBar() -> Element {
     let title = match view {
         View::Chat => app.session.read().title.clone(),
         View::Models => "Models".to_string(),
-        View::Settings => "Settings".to_string(),
     };
     let mut renaming = use_signal(|| None::<String>);
     let mut press_pending = use_signal(|| false);
@@ -73,7 +72,7 @@ pub fn TitleBar() -> Element {
                     MenuItem { label: "Open folder…", icon: "folder", onclick: move |_| actions::pick_project(app) }
                     MenuSeparator {}
                     MenuItem { label: "Models", icon: "box", onclick: move |_| app.view.set(View::Models) }
-                    MenuItem { label: "Settings", icon: "settings", onclick: move |_| app.view.set(View::Settings) }
+                    MenuItem { label: "Settings", icon: "settings", onclick: move |_| super::settings::open(app, "general") }
                     MenuItem { label: "Check for llama.cpp updates", icon: "refresh", onclick: move |_| actions::check_updates(app) }
                     MenuSeparator {}
                     MenuItem { label: "Toggle light / dark", onclick: move |_| {

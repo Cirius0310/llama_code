@@ -70,8 +70,8 @@ pub fn Sidebar() -> Element {
                 }
                 button { class: if current_view == View::Models { "side-item active" } else { "side-item" },
                     onclick: move |_| view.set(View::Models), Icon { name: "box" } span { "Models" } }
-                button { class: if current_view == View::Settings { "side-item active" } else { "side-item" },
-                    onclick: move |_| view.set(View::Settings), Icon { name: "settings" } span { "Settings" } }
+                button { class: if app.settings.read().is_some() { "side-item active" } else { "side-item" },
+                    onclick: move |_| super::settings::open(app, "general"), Icon { name: "settings" } span { "Settings" } }
             }
             div { class: "side-sessions",
                 for (project, items) in groups.into_iter() {

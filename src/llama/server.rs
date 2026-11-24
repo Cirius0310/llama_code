@@ -19,6 +19,7 @@ pub struct Server {
     pub port: u16,
     pub spec: ServerSpec,
     pub n_ctx: Option<u64>,
+    pub vision: bool,
     pub logs: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -30,16 +31,28 @@ pub struct ServerSpec {
     pub ctx_size: u32,
     pub n_gpu_layers: i32,
     pub extra_args: String,
+    /// Vision projector to load with the model.
+    pub mmproj: Option<PathBuf>,
+    pub mmproj_on_cpu: bool,
 }
 
 impl ServerSpec {
     pub fn from_config(binary: PathBuf, cfg: &Config) -> Option<Self> {
+        let model = cfg.model_path.clone()?;
+        let ms = cfg.model_settings();
+        let mmproj = if ms.vision {
+            crate::models::download::find_mmproj(&model)
+        } else {
+            None
+        };
         Some(Self {
             binary,
-            model: cfg.model_path.clone()?,
-            ctx_size: cfg.ctx_size,
-            n_gpu_layers: cfg.n_gpu_layers,
-            extra_args: cfg.extra_args.clone(),
+            ctx_size: cfg.effective_ctx(),
+            n_gpu_layers: cfg.effective_gpu_layers(),
+            extra_args: cfg.effective_extra_args(),
+            mmproj,
+            mmproj_on_cpu: ms.mmproj_on_cpu,
+            model,
         })
     }
 }
@@ -88,6 +101,12 @@ impl Server {
         if spec.n_gpu_layers >= 0 {
             cmd.args(["-ngl", &spec.n_gpu_layers.to_string()]);
         }
+        if let Some(mm) = &spec.mmproj {
+            cmd.arg("--mmproj").arg(mm);
+            if spec.mmproj_on_cpu {
+                cmd.arg("--no-mmproj-offload");
+            }
+        }
         cmd.args(spec.extra_args.split_whitespace());
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -134,6 +153,7 @@ impl Server {
             port,
             spec: spec.clone(),
             n_ctx: None,
+            vision: false,
             logs,
         };
 
@@ -160,7 +180,7 @@ impl Server {
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        server.n_ctx = fetch_n_ctx(&client, &server.base_url()).await;
+        (server.n_ctx, server.vision) = fetch_props(&client, &server.base_url()).await;
         status("Ready".into());
         Ok(server)
     }
@@ -185,6 +205,8 @@ pub struct ServerInfo {
     pub base_url: String,
     pub n_ctx: Option<u64>,
     pub model: PathBuf,
+    /// The loaded model accepts images.
+    pub vision: bool,
 }
 
 impl ServerHandle {
@@ -198,6 +220,7 @@ impl ServerHandle {
                 base_url: s.base_url(),
                 n_ctx: s.n_ctx,
                 model: s.spec.model.clone(),
+                vision: s.vision,
             });
         }
         if let Some(old) = guard.take() {
@@ -209,6 +232,7 @@ impl ServerHandle {
             base_url: s.base_url(),
             n_ctx: s.n_ctx,
             model: s.spec.model.clone(),
+            vision: s.vision,
         };
         *guard = Some(s);
         Ok(info)
@@ -228,18 +252,31 @@ impl ServerHandle {
     }
 }
 
-async fn fetch_n_ctx(client: &reqwest::Client, base: &str) -> Option<u64> {
-    let v: serde_json::Value = client
-        .get(format!("{base}/props"))
-        .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .ok()?;
-    v.pointer("/default_generation_settings/n_ctx")
+/// Context size and vision support reported by /props.
+async fn fetch_props(client: &reqwest::Client, base: &str) -> (Option<u64>, bool) {
+    let Some(v): Option<serde_json::Value> = async {
+        client
+            .get(format!("{base}/props"))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+    .await
+    else {
+        return (None, false);
+    };
+    let n_ctx = v
+        .pointer("/default_generation_settings/n_ctx")
         .and_then(|x| x.as_u64())
-        .or_else(|| v.get("n_ctx").and_then(|x| x.as_u64()))
+        .or_else(|| v.get("n_ctx").and_then(|x| x.as_u64()));
+    let vision = v
+        .pointer("/modalities/vision")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    (n_ctx, vision)
 }
 
 pub fn model_alias(path: &Path) -> String {

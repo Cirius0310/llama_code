@@ -62,7 +62,7 @@ pub fn ChatView() -> Element {
                     }
                     for (i, b) in list.into_iter().enumerate() {
                         match b {
-                            Block::User(t) => rsx! { UserBubble { key: "{i}", text: t } },
+                            Block::User(t, imgs) => rsx! { UserBubble { key: "{i}", text: t, images: imgs } },
                             Block::Text(t) => rsx! { div { key: "{i}", class: "md", dangerous_inner_html: to_html(&t, dark) } },
                             Block::Thinking(t) => rsx! { Thinking { key: "{i}", text: t, live: false } },
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{i}", compaction: c, dark } },
@@ -134,14 +134,29 @@ fn EmptyState(project: String) -> Element {
 }
 
 #[component]
-fn UserBubble(text: String) -> Element {
+fn UserBubble(text: String, images: Vec<String>) -> Element {
     // Hide the hint we append for @file mentions.
     let shown = text
         .split("\n\n(Referenced files:")
         .next()
         .unwrap_or(&text)
         .to_string();
-    rsx! { div { class: "user-row", div { class: "user-bubble", "{shown}" } } }
+    rsx! {
+        div { class: "user-row",
+            div { class: "user-col",
+                if !images.is_empty() {
+                    div { class: "user-images",
+                        for (i, url) in images.into_iter().enumerate() {
+                            img { key: "{i}", class: "user-image", src: "{url}", alt: "attached image" }
+                        }
+                    }
+                }
+                if !shown.trim().is_empty() {
+                    div { class: "user-bubble", "{shown}" }
+                }
+            }
+        }
+    }
 }
 
 #[component]

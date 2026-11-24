@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use tokio_util::sync::CancellationToken;
 
 use super::state::{
-    AppState, Core, DownloadState, PendingPermission, RunState, ServerStatus, View,
+    AppState, Core, DownloadState, Draft, PendingPermission, RunState, ServerStatus, View,
 };
 use crate::agent::{self, AgentEvent, AgentRun, PermissionReply};
 use crate::llama::build;
@@ -40,21 +40,45 @@ pub fn match_command(text: &str) -> Option<&'static str> {
     (hits.len() == 1).then(|| hits[0])
 }
 
+/// Why images can't be sent with the selected model, if they can't.
+pub fn image_support_error(cfg: &crate::config::Config) -> Option<String> {
+    let model = cfg.model_path.as_deref()?;
+    if crate::models::download::find_mmproj(model).is_none() {
+        return Some(format!(
+            "{} can't read images: it has no vision projector (mmproj). Add one on the Models page.",
+            model_alias(model)
+        ));
+    }
+    if !cfg.model_settings().vision {
+        return Some("Vision is turned off for this model in Settings → Model.".into());
+    }
+    None
+}
+
 /// Handle composer input: run a slash command or send it to the agent.
-pub fn submit(app: AppState, core: Arc<Core>, text: String) {
+pub fn submit(app: AppState, core: Arc<Core>, draft: Draft) {
+    if !draft.images.is_empty() {
+        if let Some(e) = image_support_error(&app.config.read()) {
+            let mut run = app.run;
+            run.write().error = Some(e);
+            return;
+        }
+        return send_message(app, core, draft);
+    }
+    let text = draft.text.clone();
     match match_command(&text) {
         Some("/compact") => compact_now(app, core),
         Some("/clear") => {
             let p = app.session.read().project.clone();
             new_session(app, Some(p));
         }
-        _ => send_message(app, core, text),
+        _ => send_message(app, core, draft),
     }
 }
 
-pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
-    let text = text.trim().to_string();
-    if text.is_empty() || app.run.read().running {
+pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
+    let text = draft.text.trim().to_string();
+    if (text.is_empty() && draft.images.is_empty()) || app.run.read().running {
         return;
     }
     let mut session = app.session;
@@ -63,10 +87,9 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
     let mut app = app;
 
     let project = session.read().project.clone();
-    session
-        .write()
-        .messages
-        .push(ChatMessage::user(with_file_refs(&text, &project)));
+    let mut msg = ChatMessage::user(with_file_refs(&text, &project));
+    msg.images = draft.images;
+    session.write().messages.push(msg);
     let _ = session.write().save();
     app.refresh_sessions();
 
@@ -115,8 +138,16 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
         let last_tokens = snapshot
             .last_usage
             .map_or(0, |u| u.prompt_tokens + u.completion_tokens);
+        let cfg2 = cfg.clone();
+        let (sampling, effort, summary_effort) =
+            tokio::task::spawn_blocking(move || agent::model_run_settings(&cfg2))
+                .await
+                .unwrap_or_default();
         let agent_run = AgentRun {
-            n_ctx: info.n_ctx.unwrap_or(cfg.ctx_size as u64),
+            sampling,
+            effort,
+            summary_effort,
+            n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
             compactions: snapshot.compactions,
             last_tokens,
             base_url: info.base_url,
@@ -125,7 +156,6 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
             tool_results: snapshot.tool_results,
             always_allow: snapshot.always_allow,
             mode: core.mode.clone(),
-            temperature: cfg.temperature,
             max_iterations: cfg.max_iterations,
             ctx,
         };
@@ -480,7 +510,50 @@ pub fn start_download(app: AppState, variant: Variant) {
 
 pub fn select_model(app: AppState, path: PathBuf) {
     let mut config = app.config;
-    config.write().model_path = Some(path);
+    {
+        let mut c = config.write();
+        c.model_path = Some(path);
+        // First use: store the recommended sampling for this model family.
+        let _ = c.model_settings_mut();
+    }
+    app.save_config();
+}
+
+/// Find the repo's vision projector and download it like a model variant.
+pub fn start_mmproj_download(app: AppState, repo: String) {
+    spawn(async move {
+        let r2 = repo.clone();
+        match tokio::spawn(async move { crate::models::hf::list_mmproj(&r2).await }).await {
+            Ok(Ok(files)) => match files.into_iter().next() {
+                Some(f) => start_download(
+                    app,
+                    Variant {
+                        repo: repo.clone(),
+                        label: f.path.trim_end_matches(".gguf").to_string(),
+                        total_size: f.size,
+                        files: vec![f],
+                    },
+                ),
+                None => {
+                    let mut run = app.run;
+                    run.write().error = Some(format!("{repo} has no vision projector."));
+                }
+            },
+            Ok(Err(e)) => {
+                let mut run = app.run;
+                run.write().error = Some(e.to_string());
+            }
+            Err(_) => {}
+        }
+    });
+}
+
+/// Set the reasoning effort of the selected model (`None` = template default).
+pub fn set_effort(app: AppState, effort: Option<String>) {
+    let mut config = app.config;
+    if let Some(ms) = config.write().model_settings_mut() {
+        ms.effort = effort;
+    }
     app.save_config();
 }
 
@@ -616,7 +689,12 @@ pub fn compact_now(app: AppState, core: Arc<Core>) {
             });
             run.write().status = Some("Compacting conversation".into());
             let snap = session.read().clone();
-            let n_ctx = info.n_ctx.unwrap_or(cfg.ctx_size as u64);
+            let n_ctx = info.n_ctx.unwrap_or(cfg.effective_ctx() as u64);
+            let cfg2 = cfg.clone();
+            let (_, _, summary_effort) =
+                tokio::task::spawn_blocking(move || agent::model_run_settings(&cfg2))
+                    .await
+                    .unwrap_or_default();
             let before = snap
                 .last_usage
                 .map_or(0, |u| u.prompt_tokens + u.completion_tokens);
@@ -631,6 +709,7 @@ pub fn compact_now(app: AppState, core: Arc<Core>) {
                     n_ctx,
                     before,
                     true,
+                    summary_effort.as_deref(),
                     &c2,
                 )
                 .await
@@ -673,5 +752,31 @@ mod tests {
         assert_eq!(match_command("/c"), None, "ambiguous");
         assert_eq!(match_command("/compact now please"), None);
         assert_eq!(match_command("compact"), None);
+    }
+}
+
+#[cfg(test)]
+mod vision_tests {
+    use super::image_support_error;
+    use crate::config::Config;
+
+    #[test]
+    fn image_support_depends_on_projector_and_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("m-Q4_K_M.gguf");
+        std::fs::write(&model, b"x").unwrap();
+        let mut cfg = Config {
+            model_path: Some(model.clone()),
+            ..Default::default()
+        };
+        assert!(
+            image_support_error(&cfg)
+                .unwrap()
+                .contains("no vision projector")
+        );
+        std::fs::write(dir.path().join("mmproj-F16.gguf"), b"x").unwrap();
+        assert_eq!(image_support_error(&cfg), None);
+        cfg.model_settings_mut().unwrap().vision = false;
+        assert!(image_support_error(&cfg).unwrap().contains("turned off"));
     }
 }

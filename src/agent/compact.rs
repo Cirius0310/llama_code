@@ -217,6 +217,7 @@ pub async fn summarize(
     messages: &[ChatMessage],
     previous: Option<&str>,
     n_ctx: u64,
+    template_kwargs: Option<serde_json::Value>,
     cancel: &CancellationToken,
 ) -> Result<String> {
     // Leave room for the instructions and a ~2k-token summary.
@@ -234,7 +235,11 @@ pub async fn summarize(
         ChatRequest {
             messages: &req,
             tools: &[],
-            temperature: Some(0.2),
+            sampling: &crate::config::Sampling {
+                temperature: Some(0.3),
+                ..Default::default()
+            },
+            template_kwargs,
         },
         cancel,
         |_| {},

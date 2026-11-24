@@ -47,6 +47,7 @@ struct Harness {
     wm: Child,
     xvfb: Child,
     _dir: tempfile::TempDir,
+    cfg_file: PathBuf,
     project: PathBuf,
     log: PathBuf,
 }
@@ -210,6 +211,7 @@ impl Harness {
             .spawn()
             .unwrap();
 
+        let cfg_file = cfg.join("config.toml");
         let h = Harness {
             name: name.into(),
             display,
@@ -218,6 +220,7 @@ impl Harness {
             wm,
             xvfb,
             _dir: dir,
+            cfg_file,
             project,
             log,
         };
@@ -705,8 +708,8 @@ fn navigation_pages_panes_and_menus() {
     // Settings: theme switch is applied immediately.
     h.click_text(".side-item", "Settings");
     h.wait_js(
-        "settings page",
-        "document.querySelector('.page-inner h1')?.textContent === 'Settings'",
+        "settings dialog",
+        "!!document.querySelector('.settings-modal')",
         10,
     );
     h.click_text(".segmented button", "Light");
@@ -719,6 +722,12 @@ fn navigation_pages_panes_and_menus() {
     h.wait_js(
         "dark theme",
         "!!document.querySelector('.app.theme-dark')",
+        5,
+    );
+    h.key("Escape");
+    h.wait_js(
+        "settings closed",
+        "!document.querySelector('.settings-modal')",
         5,
     );
 
@@ -1026,6 +1035,216 @@ fn compact_command_keeps_earlier_facts() {
     h.wait_js(
         "answer from summary",
         "[...document.querySelectorAll('.md')].pop()?.textContent.includes('PELICAN-42')",
+        10,
+    );
+    h.screenshot("done");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+impl Harness {
+    fn config(&self) -> toml::Value {
+        toml::from_str(&std::fs::read_to_string(&self.cfg_file).unwrap()).unwrap()
+    }
+
+    /// Settings stored for the configured model.
+    fn model_cfg(&self) -> Option<toml::Value> {
+        let c = self.config();
+        let key = Path::new(c.get("model_path")?.as_str()?)
+            .file_stem()?
+            .to_string_lossy()
+            .to_string();
+        c.get("models")?.get(&key).cloned()
+    }
+
+    fn set_field(&self, id: &str, value: &str) {
+        self.click(&format!("#{id}"));
+        self.xdo(&["key", "ctrl+a"]);
+        self.type_text(value);
+        self.key("Tab");
+        sleep(Duration::from_millis(400));
+    }
+}
+
+/// A PNG with "CODE 7381" in blue and a red circle (needs ImageMagick).
+fn test_png() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.png");
+    let ok = Command::new("convert")
+        .args([
+            "-size",
+            "640x360",
+            "xc:white",
+            "-fill",
+            "#1f5fd1",
+            "-pointsize",
+            "72",
+        ])
+        .args(["-annotate", "+60+150", "CODE 7381"])
+        .args(["-fill", "#e0402a", "-draw", "circle 520,270 520,220"])
+        .arg(&p)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(ok, "ImageMagick convert is needed for this test");
+    std::fs::read(p).unwrap()
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn settings_dialog_sampling_and_effort_menu() {
+    let Some(h) = Harness::start(
+        "settings",
+        Opts {
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    // Settings dialog: sections, search, sampling saved per model.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Sampling");
+    h.wait_js(
+        "sampling section",
+        "!!document.querySelector('#s-temperature')",
+        10,
+    );
+    assert!(
+        h.js_bool("document.querySelector('#s-max_tokens').placeholder === 'No limit' && document.querySelector('#s-max_tokens').value === ''"),
+        "output length is not capped by default"
+    );
+    h.screenshot("sampling");
+    h.set_field("s-temperature", "0.6");
+    h.set_field("s-top_k", "40");
+    let m = h.model_cfg().expect("model settings saved");
+    assert_eq!(m["sampling"]["temperature"].as_float(), Some(0.6));
+    assert_eq!(m["sampling"]["top_k"].as_integer(), Some(40));
+
+    // Search filters rows across sections.
+    h.click(".settings-search input");
+    h.type_text("penalty");
+    h.wait_js(
+        "search results",
+        "document.querySelectorAll('.set-row').length === 2",
+        5,
+    );
+    h.xdo(&["key", "ctrl+a", "BackSpace"]);
+    h.wait_js(
+        "search cleared",
+        "document.querySelectorAll('.set-row').length > 2",
+        5,
+    );
+
+    // Model section exists and shows the image-input row.
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js(
+        "model section",
+        "document.body.textContent.includes('Image input')",
+        5,
+    );
+    h.key("Escape");
+    h.wait_js(
+        "dialog closed",
+        "!document.querySelector('.settings-modal')",
+        5,
+    );
+
+    // Model picker: check mark on the current model, Effort flyout.
+    h.click("#model-btn");
+    h.wait_js(
+        "model menu",
+        "!!document.querySelector('.model-menu-keys')",
+        5,
+    );
+    let levels = h.js("return [...document.querySelectorAll('.submenu .model-row-name')].map(e => e.textContent);");
+    let levels: Vec<String> = serde_json::from_value(levels).unwrap();
+    if levels.is_empty() {
+        eprintln!("model has no reasoning effort; skipping effort checks");
+        return;
+    }
+    assert!(levels.iter().any(|l| l == "Low"), "levels: {levels:?}");
+    h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
+    h.wait_js(
+        "effort flyout",
+        "getComputedStyle(document.querySelector('.submenu')).display !== 'none'",
+        5,
+    );
+    h.screenshot("effort-menu");
+    h.click_text(".submenu .model-row", "Low");
+    h.wait_js(
+        "menu closed",
+        "!document.querySelector('.model-menu-keys')",
+        5,
+    );
+    h.wait_js(
+        "button shows effort",
+        "document.querySelector('#model-btn').textContent.includes('Low')",
+        5,
+    );
+    assert_eq!(h.model_cfg().unwrap()["effort"].as_str(), Some("low"));
+    h.screenshot("done");
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a vision model; run with --ignored"]
+fn image_paste_and_vision_answer() {
+    let Some(h) = Harness::start(
+        "vision",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let model = user_model().unwrap();
+    let has_mmproj = model
+        .parent()
+        .unwrap()
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains("mmproj"));
+    if !has_mmproj {
+        eprintln!("skipping: the configured model has no mmproj");
+        return;
+    }
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(test_png());
+    // Paste an image file into the input box, as the clipboard would.
+    h.click(".cmp-input");
+    h.js(&format!(
+        "const bin = atob('{b64}'); const bytes = new Uint8Array(bin.length);
+         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+         const dt = new DataTransfer(); dt.items.add(new File([bytes], 'shot.png', {{type: 'image/png'}}));
+         document.getElementById('cmp-input').dispatchEvent(new ClipboardEvent('paste', {{clipboardData: dt, bubbles: true, cancelable: true}}));
+         return true;"
+    ));
+    h.wait_js(
+        "thumbnail",
+        "document.querySelectorAll('.attachment img').length === 1",
+        10,
+    );
+    h.type_text("What text is written in this image? Answer with just the text, no tools.");
+    h.key("Return");
+    h.wait_js(
+        "image in message",
+        "!!document.querySelector('.user-image')",
+        10,
+    );
+    h.wait_js(
+        "attachments cleared",
+        "document.querySelectorAll('.attachment').length === 0",
+        5,
+    );
+    h.wait_idle(300);
+    h.wait_js(
+        "answer reads the image",
+        "[...document.querySelectorAll('.md')].pop()?.textContent.includes('7381')",
         10,
     );
     h.screenshot("done");

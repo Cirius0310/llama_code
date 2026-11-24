@@ -35,6 +35,31 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Attached images as `data:` URLs (user messages only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+}
+
+impl ChatMessage {
+    /// OpenAI wire format; messages with images use content parts.
+    pub fn to_api(&self) -> Value {
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("images");
+            if !self.images.is_empty() {
+                let mut parts: Vec<Value> = self
+                    .images
+                    .iter()
+                    .map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
+                    .collect();
+                if let Some(t) = self.content.as_deref().filter(|t| !t.is_empty()) {
+                    parts.push(json!({"type": "text", "text": t}));
+                }
+                obj.insert("content".into(), Value::Array(parts));
+            }
+        }
+        v
+    }
 }
 
 impl ChatMessage {
@@ -192,6 +217,7 @@ impl Accumulator {
             reasoning_content: (!self.reasoning.is_empty()).then_some(self.reasoning),
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
             tool_call_id: None,
+            images: Vec::new(),
         };
         (msg, self.usage, self.finish_reason)
     }
@@ -215,7 +241,39 @@ pub fn drain_sse_lines(buf: &mut String) -> Vec<String> {
 pub struct ChatRequest<'a> {
     pub messages: &'a [ChatMessage],
     pub tools: &'a [Value],
-    pub temperature: Option<f32>,
+    pub sampling: &'a crate::config::Sampling,
+    /// Extra variables for the chat template (e.g. `reasoning_effort`).
+    pub template_kwargs: Option<Value>,
+}
+
+/// Request body for llama-server's /v1/chat/completions.
+pub fn request_body(req: &ChatRequest<'_>) -> Value {
+    let mut body = json!({
+        "model": "local",
+        "messages": req.messages.iter().map(ChatMessage::to_api).collect::<Vec<_>>(),
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if !req.tools.is_empty() {
+        body["tools"] = Value::Array(req.tools.to_vec());
+        body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(true);
+    }
+    let s = req.sampling;
+    let mut set = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            body[k] = v;
+        }
+    };
+    set("temperature", s.temperature.map(|x| json!(x)));
+    set("top_p", s.top_p.map(|x| json!(x)));
+    set("top_k", s.top_k.map(|x| json!(x)));
+    set("min_p", s.min_p.map(|x| json!(x)));
+    set("repeat_penalty", s.repeat_penalty.map(|x| json!(x)));
+    set("presence_penalty", s.presence_penalty.map(|x| json!(x)));
+    set("max_tokens", s.max_tokens.map(|x| json!(x)));
+    set("chat_template_kwargs", req.template_kwargs.clone());
+    body
 }
 
 /// Stream one completion. `on_event` receives deltas; returns the full assistant message.
@@ -225,20 +283,7 @@ pub async fn stream_chat(
     cancel: &CancellationToken,
     mut on_event: impl FnMut(StreamEvent),
 ) -> Result<(ChatMessage, Option<Usage>, Option<String>)> {
-    let mut body = json!({
-        "model": "local",
-        "messages": req.messages,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
-    if !req.tools.is_empty() {
-        body["tools"] = Value::Array(req.tools.to_vec());
-        body["tool_choice"] = json!("auto");
-        body["parallel_tool_calls"] = json!(true);
-    }
-    if let Some(t) = req.temperature {
-        body["temperature"] = json!(t);
-    }
+    let body = request_body(&req);
 
     let client = reqwest::Client::new();
     let resp = tokio::select! {
@@ -332,6 +377,37 @@ mod tests {
         assert_eq!(calls[1].function.arguments, "{}");
         assert_eq!(usage.unwrap().prompt_tokens, 10);
         assert_eq!(finish.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn request_body_has_sampling_effort_and_images() {
+        let sampling = crate::config::Sampling {
+            temperature: Some(1.0),
+            top_k: Some(0),
+            ..Default::default()
+        };
+        let mut user = ChatMessage::user("what is this?");
+        user.images.push("data:image/png;base64,AAAA".into());
+        let msgs = [ChatMessage::system("s"), user];
+        let body = request_body(&ChatRequest {
+            messages: &msgs,
+            tools: &[],
+            sampling: &sampling,
+            template_kwargs: Some(json!({"reasoning_effort": "low"})),
+        });
+        assert_eq!(body["temperature"], 1.0);
+        assert_eq!(body["top_k"], 0);
+        assert!(
+            body.get("top_p").is_none() && body.get("max_tokens").is_none(),
+            "unset = model default, no cap"
+        );
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "low");
+        assert_eq!(body["messages"][0]["content"], "s");
+        let parts = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(parts[1]["text"], "what is this?");
+        assert!(body["messages"][1].get("images").is_none());
     }
 
     #[test]

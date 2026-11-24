@@ -92,6 +92,55 @@ pub struct Variant {
 }
 
 pub async fn list_variants(repo: &str) -> Result<Vec<Variant>> {
+    Ok(group_variants(repo, list_gguf_files(repo).await?))
+}
+
+/// Vision projector files in a repo, best first (F16, BF16, Q8, others).
+pub async fn list_mmproj(repo: &str) -> Result<Vec<RemoteFile>> {
+    let mut v: Vec<RemoteFile> = list_gguf_files(repo)
+        .await?
+        .into_iter()
+        .filter(|f| {
+            f.path
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("mmproj")
+        })
+        .collect();
+    v.sort_by_key(|f| mmproj_rank(&f.path));
+    Ok(v)
+}
+
+pub fn mmproj_rank(path: &str) -> u8 {
+    let n = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    if n.contains("bf16") {
+        1
+    } else if n.contains("f16") {
+        0
+    } else if n.contains("q8") {
+        2
+    } else {
+        3
+    }
+}
+
+/// Hugging Face repo a local model came from, judging by its folder.
+pub fn repo_for_model(path: &std::path::Path) -> Option<String> {
+    for dir in path.ancestors().skip(1) {
+        let name = dir.file_name()?.to_string_lossy().to_string();
+        if let Some(rest) = name.strip_prefix("models--") {
+            return Some(rest.replacen("--", "/", 1));
+        }
+        if name.contains("__") && dir.parent().is_some_and(|p| p.ends_with("models")) {
+            return Some(name.replacen("__", "/", 1));
+        }
+    }
+    None
+}
+
+async fn list_gguf_files(repo: &str) -> Result<Vec<RemoteFile>> {
     let resp = authed(
         client()
             .get(format!("{HUB}/api/models/{repo}/tree/main"))
@@ -111,7 +160,7 @@ pub async fn list_variants(repo: &str) -> Result<Vec<Variant>> {
             path: e.path,
         })
         .collect();
-    Ok(group_variants(repo, files))
+    Ok(files)
 }
 
 /// Group shard files (`name-00001-of-00003.gguf`) and skip vision projectors.
@@ -176,6 +225,28 @@ pub const CURATED: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_from_local_paths() {
+        use std::path::Path;
+        assert_eq!(
+            repo_for_model(Path::new(
+                "/home/u/.local/share/llama_code/models/unsloth__Inkling-2-Mini-GGUF/x.gguf"
+            ))
+            .as_deref(),
+            Some("unsloth/Inkling-2-Mini-GGUF")
+        );
+        assert_eq!(
+            repo_for_model(Path::new(
+                "/home/u/.cache/huggingface/hub/models--Qwen--Qwen3-4B-GGUF/snapshots/abc/q.gguf"
+            ))
+            .as_deref(),
+            Some("Qwen/Qwen3-4B-GGUF")
+        );
+        assert_eq!(repo_for_model(Path::new("/tmp/m.gguf")), None);
+        assert!(mmproj_rank("mmproj-F16.gguf") < mmproj_rank("mmproj-BF16.gguf"));
+        assert!(mmproj_rank("mmproj-BF16.gguf") < mmproj_rank("mmproj-Q8_0.gguf"));
+    }
 
     #[test]
     fn groups_shards_and_skips_mmproj() {

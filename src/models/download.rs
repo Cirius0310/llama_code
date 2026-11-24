@@ -355,6 +355,57 @@ async fn download_single(
     Ok(())
 }
 
+/// Download the best vision projector of `repo` next to its models.
+pub async fn download_mmproj(
+    repo: &str,
+    cancel: CancellationToken,
+    on_progress: impl FnMut(Progress),
+) -> Result<PathBuf> {
+    let files = hf::list_mmproj(repo).await?;
+    let Some(f) = files.into_iter().next() else {
+        bail!("{repo} has no vision projector (mmproj) file");
+    };
+    let v = Variant {
+        repo: repo.to_string(),
+        label: f.path.trim_end_matches(".gguf").to_string(),
+        total_size: f.size,
+        files: vec![f],
+    };
+    download_variant(&v, cancel, on_progress).await
+}
+
+/// Vision projector next to a model file (same folder), if any.
+pub fn find_mmproj(model: &Path) -> Option<PathBuf> {
+    let dir = model.parent()?;
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            n.ends_with(".gguf") && n.contains("mmproj")
+        })
+        .collect();
+    // Prefer full precision, then 8-bit.
+    let rank = |p: &PathBuf| {
+        let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+        if n.contains("f16") && !n.contains("bf16") {
+            0
+        } else if n.contains("bf16") {
+            1
+        } else if n.contains("q8") {
+            2
+        } else {
+            3
+        }
+    };
+    found.sort_by_key(rank);
+    found.into_iter().next()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalModel {
     pub path: PathBuf,

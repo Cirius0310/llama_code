@@ -56,7 +56,6 @@ impl Core {
 pub enum View {
     Chat,
     Models,
-    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -136,6 +135,14 @@ pub struct DownloadState {
     pub cancel: CancellationToken,
 }
 
+/// A message being composed or waiting in the queue.
+#[derive(Clone, PartialEq, Default, Debug)]
+pub struct Draft {
+    pub text: String,
+    /// Attached images as data URLs.
+    pub images: Vec<String>,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct TermEntry {
     pub command: String,
@@ -158,7 +165,7 @@ pub struct AppState {
     pub pane: Signal<Option<Pane>>,
     pub sidebar_open: Signal<bool>,
     /// Messages typed while the agent was busy; sent in order afterwards.
-    pub queue: Signal<Vec<String>>,
+    pub queue: Signal<Vec<Draft>>,
     /// File to focus in the Diff pane.
     pub diff_focus: Signal<Option<String>>,
     pub terminal: Signal<Vec<TermEntry>>,
@@ -166,6 +173,8 @@ pub struct AppState {
     pub tick: Signal<u64>,
     /// Id of the open popover menu (one at a time).
     pub menu: Signal<Option<String>>,
+    /// Open settings dialog section, if any.
+    pub settings: Signal<Option<&'static str>>,
     /// Visited session ids and the current position (back/forward).
     pub nav: Signal<(Vec<String>, usize)>,
 }

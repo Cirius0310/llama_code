@@ -6,7 +6,7 @@ use dioxus::prelude::*;
 
 use super::actions;
 use super::icons::Icon;
-use super::state::{ServerStatus, View, use_app, use_core};
+use super::state::{Draft, ServerStatus, View, use_app, use_core};
 use super::widgets::{MenuHeading, MenuItem, MenuSeparator, Popover, set_input_value};
 use crate::agent::permissions::PermissionMode;
 use crate::llama::server::model_alias;
@@ -43,42 +43,102 @@ fn mode_hint(m: PermissionMode) -> &'static str {
     }
 }
 
+/// JS that forwards pasted or dropped image files to Rust as data URLs.
+const IMAGE_INPUT_JS: &str = r#"
+const send = (file) => {
+    if (!file || !file.type || !file.type.startsWith('image/')) return false;
+    const r = new FileReader();
+    r.onload = () => dioxus.send(r.result);
+    r.readAsDataURL(file);
+    return true;
+};
+const handleFiles = (files, e) => {
+    let any = false;
+    for (const f of files) { if (send(f)) any = true; }
+    if (any) e.preventDefault();
+};
+document.addEventListener('paste', (e) => {
+    if (!e.target.closest || !e.target.closest('.composer')) return;
+    handleFiles(e.clipboardData ? e.clipboardData.files : [], e);
+}, true);
+document.addEventListener('dragover', (e) => {
+    if (e.target.closest && e.target.closest('.composer-wrap')) { e.preventDefault(); document.querySelector('.composer')?.classList.add('dropping'); }
+}, true);
+document.addEventListener('dragleave', () => document.querySelector('.composer')?.classList.remove('dropping'), true);
+document.addEventListener('drop', (e) => {
+    document.querySelector('.composer')?.classList.remove('dropping');
+    if (!e.target.closest || !e.target.closest('.composer-wrap')) return;
+    handleFiles(e.dataTransfer ? e.dataTransfer.files : [], e);
+}, true);
+await new Promise(() => {});
+"#;
+
+/// Largest image accepted (as a data URL).
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
 #[component]
 pub fn Composer() -> Element {
     let mut app = use_app();
     let core = use_core();
     let mut text = use_signal(String::new);
+    let mut images = use_signal(Vec::<String>::new);
     let running = app.run.read().running;
     let queue = app.queue.read().clone();
     let core_a = core.clone();
     let core_b = core.clone();
     let rows = text.read().lines().count().clamp(1, 12);
-    let can_send = !text.read().trim().is_empty();
+    let can_send = !text.read().trim().is_empty() || !images.read().is_empty();
+
+    // Paste / drag-and-drop listener (installed once).
+    use_hook(move || {
+        spawn(async move {
+            let mut ev = document::eval(IMAGE_INPUT_JS);
+            while let Ok(url) = ev.recv::<String>().await {
+                if url.len() > MAX_IMAGE_BYTES {
+                    app.run.write().error = Some("That image is larger than 20 MB.".into());
+                } else if url.starts_with("data:image/") {
+                    images.write().push(url);
+                }
+            }
+        });
+    });
 
     let mut submit = move |core: std::sync::Arc<super::state::Core>| {
-        let t = text();
-        if t.trim().is_empty() {
+        let draft = Draft {
+            text: text(),
+            images: images(),
+        };
+        if draft.text.trim().is_empty() && draft.images.is_empty() {
+            return;
+        }
+        if !draft.images.is_empty()
+            && let Some(e) = actions::image_support_error(&app.config.read())
+        {
+            app.run.write().error = Some(e);
             return;
         }
         text.set(String::new());
+        images.set(Vec::new());
         set_input_value("cmp-input", "");
         if app.run.read().running {
-            app.queue.write().push(t);
+            app.queue.write().push(draft);
         } else {
-            actions::submit(app, core, t);
+            actions::submit(app, core, draft);
         }
     };
     let typed = text.read().trim().to_string();
-    let slash_hits: Vec<(&str, &str)> = if typed.starts_with('/') && !typed.contains(' ') {
-        actions::COMMANDS
-            .iter()
-            .copied()
-            .filter(|(c, _)| c.starts_with(typed.as_str()))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let slash_hits: Vec<(&str, &str)> =
+        if typed.starts_with('/') && !typed.contains(' ') && images.read().is_empty() {
+            actions::COMMANDS
+                .iter()
+                .copied()
+                .filter(|(c, _)| c.starts_with(typed.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
     let core_c = core.clone();
+    let attached = images.read().clone();
 
     rsx! {
         div { class: "composer-wrap",
@@ -92,10 +152,11 @@ pub fn Composer() -> Element {
                                     onclick: move |_| {
                                         text.set(String::new());
                                         set_input_value("cmp-input", "");
+                                        let d = Draft { text: cmd.to_string(), images: Vec::new() };
                                         if app.run.read().running {
-                                            app.queue.write().push(cmd.to_string());
+                                            app.queue.write().push(d);
                                         } else {
-                                            actions::submit(app, core.clone(), cmd.to_string());
+                                            actions::submit(app, core.clone(), d);
                                         }
                                     },
                                     span { class: "slash-cmd", "{cmd}" }
@@ -111,7 +172,10 @@ pub fn Composer() -> Element {
                     for (i, q) in queue.into_iter().enumerate() {
                         div { key: "{i}", class: "queued-item",
                             span { class: "queued-label", "Queued" }
-                            span { class: "queued-text", "{q}" }
+                            if !q.images.is_empty() {
+                                span { class: "queued-label", Icon { name: "image", size: 14 } "{q.images.len()}" }
+                            }
+                            span { class: "queued-text", "{q.text}" }
                             button { class: "queued-x", title: "Remove",
                                 onclick: move |_| { if i < app.queue.read().len() { app.queue.write().remove(i); } },
                                 Icon { name: "close", size: 13 }
@@ -121,44 +185,77 @@ pub fn Composer() -> Element {
                 }
             }
             div { class: "composer",
-                Popover { id: "attach-menu", placement: "above-left",
-                    trigger: rsx! { button { class: "cmp-icon", title: "Add", Icon { name: "plus", size: 20 } } },
-                    MenuItem { label: "Mention a file…", icon: "file", onclick: move |_| {
-                        let project = app.session.read().project.clone();
-                        spawn(async move {
-                            if let Some(f) = rfd::AsyncFileDialog::new().set_directory(&project).pick_file().await {
-                                let p = f.path().to_path_buf();
-                                let shown = p.strip_prefix(&project).map(|r| r.to_path_buf()).unwrap_or(p);
-                                let cur = text();
-                                let sep = if cur.is_empty() || cur.ends_with(' ') { "" } else { " " };
-                                let v = format!("{cur}{sep}@{} ", shown.display());
-                                set_input_value("cmp-input", &v);
-                                text.set(v);
+                if !attached.is_empty() {
+                    div { class: "attachments",
+                        for (i, url) in attached.into_iter().enumerate() {
+                            div { key: "{i}", class: "attachment",
+                                img { src: "{url}", alt: "attached image" }
+                                button { class: "attachment-x", title: "Remove image",
+                                    onclick: move |_| { if i < images.read().len() { images.write().remove(i); } },
+                                    Icon { name: "close", size: 12 }
+                                }
                             }
-                        });
-                    } }
-                    MenuItem { label: "Change project folder…", icon: "folder", onclick: move |_| actions::pick_project(app) }
-                }
-                textarea {
-                    class: "cmp-input",
-                    rows: "{rows}",
-                    placeholder: if running { "Enter to queue" } else { "Describe a task or ask a question" },
-                    id: "cmp-input",
-                    autofocus: true,
-                    oninput: move |e| text.set(e.value()),
-                    onkeydown: move |e: KeyboardEvent| {
-                        if e.key() == Key::Enter && !e.modifiers().shift() {
-                            e.prevent_default();
-                            submit(core_a.clone());
                         }
-                    },
+                    }
                 }
-                if running {
-                    button { class: "cmp-icon stop", title: "Stop", onclick: move |_| actions::stop(app), Icon { name: "stop", size: 18 } }
-                } else {
-                    button { class: if can_send { "cmp-send ready" } else { "cmp-send" }, title: "Send", disabled: !can_send,
-                        onclick: move |_| submit(core_b.clone()),
-                        Icon { name: "arrow-up", size: 18 }
+                div { class: "composer-row",
+                    Popover { id: "attach-menu", placement: "above-left",
+                        trigger: rsx! { button { class: "cmp-icon", title: "Add", Icon { name: "plus", size: 20 } } },
+                        MenuItem { label: "Add images…", icon: "image", onclick: move |_| {
+                            spawn(async move {
+                                let Some(files) = rfd::AsyncFileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                                    .pick_files()
+                                    .await
+                                else { return };
+                                for f in files {
+                                    let p = f.path().to_path_buf();
+                                    match tokio::task::spawn_blocking(move || crate::agent::image_data_url(&p)).await {
+                                        Ok(Ok(url)) if url.len() <= MAX_IMAGE_BYTES => images.write().push(url),
+                                        Ok(Ok(_)) => app.run.write().error = Some("That image is larger than 20 MB.".into()),
+                                        Ok(Err(e)) => app.run.write().error = Some(e.to_string()),
+                                        Err(e) => app.run.write().error = Some(e.to_string()),
+                                    }
+                                }
+                            });
+                        } }
+                        MenuItem { label: "Mention a file…", icon: "file", onclick: move |_| {
+                            let project = app.session.read().project.clone();
+                            spawn(async move {
+                                if let Some(f) = rfd::AsyncFileDialog::new().set_directory(&project).pick_file().await {
+                                    let p = f.path().to_path_buf();
+                                    let shown = p.strip_prefix(&project).map(|r| r.to_path_buf()).unwrap_or(p);
+                                    let cur = text();
+                                    let sep = if cur.is_empty() || cur.ends_with(' ') { "" } else { " " };
+                                    let v = format!("{cur}{sep}@{} ", shown.display());
+                                    set_input_value("cmp-input", &v);
+                                    text.set(v);
+                                }
+                            });
+                        } }
+                        MenuItem { label: "Change project folder…", icon: "folder", onclick: move |_| actions::pick_project(app) }
+                    }
+                    textarea {
+                        class: "cmp-input",
+                        rows: "{rows}",
+                        placeholder: if running { "Enter to queue" } else { "Describe a task or ask a question" },
+                        id: "cmp-input",
+                        autofocus: true,
+                        oninput: move |e| text.set(e.value()),
+                        onkeydown: move |e: KeyboardEvent| {
+                            if e.key() == Key::Enter && !e.modifiers().shift() {
+                                e.prevent_default();
+                                submit(core_a.clone());
+                            }
+                        },
+                    }
+                    if running {
+                        button { class: "cmp-icon stop", title: "Stop", onclick: move |_| actions::stop(app), Icon { name: "stop", size: 18 } }
+                    } else {
+                        button { class: if can_send { "cmp-send ready" } else { "cmp-send" }, title: "Send", disabled: !can_send,
+                            onclick: move |_| submit(core_b.clone()),
+                            Icon { name: "arrow-up", size: 18 }
+                        }
                     }
                 }
             }
@@ -167,6 +264,20 @@ pub fn Composer() -> Element {
                 ModeMenu {}
                 ContextRing {}
             }
+        }
+    }
+}
+
+/// "xhigh" -> "Extra high".
+pub fn effort_label(level: &str) -> String {
+    match level {
+        "xhigh" => "Extra high".into(),
+        "none" => "None".into(),
+        l => {
+            let mut c = l.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
         }
     }
 }
@@ -180,33 +291,109 @@ fn ModelMenu() -> Element {
         download::local_models()
     });
     let current = app.config.read().model_path.clone();
-    let (name, quant) = current
+    let cur2 = current.clone();
+    let info = use_resource(move || {
+        let p = cur2.clone();
+        async move {
+            let p = p?;
+            tokio::task::spawn_blocking(move || crate::models::gguf::cached_info(&p))
+                .await
+                .ok()
+                .flatten()
+        }
+    });
+    let info = info.read().clone().flatten();
+    let levels = info
         .as_ref()
-        .map(|p| split_quant(&model_alias(p)))
-        .unwrap_or_else(|| ("Choose a model".into(), String::new()));
+        .map(|i| i.effort_levels.clone())
+        .unwrap_or_default();
+    let chosen = app
+        .config
+        .read()
+        .model_settings()
+        .effort
+        .filter(|e| levels.contains(e));
+    let effective = chosen
+        .clone()
+        .or_else(|| info.as_ref().and_then(|i| i.default_effort.clone()));
+    let name = current
+        .as_ref()
+        .map(|p| split_quant(&model_alias(p)).0)
+        .unwrap_or_else(|| "Choose a model".into());
     let mut view = app.view;
+    let mut menu = app.menu;
+    let list: Vec<download::LocalModel> = models.read().clone();
+    let list_keys = list.clone();
     rsx! {
         Popover { id: "model-menu", placement: "above-right",
             trigger: rsx! {
-                button { class: "meta-btn",
+                button { class: "meta-btn", id: "model-btn",
+                    onclick: move |_| { document::eval("setTimeout(() => document.querySelector('.model-menu-keys')?.focus(), 30)"); },
                     span { "{name}" }
-                    if !quant.is_empty() { span { class: "meta-dim", "{quant}" } }
+                    if let Some(e) = effective.clone() { span { class: "meta-dim", "{effort_label(&e)}" } }
                 }
             },
-            MenuHeading { label: "Models on this computer" }
-            for m in models.read().iter().cloned() {
-                {
-                    let (n, q) = split_quant(&m.name);
-                    let path: PathBuf = m.path.clone();
-                    let checked = current.as_ref() == Some(&m.path);
-                    rsx! {
-                        MenuItem { key: "{m.path.display()}", label: "{n}", hint: format!("{q}  {}", human_size(m.size)), checked,
-                            onclick: move |_| actions::select_model(app, path.clone()) }
+            div { class: "model-menu-keys", tabindex: "0",
+                onkeydown: move |e: KeyboardEvent| {
+                    if let Key::Character(c) = e.key()
+                        && let Ok(n) = c.parse::<usize>()
+                        && n >= 1
+                        && let Some(m) = list_keys.get(n - 1)
+                    {
+                        actions::select_model(app, m.path.clone());
+                        menu.set(None);
+                    }
+                },
+                for (i, m) in list.into_iter().enumerate() {
+                    {
+                        let (n, q) = split_quant(&m.name);
+                        let path: PathBuf = m.path.clone();
+                        let checked = current.as_ref() == Some(&m.path);
+                        rsx! {
+                            button { key: "{m.path.display()}", class: "model-row", title: "{m.path.display()} · {human_size(m.size)}",
+                                onclick: move |_| actions::select_model(app, path.clone()),
+                                span { class: "model-row-name", "{n}" }
+                                if !q.is_empty() { span { class: "model-row-quant", "{q}" } }
+                                span { class: "model-row-right",
+                                    if checked { Icon { name: "check", size: 20 } } else if i < 9 { "{i + 1}" }
+                                }
+                            }
+                        }
                     }
                 }
+                div { class: "menu-sep" }
+                if !levels.is_empty() {
+                    div { class: "menu-sub",
+                        div { class: "model-row sub-trigger", onclick: move |e: MouseEvent| e.stop_propagation(),
+                            span { class: "model-row-name", "Effort" }
+                            span { class: "model-row-right dim", "{effective.clone().map(|e| effort_label(&e)).unwrap_or_default()}" Icon { name: "chevron-right", size: 16 } }
+                        }
+                        div { class: "submenu",
+                            for l in levels.clone().into_iter() {
+                                {
+                                    let checked = effective.as_deref() == Some(l.as_str());
+                                    let is_default = info.as_ref().and_then(|i| i.default_effort.as_deref()) == Some(l.as_str());
+                                    let level = l.clone();
+                                    rsx! {
+                                        button { key: "{l}", class: "model-row",
+                                            onclick: move |_| actions::set_effort(app, Some(level.clone())),
+                                            span { class: "model-row-name", "{effort_label(&l)}" }
+                                            if is_default { span { class: "model-row-quant", "default" } }
+                                            span { class: "model-row-right", if checked { Icon { name: "check", size: 18 } } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "menu-sep" }
+                }
+                button { class: "model-row",
+                    onclick: move |_| view.set(View::Models),
+                    span { class: "model-row-name", "Download models…" }
+                    span { class: "model-row-right", Icon { name: "chevron-right", size: 16 } }
+                }
             }
-            MenuSeparator {}
-            MenuItem { label: "Manage models…", icon: "box", onclick: move |_| view.set(View::Models) }
         }
     }
 }
