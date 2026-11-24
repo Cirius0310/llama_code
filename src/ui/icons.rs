@@ -1,0 +1,79 @@
+//! Inline SVG line icons. Paths adapted from Lucide (ISC license).
+
+use dioxus::prelude::*;
+
+fn path_for(name: &str) -> &'static str {
+    match name {
+        "menu" => r#"<path d="M4 6h16M4 12h10M4 18h16"/>"#,
+        "sidebar" => r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M8.5 9v6"/>"#,
+        "back" => r#"<path d="m15 18-6-6 6-6"/>"#,
+        "forward" => r#"<path d="m9 18 6-6-6-6"/>"#,
+        "chevron-down" => r#"<path d="m6 9 6 6 6-6"/>"#,
+        "chevron-right" => r#"<path d="m9 18 6-6-6-6"/>"#,
+        "plus" => r#"<path d="M12 5v14M5 12h14"/>"#,
+        "search" => r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>"#,
+        "box" => r#"<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>"#,
+        "settings" => {
+            r#"<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>"#
+        }
+        "dots" => {
+            r#"<circle cx="5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="19" cy="12" r="1.2" fill="currentColor"/>"#
+        }
+        "list" => {
+            r#"<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r=".9" fill="currentColor"/><circle cx="4.5" cy="12" r=".9" fill="currentColor"/><circle cx="4.5" cy="18" r=".9" fill="currentColor"/>"#
+        }
+        "terminal" => r#"<path d="m5 7 5 5-5 5M12 19h7"/>"#,
+        "diff" => {
+            r#"<rect x="4" y="3" width="16" height="18" rx="2.5"/><path d="M12 7v6M9 10h6M9 17h6"/>"#
+        }
+        "folder" => {
+            r#"<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.5h7.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/>"#
+        }
+        "file" => {
+            r#"<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>"#
+        }
+        "minimize" => r#"<path d="m6 9 6 6 6-6"/>"#,
+        "maximize" => r#"<path d="m12 4 8 8-8 8-8-8z"/>"#,
+        "close" => r#"<path d="M6 6l12 12M18 6 6 18"/>"#,
+        "stop" => {
+            r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>"#
+        }
+        "arrow-up" => r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#,
+        "copy" => {
+            r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#
+        }
+        "check" => r#"<path d="M5 12.5 10 17 19 7"/>"#,
+        "laptop" => r#"<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>"#,
+        "branch" => {
+            r#"<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-11.5 7.5"/>"#
+        }
+        "server" => {
+            r#"<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>"#
+        }
+        "refresh" => r#"<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>"#,
+        "expand" => r#"<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>"#,
+        "llama" => {
+            r#"<path d="M8 21v-6c-2 0-3-1.5-3-3.5V7l1.5-3L8 6h2l1-2 1 3v4h4c2 0 3 1.5 3 3.5V21M13 21v-4M16 21v-4"/>"#
+        }
+        _ => r#"<circle cx="12" cy="12" r="8"/>"#,
+    }
+}
+
+#[component]
+pub fn Icon(name: String, #[props(default = 18)] size: u32) -> Element {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{}</svg>"#,
+        path_for(&name)
+    );
+    rsx! { span { class: "icon", dangerous_inner_html: "{svg}" } }
+}
+
+/// The clay "working" spinner (rotating dots).
+#[component]
+pub fn Spinner() -> Element {
+    rsx! {
+        span { class: "clay-spinner",
+            dangerous_inner_html: r#"<svg width="16" height="16" viewBox="0 0 16 16"><circle cx="3" cy="12.5" r="1.7"/><circle cx="6.5" cy="9" r="1.7"/><circle cx="10" cy="5.5" r="1.7"/><circle cx="13" cy="2.8" r="1.4"/></svg>"#
+        }
+    }
+}

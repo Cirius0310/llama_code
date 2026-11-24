@@ -1,0 +1,110 @@
+//! Inline permission prompt shown above the composer.
+
+use dioxus::prelude::*;
+
+use super::actions;
+use super::diffview::{CodeBlock, DiffBlock};
+use super::highlight;
+use super::icons::Icon;
+use super::state::use_app;
+use crate::agent::PermissionReply;
+use crate::agent::permissions::rule_key;
+use crate::tools::{self, ToolContext};
+
+#[component]
+pub fn PermissionCard() -> Element {
+    let app = use_app();
+    let mut feedback = use_signal(String::new);
+    let dark = app.config.read().theme != "light";
+    let run = app.run.read();
+    let Some(p) = run.pending.as_ref() else {
+        return rsx! {};
+    };
+    let name = p.name.clone();
+    let args = p.args.clone();
+    let ctx = ToolContext::new(app.session.read().project.clone());
+    let summary = tools::summarize(&name, &args, Some(&ctx));
+    let arg = |k: &str| {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let (question, always) = match name.as_str() {
+        "Bash" => (
+            "Allow this command?".to_string(),
+            format!(
+                "Always allow `{}` commands",
+                rule_key(&name, &args)
+                    .trim_start_matches("Bash(")
+                    .trim_end_matches(')')
+            ),
+        ),
+        "Edit" => (
+            format!("Allow edit to {summary}?"),
+            "Allow all edits this session".to_string(),
+        ),
+        "Write" => (
+            format!("Allow writing {summary}?"),
+            "Allow all edits this session".to_string(),
+        ),
+        _ => (format!("Allow {name}?"), format!("Always allow {name}")),
+    };
+    let preview: Element = match name.as_str() {
+        "Bash" => {
+            let cmd = arg("command");
+            let html = highlight::highlight(&cmd, "bash", dark);
+            let desc = arg("description");
+            rsx! {
+                if !desc.is_empty() { div { class: "perm-desc", "{desc}" } }
+                div { class: "code-block cmd", pre { code { span { class: "prompt", "$ " } span { dangerous_inner_html: "{html}" } } } }
+            }
+        }
+        "Edit" => {
+            let diff = tools::fs::unified_diff(&summary, &arg("old_string"), &arg("new_string"));
+            rsx! { DiffBlock { diff, path: summary.clone(), dark, max_height: 260 } }
+        }
+        "Write" => {
+            let path = ctx.resolve(&arg("file_path"));
+            match std::fs::read_to_string(&path) {
+                Ok(old) => {
+                    let diff = tools::fs::unified_diff(&summary, &old, &arg("content"));
+                    rsx! { DiffBlock { diff, path: summary.clone(), dark, max_height: 260 } }
+                }
+                Err(_) => {
+                    rsx! { CodeBlock { code: arg("content"), hint: highlight::hint_for_path(&summary), dark, added: true, max_height: 260 } }
+                }
+            }
+        }
+        _ => {
+            let json = serde_json::to_string_pretty(&args).unwrap_or_default();
+            rsx! { div { class: "code-block", pre { "{json}" } } }
+        }
+    };
+    let mut deny = move || {
+        let f = feedback();
+        feedback.set(String::new());
+        actions::reply_permission(app, PermissionReply::Deny(Some(f)));
+    };
+    rsx! {
+        div { class: "perm-card",
+            div { class: "perm-head",
+                Icon { name: if name == "Bash" { "terminal" } else { "file" }, size: 17 }
+                span { class: "perm-q", "{question}" }
+            }
+            {preview}
+            div { class: "perm-actions",
+                button { class: "btn primary", onclick: move |_| actions::reply_permission(app, PermissionReply::Allow),
+                    "Allow once"
+                }
+                button { class: "btn", onclick: move |_| actions::reply_permission(app, PermissionReply::AlwaysAllow), "{always}" }
+                input { class: "perm-input", placeholder: "Or tell it what to do instead",
+                    value: "{feedback}",
+                    oninput: move |e| feedback.set(e.value()),
+                    onkeydown: move |e: KeyboardEvent| if e.key() == Key::Enter { deny() },
+                }
+                button { class: "btn", onclick: move |_| deny(), "Deny" }
+            }
+        }
+    }
+}

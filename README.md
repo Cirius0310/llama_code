@@ -7,9 +7,12 @@ set of coding tools to work on a project folder — all on your machine.
 
 ## Features (v1)
 
-- **Desktop app** (Dioxus): sessions sidebar grouped by project, streaming transcript with
-  markdown, collapsible "thinking", tool-call cards with inline diffs, permission prompts,
-  a pinned task list, context-usage meter, dark/light theme.
+- **Desktop app** (Dioxus), laid out like the Claude Code desktop app: frameless window with
+  its own title bar, sessions sidebar grouped by project (search, rename, delete), streaming
+  transcript where tool calls collapse into one summary line per run and expand into steps
+  (highlighted `$ command` blocks, line-numbered diffs, copy buttons), permission prompts,
+  message queue while the agent works, model / permission / context controls under the input,
+  and right-hand panes for session details, changes (git diff), a terminal and a file browser.
 - **llama.cpp auto-build**: on launch it compares the installed build with `master`
   (`git ls-remote`) and offers to build the update. Builds use CUDA (GPU arch detected via
   `nvidia-smi`), Vulkan or CPU, install to `builds/<commit>/`, and keep the previous build
@@ -60,4 +63,8 @@ llama_code run "fix the failing test" --cwd ./proj --mode ask   # headless agent
 cargo test
 ```
 
-`LLAMA_CODE_AUTOPROMPT="..."` sends a prompt on GUI startup (handy for smoke tests).
+Dev aids for smoke tests: `LLAMA_CODE_AUTOPROMPT="..."` sends a prompt on startup,
+`LLAMA_CODE_PANE=info|diff|terminal|files` opens a pane, `LLAMA_CODE_EXPAND_TOOLS=1` expands
+tool groups.
+
+Icons are adapted from [Lucide](https://lucide.dev) (ISC license).

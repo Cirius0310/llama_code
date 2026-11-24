@@ -162,16 +162,22 @@ fn AgentSection() -> Element {
         section { class: "card",
             div { class: "card-head", h2 { "Agent" } }
             div { class: "form",
-                label { "Default permission mode"
-                    select { class: "input",
-                        onchange: move |e| {
-                            let m = PermissionMode::from_key(&e.value());
-                            *core.mode.lock().unwrap() = m;
-                            config.write().permission_mode = m;
-                            app.save_config();
-                        },
+                label { class: "wide", "Default permission mode"
+                    div { class: "segmented",
                         for m in PermissionMode::ALL {
-                            option { value: "{m.key()}", selected: m == cfg.permission_mode, "{m.label()}" }
+                            {
+                                let core = core.clone();
+                                rsx! {
+                                    button { key: "{m.key()}", class: if m == cfg.permission_mode { "on" } else { "" },
+                                        onclick: move |_| {
+                                            *core.mode.lock().unwrap() = m;
+                                            config.write().permission_mode = m;
+                                            app.save_config();
+                                        },
+                                        "{m.label()}"
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -180,10 +186,13 @@ fn AgentSection() -> Element {
                         onchange: move |e| { if let Ok(v) = e.value().parse() { config.write().max_iterations = v; app.save_config(); } } }
                 }
                 label { "Theme"
-                    select { class: "input",
-                        onchange: move |e| { config.write().theme = e.value(); app.save_config(); },
-                        option { value: "dark", selected: cfg.theme == "dark", "Dark" }
-                        option { value: "light", selected: cfg.theme == "light", "Light" }
+                    div { class: "segmented",
+                        for (key, label) in [("dark", "Dark"), ("light", "Light")] {
+                            button { key: "{key}", class: if cfg.theme == key { "on" } else { "" },
+                                onclick: move |_| { config.write().theme = key.into(); app.save_config(); },
+                                "{label}"
+                            }
+                        }
                     }
                 }
                 label { class: "check",

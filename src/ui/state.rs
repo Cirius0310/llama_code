@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use dioxus::prelude::*;
 use serde_json::Value;
@@ -23,6 +24,8 @@ pub struct Core {
     pub mode: Arc<Mutex<PermissionMode>>,
     /// Tool contexts per session (keeps Bash cwd and todos between turns).
     pub tool_ctx: Mutex<HashMap<String, ToolContext>>,
+    /// Shell contexts for the Terminal pane, per project.
+    pub term_ctx: Mutex<HashMap<PathBuf, ToolContext>>,
     pub vram_mib: Option<u64>,
 }
 
@@ -37,6 +40,16 @@ impl Core {
         c.cancel = CancellationToken::new();
         c
     }
+
+    pub fn terminal_context(&self, project: &std::path::Path) -> ToolContext {
+        let mut map = self.term_ctx.lock().unwrap();
+        let ctx = map
+            .entry(project.to_path_buf())
+            .or_insert_with(|| ToolContext::new(project.to_path_buf()));
+        let mut c = ctx.clone();
+        c.cancel = CancellationToken::new();
+        c
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -44,6 +57,26 @@ pub enum View {
     Chat,
     Models,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pane {
+    Info,
+    Terminal,
+    Diff,
+    Files,
+}
+
+impl Pane {
+    pub fn from_key(k: &str) -> Option<Pane> {
+        match k {
+            "info" => Some(Pane::Info),
+            "terminal" => Some(Pane::Terminal),
+            "diff" => Some(Pane::Diff),
+            "files" => Some(Pane::Files),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -68,10 +101,12 @@ pub struct PendingPermission {
 #[derive(Default)]
 pub struct RunState {
     pub running: bool,
+    pub started: Option<Instant>,
     pub content: String,
     pub reasoning: String,
     pub streaming_tool: Option<String>,
     pub running_tools: HashSet<String>,
+    pub tool_started: HashMap<String, Instant>,
     pub pending: Option<PendingPermission>,
     pub status: Option<String>,
     pub error: Option<String>,
@@ -101,6 +136,13 @@ pub struct DownloadState {
     pub cancel: CancellationToken,
 }
 
+#[derive(Clone, PartialEq)]
+pub struct TermEntry {
+    pub command: String,
+    pub output: Option<String>,
+    pub is_error: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct AppState {
     pub config: Signal<Config>,
@@ -111,8 +153,21 @@ pub struct AppState {
     pub build: Signal<BuildState>,
     pub view: Signal<View>,
     pub downloads: Signal<Vec<DownloadState>>,
-    /// Bumped to make the models page rescan the disk.
+    /// Bumped to make model lists rescan the disk.
     pub models_rev: Signal<u64>,
+    pub pane: Signal<Option<Pane>>,
+    pub sidebar_open: Signal<bool>,
+    /// Messages typed while the agent was busy; sent in order afterwards.
+    pub queue: Signal<Vec<String>>,
+    /// File to focus in the Diff pane.
+    pub diff_focus: Signal<Option<String>>,
+    pub terminal: Signal<Vec<TermEntry>>,
+    /// Bumped once per second while a run is active (drives elapsed timers).
+    pub tick: Signal<u64>,
+    /// Id of the open popover menu (one at a time).
+    pub menu: Signal<Option<String>>,
+    /// Visited session ids and the current position (back/forward).
+    pub nav: Signal<(Vec<String>, usize)>,
 }
 
 impl AppState {
@@ -135,6 +190,11 @@ impl AppState {
             .cloned()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    pub fn toggle_pane(&mut self, p: Pane) {
+        let cur = *self.pane.read();
+        self.pane.set(if cur == Some(p) { None } else { Some(p) });
     }
 }
 

@@ -1,0 +1,118 @@
+//! Session details pane: environment, context usage, tasks, outputs.
+
+use dioxus::prelude::*;
+
+use super::diff::git_branch;
+use crate::llama::build::short;
+use crate::tools::Display;
+use crate::ui::icons::Icon;
+use crate::ui::state::{Pane, ServerStatus, use_app};
+
+#[component]
+pub fn InfoPane() -> Element {
+    let mut app = use_app();
+    let session = app.session.read();
+    let project = session.project.clone();
+    let name = project
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "/".into());
+    let path = project.display().to_string();
+    let p2 = project.clone();
+    let branch = use_resource(move || {
+        let p = p2.clone();
+        async move {
+            tokio::spawn(async move { git_branch(&p).await })
+                .await
+                .ok()
+                .flatten()
+        }
+    });
+    let server = app.server.read().clone();
+    let (dot, server_text) = match &server {
+        ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
+        ServerStatus::Starting(s) => ("dot-busy", s.clone()),
+        ServerStatus::Ready { model, .. } => ("dot-ok", model.clone()),
+        ServerStatus::Error(e) => ("dot-err", e.clone()),
+    };
+    let n_ctx = match &server {
+        ServerStatus::Ready { n_ctx: Some(n), .. } => *n,
+        _ => app.config.read().ctx_size as u64,
+    };
+    let used = session
+        .last_usage
+        .map(|u| u.prompt_tokens + u.completion_tokens)
+        .unwrap_or(0);
+    let pct = (used as f64 / n_ctx.max(1) as f64 * 100.0).min(100.0);
+    let mut outputs: Vec<String> = Vec::new();
+    for m in &session.messages {
+        for c in m.tool_calls.iter().flatten() {
+            if let Some(Display::Diff { path, .. }) = session
+                .tool_results
+                .get(&c.id)
+                .and_then(|r| r.display.as_ref())
+                && !outputs.contains(path)
+            {
+                outputs.push(path.clone());
+            }
+        }
+    }
+    let todos = session.todos.clone();
+    let installed = app.build.read().installed.clone();
+
+    rsx! {
+        div { class: "info-pane",
+            section { class: "info-sec",
+                div { class: "info-h", "Environment" }
+                div { class: "info-row", Icon { name: "laptop", size: 17 } span { "This computer" } }
+                div { class: "info-row", title: "{path}", Icon { name: "folder", size: 17 }
+                    span { class: "ellipsis", "{name}" span { class: "muted", " · {path}" } }
+                }
+                if let Some(Some(b)) = branch.read().clone() {
+                    div { class: "info-row", Icon { name: "branch", size: 17 } span { "{b}" } }
+                }
+                div { class: "info-row", title: "{server_text}", Icon { name: "server", size: 17 }
+                    span { class: "ellipsis", "{server_text}" }
+                    span { class: "dot {dot}" }
+                }
+                div { class: "info-row muted small", Icon { name: "llama", size: 17 }
+                    span { "llama.cpp " span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" } }
+                }
+            }
+            section { class: "info-sec",
+                div { class: "info-row between",
+                    span { class: "info-h inline", "Context" }
+                    span { class: "ctx-inline",
+                        span { class: "muted", "{pct:.0}%" }
+                        span { class: "mini-bar", span { class: "mini-fill", style: "width: {pct:.0}%" } }
+                    }
+                }
+                div { class: "muted small", "{used} of {n_ctx} tokens" }
+            }
+            if !todos.is_empty() {
+                section { class: "info-sec",
+                    div { class: "info-h", "Tasks" }
+                    for (i, t) in todos.into_iter().enumerate() {
+                        div { key: "{i}", class: "info-row task {t.status}",
+                            span { class: "check-box", if t.status == "completed" { Icon { name: "check", size: 12 } } }
+                            span { "{t.content}" }
+                        }
+                    }
+                }
+            }
+            section { class: "info-sec",
+                div { class: "info-h", "Outputs" }
+                if outputs.is_empty() { div { class: "muted small", "Files the agent changes appear here." } }
+                for o in outputs.into_iter() {
+                    button { key: "{o}", class: "info-row link-row",
+                        onclick: {
+                            let o = o.clone();
+                            move |_| { app.diff_focus.set(Some(o.clone())); app.pane.set(Some(Pane::Diff)); }
+                        },
+                        Icon { name: "file", size: 17 } span { class: "ellipsis", "{o}" }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -27,13 +27,18 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
     let mut server = app.server;
     let mut app = app;
 
-    session.write().messages.push(ChatMessage::user(&text));
+    let project = session.read().project.clone();
+    session
+        .write()
+        .messages
+        .push(ChatMessage::user(with_file_refs(&text, &project)));
     let _ = session.write().save();
     app.refresh_sessions();
 
     let cancel = CancellationToken::new();
     *run.write() = RunState {
         running: true,
+        started: Some(std::time::Instant::now()),
         status: Some("Preparing…".into()),
         cancel: Some(cancel.clone()),
         ..Default::default()
@@ -145,7 +150,9 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
                     w.streaming_tool = None;
                 }
                 AgentEvent::ToolStart { id } => {
-                    run.write().running_tools.insert(id);
+                    let mut w = run.write();
+                    w.tool_started.insert(id.clone(), std::time::Instant::now());
+                    w.running_tools.insert(id);
                 }
                 AgentEvent::PermissionRequest {
                     id,
@@ -195,13 +202,45 @@ pub fn send_message(app: AppState, core: Arc<Core>, text: String) {
                     w.streaming_tool = None;
                     w.running_tools.clear();
                     w.cancel = None;
+                    w.started = None;
+                    let cancelled = r.cancelled;
                     drop(w);
                     app.refresh_sessions();
+                    // Send the next queued message, unless the user pressed Stop.
+                    if !cancelled && !app.queue.read().is_empty() {
+                        let next = app.queue.write().remove(0);
+                        send_message(app, core.clone(), next);
+                    }
                     break;
                 }
             }
         }
     });
+}
+
+/// Append a hint for `@path` mentions that point at existing files.
+fn with_file_refs(text: &str, project: &std::path::Path) -> String {
+    let refs: Vec<&str> = text
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix('@'))
+        .map(|w| w.trim_end_matches([',', '.', ';', ':', ')']))
+        .filter(|w| {
+            let p = std::path::Path::new(w);
+            if p.is_absolute() {
+                p.is_file()
+            } else {
+                project.join(p).is_file()
+            }
+        })
+        .collect();
+    if refs.is_empty() {
+        text.to_string()
+    } else {
+        format!(
+            "{text}\n\n(Referenced files: {}. Read them before answering.)",
+            refs.join(", ")
+        )
+    }
 }
 
 pub fn stop(app: AppState) {
@@ -246,6 +285,7 @@ pub fn open_session(app: AppState, id: &str) {
     let mut app = app;
     match Session::load(id) {
         Ok(s) => {
+            push_nav(app, &s.id);
             app.session.set(s);
             app.run.set(RunState::default());
             app.view.set(View::Chat);
@@ -417,4 +457,67 @@ pub fn select_model(app: AppState, path: PathBuf) {
     let mut config = app.config;
     config.write().model_path = Some(path);
     app.save_config();
+}
+
+fn push_nav(app: AppState, id: &str) {
+    let mut nav = app.nav;
+    let mut n = nav.write();
+    if n.0.get(n.1).map(String::as_str) == Some(id) {
+        return;
+    }
+    let keep = if n.0.is_empty() { 0 } else { n.1 + 1 };
+    n.0.truncate(keep);
+    n.0.push(id.to_string());
+    n.1 = n.0.len() - 1;
+}
+
+/// Move back (-1) or forward (+1) through visited sessions.
+pub fn nav_step(app: AppState, delta: i32) {
+    if app.run.read().running {
+        return;
+    }
+    let mut nav = app.nav;
+    let target = {
+        let n = nav.read();
+        let i = n.1 as i64 + delta as i64;
+        if i < 0 || i as usize >= n.0.len() {
+            return;
+        }
+        (i as usize, n.0[i as usize].clone())
+    };
+    nav.write().1 = target.0;
+    let mut app = app;
+    match Session::load(&target.1) {
+        Ok(s) => {
+            app.session.set(s);
+            app.run.set(RunState::default());
+            app.view.set(View::Chat);
+        }
+        Err(_) => {
+            nav.write().0.remove(target.0);
+            let len = nav.read().0.len();
+            nav.write().1 = target.0.min(len.saturating_sub(1));
+        }
+    }
+}
+
+pub fn rename_session(app: AppState, id: &str, title: String) {
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return;
+    }
+    let mut app = app;
+    if app.session.read().id == id {
+        app.session.write().title = title;
+        let _ = app.session.write().save();
+    } else if let Ok(mut s) = Session::load(id) {
+        s.title = title;
+        let _ = s.save();
+    }
+    app.refresh_sessions();
+}
+
+pub fn rename_current(app: AppState, title: String) {
+    let id = app.session.read().id.clone();
+    rename_session(app, &id, title);
 }

@@ -1,0 +1,332 @@
+//! Turns a session's message list into display blocks (Claude Code style):
+//! user bubbles, assistant text, thinking, and grouped runs of tool calls.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use crate::llama::client::{ChatMessage, ToolCall};
+use crate::tools::{self, Display, ToolOutput};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepState {
+    Done,
+    Error,
+    Running,
+    Waiting,
+    Queued,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub call: ToolCall,
+    pub args: Value,
+    pub result: Option<ToolOutput>,
+    pub state: StepState,
+}
+
+impl Step {
+    pub fn name(&self) -> &str {
+        &self.call.function.name
+    }
+
+    fn arg(&self, k: &str) -> &str {
+        self.args.get(k).and_then(|v| v.as_str()).unwrap_or("")
+    }
+
+    /// File name only (for compact summaries).
+    pub fn file_name(&self) -> String {
+        let p = self.arg("file_path");
+        p.rsplit('/').next().unwrap_or(p).to_string()
+    }
+
+    /// Title of the step when the group is expanded.
+    pub fn title(&self) -> String {
+        let done = matches!(self.state, StepState::Done | StepState::Error);
+        if !done {
+            match self.name() {
+                "Read" => return format!("Read {}", self.file_name()),
+                "Write" => return format!("Write {}", self.file_name()),
+                "Edit" => return format!("Edit {}", self.file_name()),
+                _ => {}
+            }
+        }
+        match self.name() {
+            "Bash" => {
+                let d = self.arg("description");
+                if d.is_empty() {
+                    "Ran a command".into()
+                } else {
+                    d.to_string()
+                }
+            }
+            "Read" => format!("Read {}", self.file_name()),
+            "Write" => {
+                let created = self
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| r.content.starts_with("Created"));
+                format!(
+                    "{} {}",
+                    if created { "Created" } else { "Wrote" },
+                    self.file_name()
+                )
+            }
+            "Edit" => format!("Edited {}", self.file_name()),
+            "Glob" => format!("Found files matching {}", self.arg("pattern")),
+            "Grep" => format!("Searched for {}", self.arg("pattern")),
+            "LS" => {
+                let p = self.arg("path");
+                if p.is_empty() {
+                    "Listed the project".into()
+                } else {
+                    format!("Listed {p}")
+                }
+            }
+            "TodoWrite" => "Updated tasks".into(),
+            other => format!("Used {other}"),
+        }
+    }
+
+    /// Diff stats (+added, -removed) for edits.
+    pub fn diff_stats(&self) -> Option<(usize, usize, String)> {
+        match self.result.as_ref()?.display.as_ref()? {
+            Display::Diff { diff, path } => {
+                let add = diff
+                    .lines()
+                    .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                    .count();
+                let del = diff
+                    .lines()
+                    .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                    .count();
+                Some((add, del, path.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    User(String),
+    Thinking(String),
+    Text(String),
+    Tools(Vec<Step>),
+}
+
+pub struct RunView<'a> {
+    pub running: bool,
+    pub running_tools: &'a HashSet<String>,
+    pub pending: Option<&'a str>,
+}
+
+pub fn build(
+    messages: &[ChatMessage],
+    results: &HashMap<String, ToolOutput>,
+    run: &RunView,
+) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    for m in messages {
+        match m.role.as_str() {
+            "user" => blocks.push(Block::User(m.content.clone().unwrap_or_default())),
+            "assistant" => {
+                if let Some(r) = m
+                    .reasoning_content
+                    .as_ref()
+                    .filter(|r| !r.trim().is_empty())
+                {
+                    blocks.push(Block::Thinking(r.clone()));
+                }
+                if let Some(t) = m.content.as_ref().filter(|t| !t.trim().is_empty()) {
+                    blocks.push(Block::Text(t.clone()));
+                }
+                for call in m.tool_calls.iter().flatten() {
+                    let result = results.get(&call.id).cloned();
+                    let state = match &result {
+                        Some(r) if r.content.contains("interrupted by the user") => {
+                            StepState::Interrupted
+                        }
+                        Some(r) if r.is_error => StepState::Error,
+                        Some(_) => StepState::Done,
+                        None if run.pending == Some(call.id.as_str()) => StepState::Waiting,
+                        None if run.running_tools.contains(&call.id) => StepState::Running,
+                        None if run.running => StepState::Queued,
+                        None => StepState::Interrupted,
+                    };
+                    let step = Step {
+                        args: tools::parse_args(&call.function.arguments).unwrap_or(Value::Null),
+                        call: call.clone(),
+                        result,
+                        state,
+                    };
+                    match blocks.last_mut() {
+                        Some(Block::Tools(steps)) => steps.push(step),
+                        _ => blocks.push(Block::Tools(vec![step])),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        one.to_string()
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// One-line summary of a finished group, e.g. "Read main.rs, edited 2 files, ran a command".
+pub fn summarize(steps: &[Step]) -> String {
+    let mut reads = Vec::new();
+    let mut edits: Vec<String> = Vec::new();
+    let mut commands = 0;
+    let mut searches = 0;
+    let mut lists = 0;
+    let mut todos = 0;
+    let mut other = 0;
+    for s in steps {
+        match s.name() {
+            "Read" => reads.push(s.file_name()),
+            "Edit" | "Write" => {
+                let f = s.file_name();
+                if !edits.contains(&f) {
+                    edits.push(f);
+                }
+            }
+            "Bash" => commands += 1,
+            "Glob" | "Grep" => searches += 1,
+            "LS" => lists += 1,
+            "TodoWrite" => todos += 1,
+            _ => other += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    match reads.len() {
+        0 => {}
+        1 => parts.push(format!("read {}", reads[0])),
+        n => parts.push(format!("read {n} files")),
+    }
+    match edits.len() {
+        0 => {}
+        1 => parts.push(format!("edited {}", edits[0])),
+        n => parts.push(format!("edited {n} files")),
+    }
+    if commands > 0 {
+        parts.push(format!("ran {}", plural(commands, "a command", "commands")));
+    }
+    if searches > 0 {
+        parts.push(format!("searched {}", plural(searches, "once", "times")));
+    }
+    if lists > 0 {
+        parts.push(format!(
+            "listed {}",
+            plural(lists, "a directory", "directories")
+        ));
+    }
+    if todos > 0 {
+        parts.push("updated tasks".into());
+    }
+    if other > 0 {
+        parts.push(format!("used {}", plural(other, "a tool", "tools")));
+    }
+    let s = parts.join(", ");
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llama::client::FunctionCall;
+
+    fn call(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        }
+    }
+
+    fn assistant(text: Option<&str>, calls: Vec<ToolCall>) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: text.map(String::from),
+            tool_calls: (!calls.is_empty()).then_some(calls),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn groups_consecutive_tool_calls_across_messages() {
+        let msgs = vec![
+            ChatMessage::user("fix it"),
+            assistant(
+                None,
+                vec![call("a", "Read", r#"{"file_path":"src/calc.py"}"#)],
+            ),
+            ChatMessage::tool("a", "1\tx"),
+            assistant(
+                None,
+                vec![call("b", "Edit", r#"{"file_path":"src/calc.py"}"#)],
+            ),
+            ChatMessage::tool("b", "ok"),
+            assistant(
+                Some("Now testing."),
+                vec![call("c", "Bash", r#"{"command":"pytest"}"#)],
+            ),
+        ];
+        let mut results = HashMap::new();
+        results.insert("a".to_string(), ToolOutput::ok("1\tx"));
+        results.insert("b".to_string(), ToolOutput::ok("Edited"));
+        let running: HashSet<String> = ["c".to_string()].into();
+        let blocks = build(
+            &msgs,
+            &results,
+            &RunView {
+                running: true,
+                running_tools: &running,
+                pending: None,
+            },
+        );
+        assert_eq!(blocks.len(), 4);
+        assert!(matches!(&blocks[1], Block::Tools(s) if s.len() == 2));
+        assert!(matches!(&blocks[2], Block::Text(t) if t == "Now testing."));
+        match &blocks[3] {
+            Block::Tools(s) => assert_eq!(s[0].state, StepState::Running),
+            b => panic!("unexpected {b:?}"),
+        }
+        if let Block::Tools(s) = &blocks[1] {
+            assert_eq!(summarize(s), "Read calc.py, edited calc.py");
+        }
+    }
+
+    #[test]
+    fn summary_counts() {
+        let mk = |n: &str, a: &str| Step {
+            call: call("x", n, a),
+            args: tools::parse_args(a).unwrap(),
+            result: None,
+            state: StepState::Done,
+        };
+        let s = vec![
+            mk("Read", r#"{"file_path":"a.rs"}"#),
+            mk("Read", r#"{"file_path":"b.rs"}"#),
+            mk("Bash", r#"{"command":"ls"}"#),
+            mk("Bash", r#"{"command":"ls"}"#),
+            mk("Grep", r#"{"pattern":"x"}"#),
+        ];
+        assert_eq!(summarize(&s), "Read 2 files, ran 2 commands, searched once");
+    }
+}
