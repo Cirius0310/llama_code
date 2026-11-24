@@ -1,0 +1,85 @@
+# Llama Code
+
+A local coding agent desktop app in Rust: a Dioxus 0.7 desktop UI (WebKitGTK webview) modeled on
+the Claude Code desktop app, driving `llama-server` from a llama.cpp checkout it builds itself.
+Private repo `Cirius0310/llama_code`, branch `main`. The user runs it on KDE Plasma 6 (Wayland)
+with an NVIDIA GPU.
+
+## Map
+
+- `src/agent/`: agent loop (`run`), system prompt, permissions, context compaction (`compact.rs`).
+- `src/tools/`: tools the model gets (`definitions()` in `mod.rs`): `fs.rs` (Read/Write/Edit/LS),
+  `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
+  tasks with live output; background tasks are reported to the model once, as `<task-notification>`).
+- `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server), `client.rs`
+  (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`).
+- `src/models/`: Hugging Face search/downloads, GGUF metadata.
+- `src/ui/`: `mod.rs` (launch, root `App`), `state.rs` (signals), `actions.rs` (sending, runs,
+  wake-ups, rewind/edit), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
+  unit-tested), `transcript.rs`, `composer.rs`, `panes/` (info, diff, terminal, files, tasks),
+  `automation.rs` (test bridge). Styles: `assets/style.css` (palette in CSS variables at the top).
+  Icons: `ui/icons.rs` (Lucide paths).
+- `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
+  `src/cli.rs` (`llama_code run|build|download|install|...`).
+
+## Commands
+
+```bash
+cargo build
+cargo clippy --all-targets          # keep at zero warnings
+cargo test                          # unit tests (fast)
+cargo test --test gui -- --ignored --test-threads=1 --skip update_llama_cpp   # GUI suite, ~4-5 min
+cargo test --test gui -- --ignored --test-threads=1 <name>                     # one GUI test
+cargo build --release && ./target/release/llama_code install                   # update the user's installed app
+```
+
+Before committing: clippy clean, unit tests and the full GUI suite pass, and `pgrep -c llama-server`
+prints 0 afterwards (no stray servers). After a finished feature: commit and push to `main`, then
+reinstall the release build so the KDE menu launcher runs the new version.
+
+## Testing rules
+
+- Verify UI work in the real app, not just unit tests. GUI tests (`tests/gui.rs`) run the app on a
+  private Xvfb display with openbox, drive it with `xdotool`, and read state through the automation
+  bridge (`LLAMA_CODE_AUTOMATION_PORT`). Each test gets temp config, sessions and project dirs.
+- Never send input to, or open windows on, the user's real desktop. Never run a nested compositor
+  or desktop component (e.g. `kwin_wayland --virtual`) on the user's session D-Bus or `~/.config`:
+  one did once and disabled all of the user's KWin shortcuts until they logged out. If one is
+  really needed, use `dbus-run-session` and separate `XDG_CONFIG_HOME`/`XDG_RUNTIME_DIR`.
+- The app is a webview inside the binary, so the global "test web UIs in a CDP Chrome" rule doesn't
+  apply; use the Xvfb harness.
+- Look at the screenshots: `h.screenshot("name")` writes `target/tmp/gui-shots/<test>-<name>.png`,
+  and failing waits save `<test>-fail-*.png`. Read them to check the layout, not only the asserts.
+- Tests that need a model use `LLAMA_CODE_TEST_MODEL`, else Qwen3.5-9B Q8 (the user's default;
+  thinking + vision), else the configured model. Prompts in tests should be explicit enough
+  for a 9B model to follow reliably.
+- Add or update a GUI test for every user-visible change; add unit tests for pure logic.
+- Dev aids: `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
+  `LLAMA_CODE_EXPAND_TOOLS=1`; data/config/sessions dirs can be overridden with
+  `LLAMA_CODE_DATA_DIR`, `LLAMA_CODE_CONFIG_DIR`, `LLAMA_CODE_SESSIONS_DIR`.
+
+## Dioxus / webview gotchas
+
+- Text inputs are uncontrolled: update a signal in `oninput`, set the DOM value with
+  `widgets::set_input_value`. Binding `value:` to a signal drops keystrokes when typing fast.
+- `document::eval` that must return a value: send it over the channel and wait for an ack (see
+  `automation::eval_value`); otherwise the evaluator can be dropped before the result arrives.
+- After an action that re-renders, focus targets may not exist yet; focus with a short
+  `setTimeout` in JS.
+- `-apple-system` in the stylesheet matches `document.body.textContent` searches; scope text
+  checks in tests to the element you mean (e.g. `.transcript`).
+
+## Design
+
+- Match the Claude Code desktop app (the user sends screenshots as the reference): dark palette,
+  muted gray secondary text, clay accent, thin borders, hover-revealed actions with tooltips.
+  Keep the app's own name and llama logo; no Claude branding.
+- UI wording follows Claude Code too, e.g. tool-group lines like "Ran 2 commands, read notes.txt"
+  and tooltips like "Rewind to here".
+
+## User preferences
+
+- Use a `pkexec` popup when something needs root.
+- Never put the user's personal data (name, email, paths with their name) into requests to
+  external services.
+- Explain results in plain language; say what was verified and what wasn't.
