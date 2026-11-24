@@ -89,8 +89,9 @@ fn user_model() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Model for the tests: `LLAMA_CODE_TEST_MODEL`, else a downloaded Qwen3.5 4B (small and
-/// fast, with thinking and vision), else the user's configured model.
+/// Model for the tests: `LLAMA_CODE_TEST_MODEL`, else a downloaded Qwen3.5 9B or 4B (small,
+/// fast, with thinking and vision; the 9B follows instructions more reliably), else the
+/// user's configured model.
 fn test_model() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LLAMA_CODE_TEST_MODEL").map(PathBuf::from) {
         return p.is_file().then_some(p);
@@ -104,10 +105,13 @@ fn test_model() -> Option<PathBuf> {
         .map(|f| f.path())
         .filter(|p| {
             let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
-            n.starts_with("qwen3.5-4b") && n.ends_with(".gguf") && !n.contains("mmproj")
+            (n.starts_with("qwen3.5-9b") || n.starts_with("qwen3.5-4b"))
+                && n.ends_with(".gguf")
+                && !n.contains("mmproj")
         })
         .collect();
-    found.sort();
+    // Prefer the 9B.
+    found.sort_by_key(|p| !p.to_string_lossy().to_lowercase().contains("qwen3.5-9b"));
     found.into_iter().next().or_else(user_model)
 }
 
@@ -1491,6 +1495,52 @@ fn agent_reads_images_with_preview_and_viewer() {
         "document.querySelector('.viewer-name').textContent === 'first.png'",
         5,
     );
+    h.key("Escape");
+    h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn model_shows_images_inline_in_reply() {
+    let Some(h) = Harness::start(
+        "inlineimg",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    std::fs::create_dir_all(h.project.join("shots")).unwrap();
+    std::fs::write(h.project.join("shots/result-chart.png"), test_png_with("CODE 7381")).unwrap();
+
+    h.send_prompt(
+        "Show me the image shots/result-chart.png inline in your reply, using markdown image \
+         syntax, with a one-sentence caption. Don't use any tools.",
+    );
+    h.wait_idle(300);
+    // The image is shown in the reply, loaded from disk through the app.
+    h.wait_js(
+        "inline image loaded",
+        "(() => { const i = [...document.querySelectorAll('.md img')].pop(); return !!i && i.complete && i.naturalWidth === 640; })()",
+        10,
+    );
+    assert!(h.js_bool(
+        "[...document.querySelectorAll('.md img')].pop().getAttribute('src').startsWith('/localimg/')"
+    ));
+    h.screenshot("reply");
+
+    // Clicking it opens the viewer.
+    h.click(".md img");
+    h.wait_js(
+        "viewer shows the reply image",
+        "(() => { const i = document.querySelector('.viewer .viewer-img'); return !!i && i.complete && i.naturalWidth === 640; })()",
+        5,
+    );
+    h.screenshot("viewer");
     h.key("Escape");
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
     let mut h = h;

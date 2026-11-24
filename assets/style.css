@@ -496,3 +496,8 @@ select.input { appearance: none; -webkit-appearance: none; }
 .badge.subtle { color: var(--text-2); border-color: var(--line-2); }
 .set-control { max-width: 62%; }
 .set-control .segmented { flex-wrap: wrap; justify-content: flex-end; }
+
+/* images the model shows in its replies */
+.md img { display: block; max-width: 100%; max-height: 520px; margin: 6px 0; border-radius: 10px; border: 1px solid var(--line-2); cursor: zoom-in; background: #111; }
+.md img:hover { border-color: var(--faint); }
+.md-img-missing { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 14px; background: var(--raised); border-radius: 8px; padding: 2px 10px; }

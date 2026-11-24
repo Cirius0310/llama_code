@@ -6,6 +6,7 @@ mod blocks;
 mod composer;
 mod diffview;
 mod highlight;
+mod localimg;
 mod icons;
 mod markdown;
 mod models;
@@ -117,6 +118,22 @@ fn App() -> Element {
         }
     });
     automation::use_automation();
+    localimg::use_local_images();
+    // Clicking an image in a reply opens the viewer.
+    use_hook(move || {
+        spawn(async move {
+            let mut ev = document::eval(
+                "document.addEventListener('click', (e) => {
+                   const img = e.target.closest && e.target.closest('.md img');
+                   if (img) dioxus.send(img.getAttribute('src'));
+                 });
+                 await new Promise(() => {});",
+            );
+            while let Ok(src) = ev.recv::<String>().await {
+                app.view_image_url(&src);
+            }
+        });
+    });
     // Once-a-second tick while the agent runs, for elapsed timers.
     use_future(move || async move {
         loop {

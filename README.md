@@ -37,6 +37,8 @@ set of coding tools to work on a project folder — all on your machine.
   fetches the projector. The agent's Read tool also opens image files (png, jpg, webp, gif,
   bmp) and hands them to the model. Images show as thumbnails with a hover preview; click one
   for a full-screen viewer that pages through every image in the conversation (arrow keys, Esc).
+  The model can also show images in its replies with markdown (`![caption](shots/chart.png)`):
+  local image files are displayed inline; remote images are never loaded.
 - **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session
   "always allow" rules (per tool, or per program for Bash).
 - **Sessions** persisted as JSON and reloadable.
@@ -90,7 +92,7 @@ cargo test --test gui -- --ignored --test-threads=1 update           # builds th
 ```
 
 Tests use a small fast model with thinking and vision: `LLAMA_CODE_TEST_MODEL=<path.gguf>`,
-else a downloaded Qwen3.5 4B (`llama_code download unsloth/Qwen3.5-4B-GGUF --quant Q8_0`
+else a downloaded Qwen3.5 9B or 4B (`llama_code download unsloth/Qwen3.5-9B-GGUF --quant Q8_0`
 plus `--mmproj`), else the model in your config. Tests needing a model are skipped without one. Failure
 screenshots go to `target/tmp/gui-shots/`.
 

@@ -213,8 +213,22 @@ impl AppState {
 
     /// Open the image viewer on `key`, paging through every image in the conversation.
     pub fn view_image(&mut self, key: &str) {
-        let items = super::blocks::conversation_images(&self.session.read().messages);
-        if let Some(i) = items.iter().position(|v| v.key == key) {
+        self.view_image_where(|v| v.key == key);
+    }
+
+    /// Open the viewer on the image with this URL (images in the model's replies).
+    pub fn view_image_url(&mut self, url: &str) {
+        // The webview may report an absolute URL for a relative src.
+        let path = url.find("/localimg/").map(|i| &url[i..]).unwrap_or(url);
+        self.view_image_where(|v| v.url == path || v.url == url);
+    }
+
+    fn view_image_where(&mut self, pred: impl Fn(&super::blocks::ViewImage) -> bool) {
+        let items = {
+            let s = self.session.read();
+            super::blocks::conversation_images(&s.messages, Some(&s.project))
+        };
+        if let Some(i) = items.iter().position(pred) {
             self.viewer.set(Some((items, i)));
         }
     }

@@ -7,7 +7,7 @@ use super::composer::Composer;
 use super::diffview::{CodeBlock, DiffBlock};
 use super::highlight;
 use super::icons::{Icon, Spinner};
-use super::markdown::to_html;
+use super::markdown::{to_html, to_html_in};
 use super::permission::PermissionCard;
 use super::state::{Pane, use_app};
 use crate::tools::{Display, Todo};
@@ -126,6 +126,7 @@ pub fn ChatView() -> Element {
     let has_pending = run.pending.is_some();
     let empty = session.messages.is_empty() && !run.running;
     let project = session.project.display().to_string();
+    let project_path = session.project.clone();
 
     rsx! {
         div { class: "chat",
@@ -137,7 +138,7 @@ pub fn ChatView() -> Element {
                     for (i, b) in list.into_iter().enumerate() {
                         match b {
                             Block::User(t, imgs) => rsx! { UserBubble { key: "{i}", text: t, images: imgs } },
-                            Block::Text(t) => rsx! { div { key: "{i}", class: "md", dangerous_inner_html: to_html(&t, dark) } },
+                            Block::Text(t) => rsx! { div { key: "{i}", class: "md", dangerous_inner_html: to_html_in(&t, dark, Some(&project_path)) } },
                             Block::Thinking(t) => rsx! { Thinking { key: "{i}", text: t, live: false } },
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{i}", compaction: c, dark } },
                             Block::Tools(steps) => rsx! {
@@ -159,6 +160,7 @@ pub fn ChatView() -> Element {
                             busy_tool: !run.running_tools.is_empty() || has_pending,
                             elapsed: phase_elapsed,
                             dark,
+                            project: project_path.clone(),
                         }
                     }
                     if let Some(err) = run.error.clone() {
@@ -489,8 +491,9 @@ fn Streaming(
     busy_tool: bool,
     elapsed: u64,
     dark: bool,
+    project: std::path::PathBuf,
 ) -> Element {
-    let html = to_html(&content, dark);
+    let html = to_html_in(&content, dark, Some(&project));
     let thinking_now = !reasoning.is_empty()
         && content.is_empty()
         && tool.is_none()

@@ -42,12 +42,34 @@ fn image_key(msg: usize, img: usize) -> String {
     format!("m{msg}:{img}")
 }
 
-/// Every image in the conversation, in order: user attachments and images
-/// returned by tools.
-pub fn conversation_images(messages: &[ChatMessage]) -> Vec<ViewImage> {
+/// Every image in the conversation, in order: user attachments, images returned
+/// by tools, and (with `project`) local images the model put in its replies.
+pub fn conversation_images(
+    messages: &[ChatMessage],
+    project: Option<&std::path::Path>,
+) -> Vec<ViewImage> {
     let names = tool_image_names(messages);
     let mut out = Vec::new();
     for (i, m) in messages.iter().enumerate() {
+        if let (Some(project), "assistant", Some(text)) = (project, m.role.as_str(), &m.content) {
+            for (j, (alt, url)) in super::markdown::image_urls(text, Some(project))
+                .into_iter()
+                .enumerate()
+            {
+                let name = if alt.trim().is_empty() {
+                    super::localimg::path_from_url(&url)
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                        .unwrap_or_else(|| "Image".into())
+                } else {
+                    alt
+                };
+                out.push(ViewImage {
+                    key: format!("m{i}:md{j}"),
+                    name,
+                    url,
+                });
+            }
+        }
         for (j, url) in m.images.iter().enumerate() {
             let name = match m.role.as_str() {
                 "tool" => m
@@ -186,7 +208,7 @@ pub fn build(
     run: &RunView,
 ) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
-    let images: Vec<ViewImage> = conversation_images(messages);
+    let images: Vec<ViewImage> = conversation_images(messages, None);
     let images_of = |i: usize| -> Vec<ViewImage> {
         let prefix = format!("m{i}:");
         images
@@ -447,7 +469,7 @@ mod tests {
             assistant(None, vec![call("r1", "Read", r#"{"file_path":"/tmp/x/shot.png"}"#)]),
             tool,
         ];
-        let all = conversation_images(&msgs);
+        let all = conversation_images(&msgs, None);
         assert_eq!(all.len(), 2);
         assert_eq!((all[0].key.as_str(), all[0].name.as_str()), ("m0:0", "Attached image"));
         assert_eq!((all[1].key.as_str(), all[1].name.as_str()), ("m2:0", "shot.png"));
