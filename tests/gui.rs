@@ -1520,6 +1520,8 @@ fn background_tasks_panel_and_stop() {
     );
     // The transcript step links to the task.
     h.js("document.querySelectorAll('.tool-group > .muted-line').forEach(b => { if (!b.parentElement.querySelector('.tg-panel')) b.click(); }); return true;");
+    // Commands start collapsed to their description; open them.
+    h.js("document.querySelectorAll('.step:not(.has-image):not(.thought)').forEach(s => { if (!s.querySelector('.step-body')) s.querySelector('.step-head').click(); }); return true;");
     h.wait_js("background note", "[...document.querySelectorAll('.bg-note')].some(b => b.textContent.includes('Running in the background'))", 10);
     h.screenshot("info");
 
@@ -1609,6 +1611,70 @@ fn agent_wakes_when_background_task_finishes() {
     // Reported once: no second wake-up.
     sleep(Duration::from_secs(3));
     assert!(h.js_bool("!document.querySelector('.cmp-icon.stop') && document.querySelectorAll('.task-notice').length === 1"));
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn tool_groups_and_send_button() {
+    let Some(h) = Harness::start(
+        "groups",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    std::fs::write(h.project.join("notes.txt"), "remember the milk\n").unwrap();
+
+    // Send button: dim until there is text, then a hover background and a shortcut tip.
+    assert!(h.js_bool("document.querySelector('.cmp-send').disabled"));
+    h.click(".cmp-input");
+    h.type_text("Use Bash to run `echo hi` with the description \"Say hi\". After that, read notes.txt with the Read tool. Then reply only: done.");
+    h.wait_js("send ready", "!document.querySelector('.cmp-send').disabled && document.querySelector('.cmp-send').classList.contains('ready')", 5);
+    // The input grows to show wrapped lines instead of scrolling them away.
+    assert!(h.js_bool("(() => { const t = document.getElementById('cmp-input'); return t.clientHeight > 40 && t.scrollHeight <= t.clientHeight + 2; })()"));
+    let idle_bg = h.js("return getComputedStyle(document.querySelector('.cmp-send')).backgroundColor;");
+    h.move_to(h.point(".cmp-send", None, 0.5, 0.5));
+    h.wait_js("send tip", "getComputedStyle(document.querySelector('.send-tip')).opacity === '1'", 5);
+    let hover_bg = h.js("return getComputedStyle(document.querySelector('.cmp-send')).backgroundColor;");
+    assert_ne!(idle_bg, hover_bg, "send button has a hover state");
+    assert!(h.js_bool("document.querySelector('.send-tip').textContent.includes('Send') && document.querySelector('.send-tip').textContent.includes('New line')"));
+    h.screenshot("send-hover");
+    h.click(".cmp-send");
+    h.wait_js("input shrinks after sending", "document.getElementById('cmp-input').clientHeight < 40", 5);
+    h.wait_idle(300);
+
+    // One line for the run of tool calls, in the order they happened, file names brighter.
+    h.wait_js(
+        "group summary",
+        "[...document.querySelectorAll('.tg-text')].some(t => /ran a command/i.test(t.textContent) && /read notes\\.txt/i.test(t.textContent))",
+        10,
+    );
+    assert!(h.js_bool("[...document.querySelectorAll('.tg-name')].some(n => n.textContent === 'notes.txt')"));
+    h.screenshot("collapsed");
+    // Expanded, steps are rows; a command opens to show itself and its output.
+    h.click(".tool-group > .muted-line");
+    h.wait_js("steps listed", "document.querySelectorAll('.tg-panel .step').length >= 2", 5);
+    assert!(
+        h.js_bool("![...document.querySelectorAll('.tg-panel .step')].some(s => s.querySelector('.code-block.cmp, .code-block.cmd'))"),
+        "commands start collapsed"
+    );
+    h.click_text(".step-head", "Say hi");
+    h.wait_js("command shown", "[...document.querySelectorAll('.code-block.cmd')].some(c => c.textContent.includes('echo hi'))", 5);
+    h.screenshot("expanded");
+
+    // A group with one described command reads as its description.
+    h.send_prompt("Use Bash to run `ls` with the description \"List the files\". Then reply only: ok.");
+    h.wait_idle(300);
+    h.wait_js(
+        "single command",
+        "[...document.querySelectorAll('.tg-text')].some(t => t.textContent === 'List the files')",
+        10,
+    );
     let mut h = h;
     h.kill_app_and_check_server_exits();
 }

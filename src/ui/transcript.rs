@@ -429,13 +429,15 @@ fn ToolGroup(steps: Vec<Step>, elapsed: Option<u64>, dark: bool) -> Element {
         .filter_map(|s| s.diff_stats())
         .map(|(a, d, p)| (p, a, d))
         .collect();
-    let headline = match active {
+    let headline: Vec<(String, bool)> = match active {
         Some(s) if s.state == StepState::Waiting => {
-            format!("{} — waiting for permission", s.title())
+            vec![(format!("{} — waiting for permission", s.title()), false)]
         }
-        Some(s) => s.title(),
-        None => blocks::summarize(&steps),
+        Some(s) => vec![(s.title(), false)],
+        None => blocks::summary_parts(&steps),
     };
+    // The last image the group looked at, shown small on the summary line.
+    let thumb = steps.iter().rev().find_map(|s| s.images.last().cloned());
     let is_active = active.is_some();
     // "2 of 4" positions for steps that show an image.
     let image_total = steps.iter().filter(|s| !s.images.is_empty()).count();
@@ -453,10 +455,18 @@ fn ToolGroup(steps: Vec<Step>, elapsed: Option<u64>, dark: bool) -> Element {
         div { class: "tool-group",
             button { class: if is_active { "muted-line active" } else { "muted-line" }, onclick: move |_| open.set(!open()),
                 if is_active { Spinner {} }
-                span { class: "tg-text", "{headline}" }
+                span { class: "tg-text",
+                    for (i, (t, name)) in headline.into_iter().enumerate() {
+                        if name { span { key: "{i}", class: "tg-name", "{t}" } } else { span { key: "{i}", "{t}" } }
+                    }
+                }
                 if let Some(e) = elapsed.filter(|_| is_active) { span { class: "tg-time", "{elapsed_label(e)}" } }
                 if failed > 0 && !is_active { span { class: "tg-failed", "· {failed} failed" } }
                 Icon { name: if open() { "chevron-down" } else { "chevron-right" }, size: 14 }
+                if let Some(im) = thumb.filter(|_| !open() && !is_active) {
+                    img { class: "tg-thumb", src: "{im.url}", alt: "{im.name}", title: "Open image",
+                        onclick: move |e: MouseEvent| { e.stop_propagation(); app.view_image(&im.key); } }
+                }
             }
             if !open() && !edits.is_empty() {
                 div { class: "edit-chips",
@@ -477,6 +487,9 @@ fn ToolGroup(steps: Vec<Step>, elapsed: Option<u64>, dark: bool) -> Element {
             if open() {
                 div { class: "tg-panel",
                     for (s, pos) in steps.into_iter().zip(image_pos) {
+                        if let Some(t) = s.thought.clone() {
+                            div { key: "{s.call.id}-thought", class: "step thought", Thinking { text: t, live: false } }
+                        }
                         if let Some(image) = s.images.first().cloned() {
                             ImageStep { key: "{s.call.id}-img", title: s.title(), image, pos }
                         } else {
@@ -517,8 +530,11 @@ fn ImageStep(title: String, image: ViewImage, pos: Option<(usize, usize)>) -> El
 #[component]
 fn StepView(step: Step, dark: bool) -> Element {
     let name = step.name().to_string();
-    let default_open = matches!(name.as_str(), "Bash" | "Edit" | "Write" | "TodoWrite")
-        || step.state == StepState::Error;
+    // Commands start collapsed to their description (open one to see it and its
+    // output); edits show their diff.
+    let default_open = matches!(name.as_str(), "Edit" | "Write" | "TodoWrite")
+        || step.state == StepState::Error
+        || (name == "Bash" && step.state == StepState::Running);
     let mut open = use_signal(move || default_open);
     let title = step.title();
     let arg = |k: &str| {

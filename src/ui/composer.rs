@@ -70,6 +70,15 @@ document.addEventListener('drop', (e) => {
     if (!e.target.closest || !e.target.closest('.composer-wrap')) return;
     handleFiles(e.dataTransfer ? e.dataTransfer.files : [], e);
 }, true);
+// Grow the input with its content, wrapped lines included (up to the CSS max-height).
+const fit = () => {
+    const t = document.getElementById('cmp-input');
+    if (!t) return;
+    t.style.height = 'auto';
+    t.style.height = t.scrollHeight + 'px';
+};
+document.addEventListener('input', (e) => { if (e.target.id === 'cmp-input') fit(); }, true);
+new ResizeObserver(fit).observe(document.body);
 await new Promise(() => {});
 "#;
 
@@ -86,7 +95,6 @@ pub fn Composer() -> Element {
     let queue = app.queue.read().clone();
     let core_a = core.clone();
     let core_b = core.clone();
-    let rows = text.read().lines().count().clamp(1, 12);
     let can_send = !text.read().trim().is_empty() || !images.read().is_empty();
 
     // Paste / drag-and-drop listener (installed once).
@@ -247,7 +255,7 @@ pub fn Composer() -> Element {
                     }
                     textarea {
                         class: "cmp-input",
-                        rows: "{rows}",
+                        rows: "1",
                         placeholder: if running { "Enter to queue" } else { "Describe a task or ask a question" },
                         id: "cmp-input",
                         autofocus: true,
@@ -262,9 +270,13 @@ pub fn Composer() -> Element {
                     if running {
                         button { class: "cmp-icon stop", title: "Stop", onclick: move |_| actions::stop(app), Icon { name: "stop", size: 18 } }
                     } else {
-                        button { class: if can_send { "cmp-send ready" } else { "cmp-send" }, title: "Send", disabled: !can_send,
+                        button { class: if can_send { "cmp-send has-tip ready" } else { "cmp-send has-tip" }, "aria-label": "Send", disabled: !can_send,
                             onclick: move |_| submit(core_b.clone()),
-                            Icon { name: "arrow-up", size: 18 }
+                            Icon { name: "enter", size: 19 }
+                            span { class: "tip send-tip",
+                                span { class: "send-row", span { "Send" } span { class: "kbd", Icon { name: "enter", size: 13 } } }
+                                span { class: "send-row muted", span { "New line" } span { class: "keys", span { class: "kbd", "Shift" } span { class: "kbd", Icon { name: "enter", size: 13 } } } }
+                            }
                         }
                     }
                 }

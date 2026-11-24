@@ -28,6 +28,9 @@ pub struct Step {
     pub state: StepState,
     /// Images the tool returned (e.g. Read of a png).
     pub images: Vec<ViewImage>,
+    /// The model's reasoning just before this call (kept inside the group, so
+    /// thinking between tool calls doesn't split a run).
+    pub thought: Option<String>,
 }
 
 /// An image shown in the conversation, addressable by the image viewer.
@@ -272,17 +275,22 @@ pub fn build(
                 time: m.time,
             }),
             "assistant" => {
+                let has_text = m.content.as_ref().is_some_and(|t| !t.trim().is_empty());
+                let has_calls = m.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+                let reasoning = m
+                    .reasoning_content
+                    .as_ref()
+                    .filter(|r| !r.trim().is_empty())
+                    .cloned();
+                // Reasoning that only leads to tool calls goes with the first call.
+                let mut thought = (has_calls && !has_text).then(|| reasoning.clone()).flatten();
                 match (m.content.as_ref().filter(|t| !t.trim().is_empty()), turn.as_mut()) {
                     (Some(t), _) => turn = Some((t.clone(), m.time)),
                     (None, Some(cur)) => cur.1 = m.time.or(cur.1),
                     (None, None) => {}
                 }
-                if let Some(r) = m
-                    .reasoning_content
-                    .as_ref()
-                    .filter(|r| !r.trim().is_empty())
-                {
-                    blocks.push(Block::Thinking(r.clone()));
+                if let Some(r) = reasoning.filter(|_| thought.is_none()) {
+                    blocks.push(Block::Thinking(r));
                 }
                 if let Some(t) = m.content.as_ref().filter(|t| !t.trim().is_empty()) {
                     blocks.push(Block::Text(t.clone()));
@@ -309,6 +317,7 @@ pub fn build(
                             .get(call.id.as_str())
                             .map(|&t| images_of(t))
                             .unwrap_or_default(),
+                        thought: thought.take(),
                     };
                     match blocks.last_mut() {
                         Some(Block::Tools(steps)) => steps.push(step),
@@ -348,19 +357,54 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// One-line summary of a finished group, e.g. "Read main.rs, edited 2 files, ran a command".
+#[cfg(test)]
 pub fn summarize(steps: &[Step]) -> String {
+    summary_parts(steps).into_iter().map(|(t, _)| t).collect()
+}
+
+/// The summary as pieces of text; `true` marks names (files) shown brighter.
+/// A group of one described command reads as that description.
+pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
+    if let [only] = steps
+        && only.name() == "Bash"
+        && !only.arg("description").trim().is_empty()
+    {
+        return vec![(only.arg("description").trim().to_string(), false)];
+    }
     let mut reads = Vec::new();
     let mut edits: Vec<String> = Vec::new();
     let mut created: Vec<String> = Vec::new();
-    let mut commands = 0;
-    let mut searches = 0;
-    let mut lists = 0;
-    let mut todos = 0;
-    let mut tasks = 0;
-    let mut other = 0;
+    let (mut commands, mut searches, mut lists, mut todos, mut tasks, mut other) = (0, 0, 0, 0, 0, 0);
+    // Categories in the order they first happen.
+    let mut order: Vec<&str> = Vec::new();
     for s in steps {
+        let cat = match s.name() {
+            "Write"
+                if s.result
+                    .as_ref()
+                    .is_some_and(|r| r.content.starts_with("Created")) =>
+            {
+                "created"
+            }
+            "Read" => "read",
+            "Edit" | "Write" => "edited",
+            "Bash" => "ran",
+            "Glob" | "Grep" => "searched",
+            "LS" => "listed",
+            "TodoWrite" => "todos",
+            "TaskOutput" | "TaskStop" => "tasks",
+            _ => "other",
+        };
+        if !order.contains(&cat) {
+            order.push(cat);
+        }
         match s.name() {
-            "Read" => reads.push(s.file_name()),
+            "Read" => {
+                let f = s.file_name();
+                if !reads.contains(&f) {
+                    reads.push(f);
+                }
+            }
             "Write"
                 if s.result
                     .as_ref()
@@ -385,52 +429,47 @@ pub fn summarize(steps: &[Step]) -> String {
             _ => other += 1,
         }
     }
-    let mut parts = Vec::new();
-    match reads.len() {
-        0 => {}
-        1 => parts.push(format!("read {}", reads[0])),
-        n => parts.push(format!("read {n} files")),
+    let files = |verb: &str, names: &[String]| -> Vec<(String, bool)> {
+        match names {
+            [] => Vec::new(),
+            [one] => vec![(format!("{verb} "), false), (one.clone(), true)],
+            many => vec![(format!("{verb} {} files", many.len()), false)],
+        }
+    };
+    let plain = |n: usize, t: String| if n > 0 { vec![(t, false)] } else { Vec::new() };
+    let parts: Vec<Vec<(String, bool)>> = order
+        .iter()
+        .map(|cat| match *cat {
+            "read" => files("read", &reads),
+            "created" => files("created", &created),
+            "edited" => files("edited", &edits),
+            "ran" => plain(commands, format!("ran {}", plural(commands, "a command", "commands"))),
+            "searched" => plain(searches, format!("searched {}", plural(searches, "once", "times"))),
+            "listed" => plain(lists, format!("listed {}", plural(lists, "a directory", "directories"))),
+            "todos" => plain(todos, "updated tasks".into()),
+            "tasks" => plain(
+                tasks,
+                format!("checked {}", plural(tasks, "a background task", "background tasks")),
+            ),
+            _ => plain(other, format!("used {}", plural(other, "a tool", "tools"))),
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for (i, p) in parts.into_iter().enumerate() {
+        if i > 0 {
+            out.push((", ".into(), false));
+        }
+        out.extend(p);
     }
-    match created.len() {
-        0 => {}
-        1 => parts.push(format!("created {}", created[0])),
-        n => parts.push(format!("created {n} files")),
+    // Capitalize the first word.
+    if let Some((first, _)) = out.first_mut() {
+        let mut c = first.chars();
+        if let Some(f) = c.next() {
+            *first = f.to_uppercase().collect::<String>() + c.as_str();
+        }
     }
-    match edits.len() {
-        0 => {}
-        1 => parts.push(format!("edited {}", edits[0])),
-        n => parts.push(format!("edited {n} files")),
-    }
-    if commands > 0 {
-        parts.push(format!("ran {}", plural(commands, "a command", "commands")));
-    }
-    if searches > 0 {
-        parts.push(format!("searched {}", plural(searches, "once", "times")));
-    }
-    if lists > 0 {
-        parts.push(format!(
-            "listed {}",
-            plural(lists, "a directory", "directories")
-        ));
-    }
-    if todos > 0 {
-        parts.push("updated tasks".into());
-    }
-    if tasks > 0 {
-        parts.push(format!(
-            "checked {}",
-            plural(tasks, "a background task", "background tasks")
-        ));
-    }
-    if other > 0 {
-        parts.push(format!("used {}", plural(other, "a tool", "tools")));
-    }
-    let s = parts.join(", ");
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
+    out
 }
 
 #[cfg(test)]
@@ -573,6 +612,39 @@ mod tests {
     }
 
     #[test]
+    fn thinking_between_tool_calls_stays_in_the_group() {
+        let thinking = |r: &str, text: Option<&str>, calls: Vec<ToolCall>| {
+            let mut m = assistant(text, calls);
+            m.reasoning_content = Some(r.into());
+            m
+        };
+        let msgs = vec![
+            ChatMessage::user("do it"),
+            thinking("first I run it", None, vec![call("a", "Bash", r#"{"command":"echo hi"}"#)]),
+            ChatMessage::tool("a", "hi"),
+            thinking("now read", None, vec![call("b", "Read", r#"{"file_path":"notes.txt"}"#)]),
+            ChatMessage::tool("b", "1\tx"),
+            thinking("all good", Some("done"), vec![]),
+        ];
+        let idle = RunView {
+            running: false,
+            running_tools: &HashSet::new(),
+            pending: None,
+        };
+        let b = build(&msgs, &HashMap::new(), &[], &idle);
+        match &b[1] {
+            Block::Tools(steps) => {
+                assert_eq!(steps.len(), 2, "one group across both calls");
+                assert_eq!(steps[0].thought.as_deref(), Some("first I run it"));
+                assert_eq!(steps[1].thought.as_deref(), Some("now read"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&b[2], Block::Thinking(t) if t == "all good"), "reasoning before the reply stays");
+        assert!(matches!(&b[3], Block::Text(t) if t == "done"));
+    }
+
+    #[test]
     fn task_notices_render_as_notices() {
         let notice = |id: &str| {
             ChatMessage::task_notice(
@@ -643,6 +715,7 @@ mod tests {
             result: None,
             state: StepState::Done,
             images: Vec::new(),
+            thought: None,
         };
         let s = vec![
             mk("Read", r#"{"file_path":"a.rs"}"#),
@@ -656,5 +729,24 @@ mod tests {
         w.result = Some(ToolOutput::ok("Created new.txt (1 lines)"));
         let e = mk("Edit", r#"{"file_path":"new.txt"}"#);
         assert_eq!(summarize(&[w, e]), "Created new.txt");
+        // File names are marked for emphasis; a lone described command reads as its description.
+        let mixed = vec![
+            mk("Bash", r#"{"command":"make"}"#),
+            mk("Read", r#"{"file_path":"shots/woken.png"}"#),
+        ];
+        assert_eq!(
+            summary_parts(&mixed),
+            [
+                ("Ran a command".to_string(), false),
+                (", ".into(), false),
+                ("read ".into(), false),
+                ("woken.png".into(), true)
+            ]
+        );
+        assert_eq!(
+            summarize(&[mk("Bash", r#"{"command":"cargo build","description":"Build the release binary"}"#)]),
+            "Build the release binary"
+        );
+        assert_eq!(summarize(&[mk("Bash", r#"{"command":"ls"}"#)]), "Ran a command");
     }
 }
