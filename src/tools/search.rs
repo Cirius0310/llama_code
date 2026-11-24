@@ -1,0 +1,274 @@
+//! Glob and Grep tools (gitignore-aware).
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use globset::{GlobBuilder, GlobMatcher};
+use serde_json::Value;
+
+use super::{ToolContext, ToolOutput};
+
+const MAX_GLOB_RESULTS: usize = 200;
+const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn walker(root: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build()
+}
+
+fn matcher(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+    Ok(GlobBuilder::new(pattern)
+        .literal_separator(false)
+        .build()?
+        .compile_matcher())
+}
+
+fn search_root(args: &Value, ctx: &ToolContext) -> PathBuf {
+    match args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => ctx.resolve(p),
+        None => ctx.project.clone(),
+    }
+}
+
+pub async fn glob(args: &Value, ctx: &ToolContext) -> ToolOutput {
+    let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
+        return ToolOutput::err("Missing `pattern`");
+    };
+    let root = search_root(args, ctx);
+    let pattern = pattern.to_string();
+    let ctx2 = ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        // Patterns without a slash match file names anywhere (like `*.rs`).
+        let m = match matcher(&pattern) {
+            Ok(m) => m,
+            Err(e) => return ToolOutput::err(format!("Invalid glob: {e}")),
+        };
+        let match_name = !pattern.contains('/');
+        let mut hits: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in walker(&root).flatten() {
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
+            let ok = m.is_match(rel)
+                || (match_name
+                    && entry
+                        .path()
+                        .file_name()
+                        .map(|n| m.is_match(n))
+                        .unwrap_or(false));
+            if ok {
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|md| md.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                hits.push((mtime, entry.path().to_path_buf()));
+            }
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0));
+        if hits.is_empty() {
+            return ToolOutput::ok("No files found");
+        }
+        let total = hits.len();
+        let mut out: Vec<String> = hits
+            .into_iter()
+            .take(MAX_GLOB_RESULTS)
+            .map(|(_, p)| ctx2.display_path(&p))
+            .collect();
+        if total > MAX_GLOB_RESULTS {
+            out.push(format!(
+                "... {} more (narrow the pattern)",
+                total - MAX_GLOB_RESULTS
+            ));
+        }
+        ToolOutput::ok(out.join("\n"))
+    })
+    .await
+    .unwrap_or_else(|e| ToolOutput::err(format!("glob failed: {e}")))
+}
+
+pub async fn grep(args: &Value, ctx: &ToolContext) -> ToolOutput {
+    let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
+        return ToolOutput::err("Missing `pattern`");
+    };
+    let ci = args
+        .get("case_insensitive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let re = match regex::RegexBuilder::new(pattern)
+        .case_insensitive(ci)
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => return ToolOutput::err(format!("Invalid regex: {e}")),
+    };
+    let mode = args
+        .get("output_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("files_with_matches")
+        .to_string();
+    let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let file_glob = match args
+        .get("glob")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(g) => match matcher(g) {
+            Ok(m) => Some((m, !g.contains('/'))),
+            Err(e) => return ToolOutput::err(format!("Invalid glob: {e}")),
+        },
+        None => None,
+    };
+    let root = search_root(args, ctx);
+    let ctx2 = ctx.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let files: Vec<PathBuf> = if root.is_file() {
+            vec![root.clone()]
+        } else {
+            walker(&root)
+                .flatten()
+                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                .filter(|e| match &file_glob {
+                    None => true,
+                    Some((m, by_name)) => {
+                        let rel = e.path().strip_prefix(&root).unwrap_or(e.path());
+                        m.is_match(rel)
+                            || (*by_name
+                                && e.path().file_name().map(|n| m.is_match(n)).unwrap_or(false))
+                    }
+                })
+                .map(|e| e.into_path())
+                .collect()
+        };
+
+        let mut out = Vec::new();
+        let mut matched_files = 0usize;
+        let mut lines_out = 0usize;
+        for f in files {
+            if f.metadata()
+                .map(|m| m.len() > MAX_GREP_FILE_BYTES)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&f) else {
+                continue;
+            };
+            if bytes.iter().take(8192).any(|&b| b == 0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            let hits: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| re.is_match(l))
+                .map(|(i, _)| i)
+                .collect();
+            if hits.is_empty() {
+                continue;
+            }
+            matched_files += 1;
+            let shown = ctx2.display_path(&f);
+            match mode.as_str() {
+                "count" => out.push(format!("{shown}:{}", hits.len())),
+                "content" => {
+                    let mut last_printed: Option<usize> = None;
+                    for &h in &hits {
+                        let start = h.saturating_sub(context);
+                        let end = (h + context).min(lines.len() - 1);
+                        if let Some(lp) = last_printed
+                            && start > lp + 1
+                        {
+                            out.push("--".into());
+                        }
+                        for (i, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+                            if last_printed.is_some_and(|lp| i <= lp) {
+                                continue;
+                            }
+                            let sep = if i == h { ':' } else { '-' };
+                            out.push(format!("{shown}{sep}{}{sep}{line}", i + 1));
+                            last_printed = Some(i);
+                            lines_out += 1;
+                        }
+                    }
+                    if lines_out > 1000 {
+                        out.push("... output limit reached; narrow the search".into());
+                        break;
+                    }
+                }
+                _ => {
+                    out.push(shown);
+                    if matched_files >= 500 {
+                        out.push("... more files match; narrow the search".into());
+                        break;
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            ToolOutput::ok("No matches found")
+        } else {
+            ToolOutput::ok(out.join("\n"))
+        }
+    })
+    .await
+    .unwrap_or_else(|e| ToolOutput::err(format!("grep failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn setup() -> (tempfile::TempDir, ToolContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir_all(p.join("src")).unwrap();
+        std::fs::create_dir_all(p.join("target")).unwrap();
+        std::fs::write(p.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(
+            p.join("src/main.rs"),
+            "fn main() {\n    println!(\"hello\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+        std::fs::write(p.join("target/out.rs"), "fn hello() {}\n").unwrap();
+        let ctx = ToolContext::new(p.to_path_buf());
+        (dir, ctx)
+    }
+
+    #[tokio::test]
+    async fn glob_respects_gitignore() {
+        let (_d, ctx) = setup();
+        let out = glob(&json!({"pattern":"**/*.rs"}), &ctx).await;
+        assert!(out.content.contains("src/main.rs"));
+        assert!(!out.content.contains("target/out.rs"));
+        let out = glob(&json!({"pattern":"*.rs"}), &ctx).await;
+        assert!(out.content.contains("src/lib.rs"));
+    }
+
+    #[tokio::test]
+    async fn grep_modes() {
+        let (_d, ctx) = setup();
+        let out = grep(&json!({"pattern":"hello"}), &ctx).await;
+        assert!(out.content.contains("src/main.rs") && out.content.contains("src/lib.rs"));
+        assert!(!out.content.contains("target"));
+        let out = grep(&json!({"pattern":"println","output_mode":"content"}), &ctx).await;
+        assert_eq!(out.content, "src/main.rs:2:    println!(\"hello\");");
+        let out = grep(&json!({"pattern":"HELLO","case_insensitive":true,"output_mode":"count","glob":"main.rs"}), &ctx).await;
+        assert_eq!(out.content, "src/main.rs:1");
+    }
+}

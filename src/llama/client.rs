@@ -1,0 +1,342 @@
+//! Streaming client for llama-server's OpenAI-compatible chat completions endpoint.
+
+use anyhow::{Result, anyhow, bail};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "function_type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+fn function_type() -> String {
+    "function".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChatMessage {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: "system".into(),
+            content: Some(text.into()),
+            ..Default::default()
+        }
+    }
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(text.into()),
+            ..Default::default()
+        }
+    }
+    pub fn tool(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: Some(text.into()),
+            tool_call_id: Some(id.into()),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    Content(String),
+    Reasoning(String),
+    /// A tool call started streaming (index, name).
+    ToolCallStarted(usize, String),
+}
+
+/// Accumulates SSE chunks into a complete assistant message.
+#[derive(Debug, Default)]
+pub struct Accumulator {
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: Option<String>,
+    pub usage: Option<Usage>,
+}
+
+impl Accumulator {
+    /// Apply one decoded `data:` chunk; returns events for the UI.
+    pub fn apply(&mut self, chunk: &Value) -> Result<Vec<StreamEvent>> {
+        if let Some(err) = chunk.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            bail!("server error: {msg}");
+        }
+        let mut events = Vec::new();
+        if let Some(u) = chunk.get("usage").filter(|u| !u.is_null()) {
+            self.usage = Some(Usage {
+                prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+                completion_tokens: u
+                    .get("completion_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+            });
+        }
+        let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) else {
+            return Ok(events);
+        };
+        for choice in choices {
+            if let Some(fr) = choice.get("finish_reason").and_then(|f| f.as_str()) {
+                self.finish_reason = Some(fr.to_string());
+            }
+            let Some(delta) = choice.get("delta") else {
+                continue;
+            };
+            if let Some(t) = delta.get("reasoning_content").and_then(|t| t.as_str())
+                && !t.is_empty()
+            {
+                self.reasoning.push_str(t);
+                events.push(StreamEvent::Reasoning(t.to_string()));
+            }
+            if let Some(t) = delta.get("content").and_then(|t| t.as_str())
+                && !t.is_empty()
+            {
+                self.content.push_str(t);
+                events.push(StreamEvent::Content(t.to_string()));
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                for call in calls {
+                    let index = call
+                        .get("index")
+                        .and_then(|i| i.as_u64())
+                        .map(|i| i as usize)
+                        .unwrap_or(self.tool_calls.len().saturating_sub(1));
+                    while self.tool_calls.len() <= index {
+                        self.tool_calls.push(ToolCall {
+                            id: String::new(),
+                            kind: "function".into(),
+                            function: FunctionCall {
+                                name: String::new(),
+                                arguments: String::new(),
+                            },
+                        });
+                    }
+                    let tc = &mut self.tool_calls[index];
+                    if let Some(id) = call.get("id").and_then(|x| x.as_str())
+                        && !id.is_empty()
+                    {
+                        tc.id = id.to_string();
+                    }
+                    if let Some(f) = call.get("function") {
+                        if let Some(name) = f.get("name").and_then(|x| x.as_str())
+                            && !name.is_empty()
+                        {
+                            let first = tc.function.name.is_empty();
+                            tc.function.name.push_str(name);
+                            if first {
+                                events.push(StreamEvent::ToolCallStarted(index, name.to_string()));
+                            }
+                        }
+                        if let Some(args) = f.get("arguments").and_then(|x| x.as_str()) {
+                            tc.function.arguments.push_str(args);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn into_message(mut self) -> (ChatMessage, Option<Usage>, Option<String>) {
+        for (i, tc) in self.tool_calls.iter_mut().enumerate() {
+            if tc.id.is_empty() {
+                tc.id = format!("call_{}_{i}", uuid::Uuid::new_v4().simple());
+            }
+            if tc.function.arguments.trim().is_empty() {
+                tc.function.arguments = "{}".into();
+            }
+        }
+        let tool_calls: Vec<ToolCall> = self
+            .tool_calls
+            .into_iter()
+            .filter(|t| !t.function.name.is_empty())
+            .collect();
+        let msg = ChatMessage {
+            role: "assistant".into(),
+            content: (!self.content.is_empty()).then_some(self.content),
+            reasoning_content: (!self.reasoning.is_empty()).then_some(self.reasoning),
+            tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+            tool_call_id: None,
+        };
+        (msg, self.usage, self.finish_reason)
+    }
+}
+
+/// Split an SSE byte buffer into complete `data:` payloads, leaving any partial line in `buf`.
+pub fn drain_sse_lines(buf: &mut String) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some(pos) = buf.find('\n') {
+        let line: String = buf.drain(..=pos).collect();
+        let line = line.trim_end_matches(['\n', '\r']);
+        if let Some(data) = line.strip_prefix("data:") {
+            out.push(data.trim_start().to_string());
+        } else if line.starts_with("error:") {
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+pub struct ChatRequest<'a> {
+    pub messages: &'a [ChatMessage],
+    pub tools: &'a [Value],
+    pub temperature: Option<f32>,
+}
+
+/// Stream one completion. `on_event` receives deltas; returns the full assistant message.
+pub async fn stream_chat(
+    base_url: &str,
+    req: ChatRequest<'_>,
+    cancel: &CancellationToken,
+    mut on_event: impl FnMut(StreamEvent),
+) -> Result<(ChatMessage, Option<Usage>, Option<String>)> {
+    let mut body = json!({
+        "model": "local",
+        "messages": req.messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if !req.tools.is_empty() {
+        body["tools"] = Value::Array(req.tools.to_vec());
+        body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(true);
+    }
+    if let Some(t) = req.temperature {
+        body["temperature"] = json!(t);
+    }
+
+    let client = reqwest::Client::new();
+    let resp = tokio::select! {
+        r = client.post(format!("{base_url}/v1/chat/completions")).json(&body).send() => r?,
+        _ = cancel.cancelled() => bail!("cancelled"),
+    };
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(|m| m.as_str())
+                    .map(String::from)
+            })
+            .unwrap_or(text);
+        bail!("llama-server returned {status}: {msg}");
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut acc = Accumulator::default();
+    let mut done = false;
+    while !done {
+        let chunk = tokio::select! {
+            c = stream.next() => c,
+            _ = cancel.cancelled() => bail!("cancelled"),
+        };
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.map_err(|e| anyhow!("stream error: {e}"))?;
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        for data in drain_sse_lines(&mut buf) {
+            if data == "[DONE]" {
+                done = true;
+                break;
+            }
+            if let Some(err) = data.strip_prefix("error:") {
+                bail!("server error: {}", err.trim());
+            }
+            let v: Value = match serde_json::from_str(&data) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            for ev in acc.apply(&v)? {
+                on_event(ev);
+            }
+        }
+    }
+    Ok(acc.into_message())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_lines_handle_partial_chunks() {
+        let mut buf = String::from("data: {\"a\":1}\n\ndata: {\"b\"");
+        let lines = drain_sse_lines(&mut buf);
+        assert_eq!(lines, vec!["{\"a\":1}".to_string()]);
+        assert_eq!(buf, "data: {\"b\"");
+        buf.push_str(":2}\n");
+        assert_eq!(drain_sse_lines(&mut buf), vec!["{\"b\":2}".to_string()]);
+    }
+
+    #[test]
+    fn accumulates_content_reasoning_and_tool_calls() {
+        let chunks = [
+            json!({"choices":[{"delta":{"reasoning_content":"think"}}]}),
+            json!({"choices":[{"delta":{"content":"Hel"}}]}),
+            json!({"choices":[{"delta":{"content":"lo"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"Read","arguments":"{\"file_"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"path\":\"a.rs\"}"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"LS","arguments":""}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        ];
+        let mut acc = Accumulator::default();
+        let mut events = Vec::new();
+        for c in &chunks {
+            events.extend(acc.apply(c).unwrap());
+        }
+        assert!(events.contains(&StreamEvent::ToolCallStarted(0, "Read".into())));
+        let (msg, usage, finish) = acc.into_message();
+        assert_eq!(msg.content.as_deref(), Some("Hello"));
+        assert_eq!(msg.reasoning_content.as_deref(), Some("think"));
+        let calls = msg.tool_calls.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.arguments, "{\"file_path\":\"a.rs\"}");
+        assert_eq!(calls[1].function.arguments, "{}");
+        assert_eq!(usage.unwrap().prompt_tokens, 10);
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn error_chunk_fails() {
+        let mut acc = Accumulator::default();
+        assert!(acc.apply(&json!({"error":{"message":"ctx full"}})).is_err());
+    }
+}

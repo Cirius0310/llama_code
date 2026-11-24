@@ -1,0 +1,329 @@
+//! Tools exposed to the model: file ops, shell, search, and a task list.
+
+pub mod bash;
+pub mod fs;
+pub mod search;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+/// Max characters of tool output returned to the model.
+pub const MAX_OUTPUT_CHARS: usize = 30_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Todo {
+    pub content: String,
+    /// pending | in_progress | completed
+    pub status: String,
+}
+
+/// Extra structured data for the UI (not sent to the model).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Display {
+    Diff { path: String, diff: String },
+    Todos { todos: Vec<Todo> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+    pub display: Option<Display>,
+}
+
+impl ToolOutput {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: false,
+            display: None,
+        }
+    }
+    pub fn err(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            is_error: true,
+            display: None,
+        }
+    }
+    pub fn with_display(mut self, d: Display) -> Self {
+        self.display = Some(d);
+        self
+    }
+}
+
+/// Per-session state shared by tool invocations.
+#[derive(Clone)]
+pub struct ToolContext {
+    pub project: PathBuf,
+    /// Working directory of the Bash tool; persists across calls.
+    pub cwd: Arc<Mutex<PathBuf>>,
+    pub todos: Arc<Mutex<Vec<Todo>>>,
+    pub cancel: CancellationToken,
+}
+
+impl ToolContext {
+    pub fn new(project: PathBuf) -> Self {
+        Self {
+            cwd: Arc::new(Mutex::new(project.clone())),
+            project,
+            todos: Arc::new(Mutex::new(Vec::new())),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Resolve a model-supplied path against the project directory.
+    pub fn resolve(&self, p: &str) -> PathBuf {
+        let p = p.trim();
+        let path = if let Some(rest) = p.strip_prefix("~/") {
+            dirs::home_dir().unwrap_or_default().join(rest)
+        } else {
+            PathBuf::from(p)
+        };
+        if path.is_absolute() {
+            path
+        } else {
+            self.project.join(path)
+        }
+    }
+
+    /// Path as shown to the user: relative to the project when inside it.
+    pub fn display_path(&self, p: &Path) -> String {
+        p.strip_prefix(&self.project)
+            .map(|r| r.to_string_lossy().to_string())
+            .unwrap_or_else(|_| p.to_string_lossy().to_string())
+    }
+}
+
+pub const READ_ONLY_TOOLS: &[&str] = &["Read", "LS", "Glob", "Grep", "TodoWrite"];
+pub const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
+
+pub fn is_read_only(name: &str) -> bool {
+    READ_ONLY_TOOLS.contains(&name)
+}
+
+pub fn is_edit(name: &str) -> bool {
+    EDIT_TOOLS.contains(&name)
+}
+
+fn tool(name: &str, description: &str, parameters: Value) -> Value {
+    json!({
+        "type": "function",
+        "function": { "name": name, "description": description, "parameters": parameters }
+    })
+}
+
+/// OpenAI-style tool schemas sent to llama-server.
+pub fn definitions() -> Vec<Value> {
+    vec![
+        tool(
+            "Read",
+            "Read a text file. Returns lines prefixed with line numbers (`N\\t`). Use offset/limit for large files. Always read a file before editing it.",
+            json!({"type":"object","properties":{
+                "file_path":{"type":"string","description":"Path to the file (absolute or relative to the project)"},
+                "offset":{"type":"integer","description":"1-based line number to start from"},
+                "limit":{"type":"integer","description":"Number of lines to read (default 2000)"}
+            },"required":["file_path"]}),
+        ),
+        tool(
+            "Write",
+            "Create a new file or completely overwrite an existing one. Prefer Edit for changing existing files.",
+            json!({"type":"object","properties":{
+                "file_path":{"type":"string"},
+                "content":{"type":"string","description":"Full file content"}
+            },"required":["file_path","content"]}),
+        ),
+        tool(
+            "Edit",
+            "Replace an exact string in a file. old_string must match the file exactly (including indentation, without the line-number prefix from Read) and be unique unless replace_all is true.",
+            json!({"type":"object","properties":{
+                "file_path":{"type":"string"},
+                "old_string":{"type":"string","description":"Exact text to replace"},
+                "new_string":{"type":"string","description":"Replacement text"},
+                "replace_all":{"type":"boolean","description":"Replace every occurrence (default false)"}
+            },"required":["file_path","old_string","new_string"]}),
+        ),
+        tool(
+            "Bash",
+            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Do not run interactive programs or long-lived servers.",
+            json!({"type":"object","properties":{
+                "command":{"type":"string"},
+                "description":{"type":"string","description":"5-10 word description of what the command does"},
+                "timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 600000)"}
+            },"required":["command"]}),
+        ),
+        tool(
+            "Glob",
+            "Find files by glob pattern (e.g. `**/*.rs`, `src/**/test_*.py`). Respects .gitignore. Results sorted by modification time, newest first.",
+            json!({"type":"object","properties":{
+                "pattern":{"type":"string"},
+                "path":{"type":"string","description":"Directory to search (default: project root)"}
+            },"required":["pattern"]}),
+        ),
+        tool(
+            "Grep",
+            "Search file contents with a regular expression. Respects .gitignore.",
+            json!({"type":"object","properties":{
+                "pattern":{"type":"string","description":"Regex (Rust syntax)"},
+                "path":{"type":"string","description":"File or directory to search (default: project root)"},
+                "glob":{"type":"string","description":"Only search files matching this glob, e.g. `*.ts`"},
+                "case_insensitive":{"type":"boolean"},
+                "output_mode":{"type":"string","enum":["files_with_matches","content","count"],"description":"Default files_with_matches"},
+                "context":{"type":"integer","description":"Lines of context around matches (content mode)"}
+            },"required":["pattern"]}),
+        ),
+        tool(
+            "LS",
+            "List a directory's entries (directories end with /).",
+            json!({"type":"object","properties":{
+                "path":{"type":"string","description":"Directory (default: project root)"}
+            }}),
+        ),
+        tool(
+            "TodoWrite",
+            "Create or update the task list for the current work. Send the whole list each time. Use it for multi-step tasks; keep exactly one item in_progress.",
+            json!({"type":"object","properties":{
+                "todos":{"type":"array","items":{"type":"object","properties":{
+                    "content":{"type":"string"},
+                    "status":{"type":"string","enum":["pending","in_progress","completed"]}
+                },"required":["content","status"]}}
+            },"required":["todos"]}),
+        ),
+    ]
+}
+
+fn s<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// One-line human summary of a tool call, e.g. `Read src/main.rs`.
+pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String {
+    let path = |key: &str| {
+        let raw = s(args, key);
+        match ctx {
+            Some(c) if !raw.is_empty() => c.display_path(&c.resolve(raw)),
+            _ => raw.to_string(),
+        }
+    };
+    match name {
+        "Read" | "Write" | "Edit" => path("file_path"),
+        "Bash" => {
+            let d = s(args, "description");
+            if d.is_empty() {
+                s(args, "command").lines().next().unwrap_or("").to_string()
+            } else {
+                d.to_string()
+            }
+        }
+        "Glob" | "Grep" => {
+            let p = s(args, "pattern");
+            let at = path("path");
+            if at.is_empty() {
+                p.to_string()
+            } else {
+                format!("{p} in {at}")
+            }
+        }
+        "LS" => {
+            let p = path("path");
+            if p.is_empty() { ".".into() } else { p }
+        }
+        "TodoWrite" => {
+            let n = args
+                .get("todos")
+                .and_then(|t| t.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("{n} tasks")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Parse arguments (tolerating models that wrap JSON in strings) and run a tool.
+pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutput {
+    let args = match parse_args(raw_args) {
+        Ok(a) => a,
+        Err(e) => return ToolOutput::err(format!("Invalid JSON arguments for {name}: {e}")),
+    };
+    let out = match name {
+        "Read" => fs::read(&args, ctx).await,
+        "Write" => fs::write(&args, ctx).await,
+        "Edit" => fs::edit(&args, ctx).await,
+        "LS" => fs::ls(&args, ctx).await,
+        "Bash" => bash::run(&args, ctx).await,
+        "Glob" => search::glob(&args, ctx).await,
+        "Grep" => search::grep(&args, ctx).await,
+        "TodoWrite" => todo_write(&args, ctx),
+        other => ToolOutput::err(format!(
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, Glob, Grep, LS, TodoWrite"
+        )),
+    };
+    ToolOutput {
+        content: truncate(&out.content, MAX_OUTPUT_CHARS),
+        ..out
+    }
+}
+
+pub fn parse_args(raw: &str) -> Result<Value, serde_json::Error> {
+    let raw = if raw.trim().is_empty() { "{}" } else { raw };
+    let v: Value = serde_json::from_str(raw)?;
+    match v {
+        Value::String(inner) => serde_json::from_str(&inner),
+        v => Ok(v),
+    }
+}
+
+fn todo_write(args: &Value, ctx: &ToolContext) -> ToolOutput {
+    let todos: Vec<Todo> = match args.get("todos").cloned().map(serde_json::from_value) {
+        Some(Ok(t)) => t,
+        Some(Err(e)) => return ToolOutput::err(format!("Invalid todos: {e}")),
+        None => return ToolOutput::err("Missing `todos`"),
+    };
+    *ctx.todos.lock().unwrap() = todos.clone();
+    ToolOutput::ok("Task list updated.").with_display(Display::Todos { todos })
+}
+
+/// Keep the head and tail of long output.
+pub fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max / 2).collect();
+    let tail: String = {
+        let v: Vec<char> = text.chars().collect();
+        v[v.len() - max / 2..].iter().collect()
+    };
+    let omitted = text.chars().count() - max;
+    format!("{head}\n\n... [{omitted} characters truncated] ...\n\n{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_unwraps_string_json() {
+        let v = parse_args("\"{\\\"a\\\":1}\"").unwrap();
+        assert_eq!(v["a"], 1);
+        assert_eq!(parse_args("").unwrap(), json!({}));
+    }
+
+    #[test]
+    fn truncate_keeps_head_and_tail() {
+        let t = truncate(&"a".repeat(50).to_string().replace("aaaaa", "abcde"), 10);
+        assert!(t.contains("truncated"));
+        assert!(t.starts_with("abcde"));
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_error() {
+        let ctx = ToolContext::new(std::env::temp_dir());
+        assert!(execute("Nope", "{}", &ctx).await.is_error);
+    }
+}
