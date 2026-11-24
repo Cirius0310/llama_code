@@ -34,7 +34,9 @@ set of coding tools to work on a project folder — all on your machine.
   presets for known families; empty fields fall back to the defaults stored in the GGUF.
 - **Image input** for models with a vision projector (`mmproj`): attach with the `+` menu,
   paste, or drag and drop. "Add vision" on the Models page (or `download <repo> --mmproj`)
-  fetches the projector.
+  fetches the projector. The agent's Read tool also opens image files (png, jpg, webp, gif,
+  bmp) and hands them to the model. Images show as thumbnails with a hover preview; click one
+  for a full-screen viewer that pages through every image in the conversation (arrow keys, Esc).
 - **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session
   "always allow" rules (per tool, or per program for Bash).
 - **Sessions** persisted as JSON and reloadable.

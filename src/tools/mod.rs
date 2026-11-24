@@ -27,6 +27,8 @@ pub struct Todo {
 pub enum Display {
     Diff { path: String, diff: String },
     Todos { todos: Vec<Todo> },
+    /// Read returned an image (the image itself travels on the tool message).
+    Image { path: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -34,6 +36,10 @@ pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
     pub display: Option<Display>,
+    /// Images for the model (data URLs), attached to the tool message. Not stored
+    /// here: the session keeps them on the message.
+    #[serde(skip)]
+    pub images: Vec<String>,
 }
 
 impl ToolOutput {
@@ -42,6 +48,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             display: None,
+            images: Vec::new(),
         }
     }
     pub fn err(content: impl Into<String>) -> Self {
@@ -49,6 +56,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: true,
             display: None,
+            images: Vec::new(),
         }
     }
     pub fn with_display(mut self, d: Display) -> Self {
@@ -123,7 +131,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         tool(
             "Read",
-            "Read a text file. Returns lines prefixed with line numbers (`N\\t`). Use offset/limit for large files. Always read a file before editing it.",
+            "Read a text file, or look at an image (png, jpg, webp, gif, bmp). Text comes back as lines prefixed with line numbers (`N\\t`); use offset/limit for large files. Always read a file before editing it.",
             json!({"type":"object","properties":{
                 "file_path":{"type":"string","description":"Path to the file (absolute or relative to the project)"},
                 "offset":{"type":"integer","description":"1-based line number to start from"},

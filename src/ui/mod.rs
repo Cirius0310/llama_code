@@ -16,6 +16,7 @@ mod sidebar;
 mod state;
 mod titlebar;
 mod transcript;
+mod viewer;
 mod widgets;
 
 use std::path::PathBuf;
@@ -96,6 +97,7 @@ fn App() -> Element {
             menu: Signal::new(None),
             settings: Signal::new(None),
             nav: Signal::new((Vec::new(), 0)),
+            viewer: Signal::new(None),
         }
     });
     use_hook(move || {
@@ -153,6 +155,7 @@ fn App() -> Element {
                 panes::PaneHost {}
             }
             settings::SettingsDialog {}
+            viewer::ImageViewer {}
             if menu_open {
                 div { class: "menu-backdrop", onclick: move |_| app.menu.set(None) }
             }

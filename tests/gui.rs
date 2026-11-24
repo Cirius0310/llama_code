@@ -1111,6 +1111,11 @@ impl Harness {
 
 /// A PNG with "CODE 7381" in blue and a red circle (needs ImageMagick).
 fn test_png() -> Vec<u8> {
+    test_png_with("CODE 7381")
+}
+
+/// A PNG with `text` in blue and a red circle.
+fn test_png_with(text: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("t.png");
     let ok = Command::new("convert")
@@ -1123,7 +1128,7 @@ fn test_png() -> Vec<u8> {
             "-pointsize",
             "72",
         ])
-        .args(["-annotate", "+60+150", "CODE 7381"])
+        .args(["-annotate", "+60+150", text])
         .args(["-fill", "#e0402a", "-draw", "circle 520,270 520,220"])
         .arg(&p)
         .status()
@@ -1319,6 +1324,12 @@ fn image_paste_and_vision_answer() {
         let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
         assert!(cmdline.contains("--image-min-tokens 1024"), "{cmdline}");
     }
+    // The attached image opens in the viewer.
+    h.click(".user-image");
+    h.wait_js("viewer open", "!!document.querySelector('.viewer .viewer-img')", 5);
+    assert!(h.js_bool("document.querySelector('.viewer-name').textContent === 'Attached image'"));
+    h.key("Escape");
+    h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
     h.screenshot("done");
     let mut h = h;
     h.kill_app_and_check_server_exits();
@@ -1405,6 +1416,83 @@ fn transcript_follows_output_and_shows_live_thinking() {
     assert!(h.js_bool("!document.querySelector('.thinking-preview')"));
     assert!(h.js_bool(clear), "final answer must sit above the composer");
     h.screenshot("done");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a vision model; run with --ignored"]
+fn agent_reads_images_with_preview_and_viewer() {
+    let Some(h) = Harness::start(
+        "readimg",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    std::fs::write(h.project.join("first.png"), test_png_with("CODE 7381")).unwrap();
+    std::fs::write(h.project.join("second.png"), test_png_with("CODE 5524")).unwrap();
+
+    h.send_prompt(
+        "Use the Read tool to look at first.png and then second.png in the project. \
+         Then reply with the text written in each image.",
+    );
+    h.wait_idle(300);
+    h.wait_js(
+        "model read both images",
+        "(() => { const t = [...document.querySelectorAll('.md')].pop()?.textContent ?? ''; return t.includes('7381') && t.includes('5524'); })()",
+        10,
+    );
+
+    // Expanded tool groups: one row per image, with a thumbnail. (The model may
+    // have needed a few tries, so open every group.)
+    h.js("document.querySelectorAll('.tool-group > .muted-line').forEach(b => { if (!b.parentElement.querySelector('.tg-panel')) b.click(); }); return true;");
+    h.wait_js(
+        "image rows",
+        "document.querySelectorAll('.step.has-image .step-thumb').length === 2",
+        5,
+    );
+    // Hovering a row shows a larger preview with its position.
+    let row = h.point(".step.has-image", None, 0.3, 0.5);
+    h.move_to(row);
+    h.wait_js(
+        "hover preview",
+        "getComputedStyle(document.querySelector('.step.has-image .img-hover')).display === 'block'",
+        5,
+    );
+    assert!(h.js_bool(
+        "document.querySelector('.step.has-image .img-hover-cap').textContent.includes('1 of 2')"
+    ));
+    sleep(Duration::from_millis(400));
+    h.screenshot("hover");
+    // Near the top of the view the preview opens below the row instead of being cut off.
+    assert!(h.js_bool(
+        "(() => { const p = document.querySelector('.step.has-image .img-hover').getBoundingClientRect(); return p.top >= document.querySelector('.transcript').getBoundingClientRect().top - 1; })()"
+    ), "hover preview must stay inside the transcript");
+
+    // Clicking opens the viewer; arrows page through the conversation's images.
+    h.click_at(row);
+    h.wait_js("viewer open", "!!document.querySelector('.viewer .viewer-img')", 5);
+    assert!(h.js_bool("document.querySelector('.viewer-name').textContent === 'first.png'"));
+    assert!(h.js_bool("document.querySelector('.viewer-count').textContent === '1 of 2'"));
+    h.screenshot("viewer");
+    h.key("Right");
+    h.wait_js(
+        "next image",
+        "document.querySelector('.viewer-name').textContent === 'second.png' && document.querySelector('.viewer-count').textContent === '2 of 2'",
+        5,
+    );
+    h.click(".viewer-arrow");
+    h.wait_js(
+        "previous via button",
+        "document.querySelector('.viewer-name').textContent === 'first.png'",
+        5,
+    );
+    h.key("Escape");
+    h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
     let mut h = h;
     h.kill_app_and_check_server_exits();
 }

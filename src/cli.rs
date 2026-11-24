@@ -276,6 +276,7 @@ async fn run_headless(
         n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
         compactions: Vec::new(),
         last_tokens: 0,
+        vision: info.vision,
         base_url: info.base_url,
         system_prompt: agent::system_prompt(&project, &model_alias(&spec.model)),
         messages: vec![first],

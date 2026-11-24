@@ -25,6 +25,60 @@ pub struct Step {
     pub args: Value,
     pub result: Option<ToolOutput>,
     pub state: StepState,
+    /// Images the tool returned (e.g. Read of a png).
+    pub images: Vec<ViewImage>,
+}
+
+/// An image shown in the conversation, addressable by the image viewer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewImage {
+    /// Stable id: message index and image index ("m3:0").
+    pub key: String,
+    pub name: String,
+    pub url: String,
+}
+
+fn image_key(msg: usize, img: usize) -> String {
+    format!("m{msg}:{img}")
+}
+
+/// Every image in the conversation, in order: user attachments and images
+/// returned by tools.
+pub fn conversation_images(messages: &[ChatMessage]) -> Vec<ViewImage> {
+    let names = tool_image_names(messages);
+    let mut out = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        for (j, url) in m.images.iter().enumerate() {
+            let name = match m.role.as_str() {
+                "tool" => m
+                    .tool_call_id
+                    .as_ref()
+                    .and_then(|id| names.get(id))
+                    .cloned()
+                    .unwrap_or_else(|| "Image".into()),
+                _ => "Attached image".into(),
+            };
+            out.push(ViewImage {
+                key: image_key(i, j),
+                name,
+                url: url.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// File name a tool call was about, per call id.
+fn tool_image_names(messages: &[ChatMessage]) -> HashMap<String, String> {
+    messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .map(|c| {
+            let args = tools::parse_args(&c.function.arguments).unwrap_or(Value::Null);
+            let p = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("Image");
+            (c.id.clone(), p.rsplit('/').next().unwrap_or(p).to_string())
+        })
+        .collect()
 }
 
 impl Step {
@@ -111,7 +165,7 @@ impl Step {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
-    User(String, Vec<String>),
+    User(String, Vec<ViewImage>),
     Thinking(String),
     Text(String),
     Tools(Vec<Step>),
@@ -132,6 +186,21 @@ pub fn build(
     run: &RunView,
 ) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
+    let images: Vec<ViewImage> = conversation_images(messages);
+    let images_of = |i: usize| -> Vec<ViewImage> {
+        let prefix = format!("m{i}:");
+        images
+            .iter()
+            .filter(|v| v.key.starts_with(&prefix))
+            .cloned()
+            .collect()
+    };
+    // Tool message index per call id (tool images live on those messages).
+    let tool_msg: HashMap<&str, usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.tool_call_id.as_deref().map(|id| (id, i)))
+        .collect();
     for (i, m) in messages.iter().enumerate() {
         for c in compactions.iter().filter(|c| c.at == i) {
             blocks.push(Block::Compacted(c.clone()));
@@ -139,7 +208,7 @@ pub fn build(
         match m.role.as_str() {
             "user" => blocks.push(Block::User(
                 m.content.clone().unwrap_or_default(),
-                m.images.clone(),
+                images_of(i),
             )),
             "assistant" => {
                 if let Some(r) = m
@@ -170,6 +239,10 @@ pub fn build(
                         call: call.clone(),
                         result,
                         state,
+                        images: tool_msg
+                            .get(call.id.as_str())
+                            .map(|&t| images_of(t))
+                            .unwrap_or_default(),
                     };
                     match blocks.last_mut() {
                         Some(Block::Tools(steps)) => steps.push(step),
@@ -364,12 +437,44 @@ mod tests {
     }
 
     #[test]
+    fn images_are_listed_and_keyed() {
+        let mut user = ChatMessage::user("look");
+        user.images = vec!["data:image/png;base64,U".into()];
+        let mut tool = ChatMessage::tool("r1", "Image shot.png");
+        tool.images = vec!["data:image/png;base64,T".into()];
+        let msgs = vec![
+            user,
+            assistant(None, vec![call("r1", "Read", r#"{"file_path":"/tmp/x/shot.png"}"#)]),
+            tool,
+        ];
+        let all = conversation_images(&msgs);
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].key.as_str(), all[0].name.as_str()), ("m0:0", "Attached image"));
+        assert_eq!((all[1].key.as_str(), all[1].name.as_str()), ("m2:0", "shot.png"));
+        let run = RunView {
+            running: false,
+            running_tools: &HashSet::new(),
+            pending: None,
+        };
+        let blocks = build(&msgs, &HashMap::new(), &[], &run);
+        match &blocks[0] {
+            Block::User(_, imgs) => assert_eq!(imgs[0].key, "m0:0"),
+            b => panic!("{b:?}"),
+        }
+        match &blocks[1] {
+            Block::Tools(steps) => assert_eq!(steps[0].images[0].name, "shot.png"),
+            b => panic!("{b:?}"),
+        }
+    }
+
+    #[test]
     fn summary_counts() {
         let mk = |n: &str, a: &str| Step {
             call: call("x", n, a),
             args: tools::parse_args(a).unwrap(),
             result: None,
             state: StepState::Done,
+            images: Vec::new(),
         };
         let s = vec![
             mk("Read", r#"{"file_path":"a.rs"}"#),

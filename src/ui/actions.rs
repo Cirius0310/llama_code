@@ -155,6 +155,7 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
             n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
             compactions: snapshot.compactions,
             last_tokens,
+            vision: info.vision,
             base_url: info.base_url,
             system_prompt: agent::system_prompt(&snapshot.project, &model_name),
             messages: snapshot.messages,

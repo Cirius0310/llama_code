@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 
-use super::blocks::{self, Block, RunView, Step, StepState};
+use super::blocks::{self, Block, RunView, Step, StepState, ViewImage};
 use super::composer::Composer;
 use super::diffview::{CodeBlock, DiffBlock};
 use super::highlight;
@@ -50,6 +50,13 @@ const SCROLL_JS: &str = r#"
     ro.observe(inner);
     ro.observe(t);
     window.llamaToBottom = () => t.__lc && t.__lc.toBottom();
+    // Image previews open below the row when there's no room above it.
+    t.addEventListener('mouseover', (e) => {
+      const s = e.target.closest && e.target.closest('.step.has-image');
+      if (!s) return;
+      const room = s.getBoundingClientRect().top - t.getBoundingClientRect().top;
+      s.classList.toggle('below', room < 290);
+    });
   }
   t.__lc.users = users();
   t.__lc.toBottom();
@@ -205,7 +212,8 @@ fn EmptyState(project: String) -> Element {
 }
 
 #[component]
-fn UserBubble(text: String, images: Vec<String>) -> Element {
+fn UserBubble(text: String, images: Vec<ViewImage>) -> Element {
+    let mut app = use_app();
     // Hide the hint we append for @file mentions.
     let shown = text
         .split("\n\n(Referenced files:")
@@ -217,8 +225,9 @@ fn UserBubble(text: String, images: Vec<String>) -> Element {
             div { class: "user-col",
                 if !images.is_empty() {
                     div { class: "user-images",
-                        for (i, url) in images.into_iter().enumerate() {
-                            img { key: "{i}", class: "user-image", src: "{url}", alt: "attached image" }
+                        for im in images.into_iter() {
+                            img { key: "{im.key}", class: "user-image", src: "{im.url}", alt: "{im.name}", title: "Open image",
+                                onclick: move |_| app.view_image(&im.key) }
                         }
                     }
                 }
@@ -270,6 +279,18 @@ fn ToolGroup(steps: Vec<Step>, elapsed: Option<u64>, dark: bool) -> Element {
         None => blocks::summarize(&steps),
     };
     let is_active = active.is_some();
+    // "2 of 4" positions for steps that show an image.
+    let image_total = steps.iter().filter(|s| !s.images.is_empty()).count();
+    let mut seen = 0;
+    let image_pos: Vec<Option<(usize, usize)>> = steps
+        .iter()
+        .map(|s| {
+            (!s.images.is_empty()).then(|| {
+                seen += 1;
+                (seen, image_total)
+            })
+        })
+        .collect();
     rsx! {
         div { class: "tool-group",
             button { class: if is_active { "muted-line active" } else { "muted-line" }, onclick: move |_| open.set(!open()),
@@ -297,9 +318,38 @@ fn ToolGroup(steps: Vec<Step>, elapsed: Option<u64>, dark: bool) -> Element {
             }
             if open() {
                 div { class: "tg-panel",
-                    for s in steps.into_iter() {
-                        StepView { key: "{s.call.id}", step: s, dark }
+                    for (s, pos) in steps.into_iter().zip(image_pos) {
+                        if let Some(image) = s.images.first().cloned() {
+                            ImageStep { key: "{s.call.id}-img", title: s.title(), image, pos }
+                        } else {
+                            StepView { key: "{s.call.id}", step: s, dark }
+                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// A tool step that returned an image: title, thumbnail, a larger preview on
+/// hover, and the full viewer on click.
+#[component]
+fn ImageStep(title: String, image: ViewImage, pos: Option<(usize, usize)>) -> Element {
+    let mut app = use_app();
+    let key = image.key.clone();
+    rsx! {
+        div { class: "step has-image",
+            button { class: "step-head img-row", title: "Open image",
+                onclick: move |_| app.view_image(&key),
+                span { class: "step-title", "{title}" }
+                Icon { name: "chevron-right", size: 14 }
+                img { class: "step-thumb", src: "{image.url}", alt: "" }
+            }
+            div { class: "img-hover",
+                img { src: "{image.url}", alt: "{image.name}" }
+                div { class: "img-hover-cap",
+                    span { class: "img-hover-name", "{image.name}" }
+                    if let Some((k, n)) = pos.filter(|p| p.1 > 1) { span { class: "muted", "{k} of {n}" } }
                 }
             }
         }
@@ -385,7 +435,8 @@ fn StepView(step: Step, dark: bool) -> Element {
             rsx! { div { class: if is_err { "step-output err" } else { "step-output" }, pre { "{text}" } } }
         }
     };
-    let error_text = if is_err && !matches!(name.as_str(), "Bash") {
+    // Most failed steps already show their output in the body; TodoWrite doesn't.
+    let error_text = if is_err && name == "TodoWrite" {
         out.as_ref().map(|o| o.content.clone())
     } else {
         None

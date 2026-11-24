@@ -185,6 +185,8 @@ pub struct AppState {
     pub settings: Signal<Option<&'static str>>,
     /// Visited session ids and the current position (back/forward).
     pub nav: Signal<(Vec<String>, usize)>,
+    /// Full-screen image viewer: images to page through and the one shown.
+    pub viewer: Signal<Option<(Vec<super::blocks::ViewImage>, usize)>>,
 }
 
 impl AppState {
@@ -207,6 +209,14 @@ impl AppState {
             .cloned()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// Open the image viewer on `key`, paging through every image in the conversation.
+    pub fn view_image(&mut self, key: &str) {
+        let items = super::blocks::conversation_images(&self.session.read().messages);
+        if let Some(i) = items.iter().position(|v| v.key == key) {
+            self.viewer.set(Some((items, i)));
+        }
     }
 
     pub fn toggle_pane(&mut self, p: Pane) {

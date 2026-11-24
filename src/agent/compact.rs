@@ -36,8 +36,12 @@ pub fn estimate_tokens(chars: usize) -> u64 {
     (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
 }
 
+/// Rough context cost of one image, in characters of text (about 1200 tokens).
+const IMAGE_CHARS: usize = 3840;
+
 fn message_chars(m: &ChatMessage) -> usize {
-    m.content.as_ref().map_or(0, |c| c.len())
+    m.images.len() * IMAGE_CHARS
+        + m.content.as_ref().map_or(0, |c| c.len())
         + m.reasoning_content.as_ref().map_or(0, |c| c.len())
         + m.tool_calls
             .iter()
@@ -114,6 +118,12 @@ pub fn build_context(
             .collect();
         let keep_from = tool_idx.len().saturating_sub(KEEP_RECENT_TOOL_RESULTS);
         for &i in &tool_idx[..keep_from] {
+            if !out[i].images.is_empty() {
+                out[i].images.clear();
+                if let Some(c) = out[i].content.as_mut() {
+                    c.push_str("\n[image removed from context to save space; Read it again to look at it]");
+                }
+            }
             if let Some(c) = out[i].content.as_mut()
                 && c.chars().count() > TRIMMED_TOOL_CHARS
             {

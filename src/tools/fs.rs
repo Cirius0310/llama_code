@@ -28,6 +28,66 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
         .to_string()
 }
 
+/// Largest image Read will hand to the model.
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// MIME type for image files the model can look at.
+pub fn image_mime(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => return None,
+    })
+}
+
+/// Data URL for an image file.
+pub fn image_data_url(path: &std::path::Path) -> anyhow::Result<String> {
+    use base64::Engine;
+    let Some(mime) = image_mime(path) else {
+        anyhow::bail!("unsupported image type: {}", path.display());
+    };
+    let bytes = std::fs::read(path)?;
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+async fn read_image(path: &std::path::Path) -> ToolOutput {
+    let size = match tokio::fs::metadata(path).await {
+        Ok(m) => m.len(),
+        Err(e) => return ToolOutput::err(format!("Cannot read {}: {e}", path.display())),
+    };
+    if size > MAX_IMAGE_BYTES {
+        return ToolOutput::err(format!(
+            "{} is {} MB; images over 20 MB can't be viewed",
+            path.display(),
+            size / (1024 * 1024)
+        ));
+    }
+    let p = path.to_path_buf();
+    match tokio::task::spawn_blocking(move || image_data_url(&p)).await {
+        Ok(Ok(url)) => ToolOutput {
+            content: format!(
+                "Image {} ({} KB). It is attached to this result; look at it to answer.",
+                path.display(),
+                size.div_ceil(1024)
+            ),
+            is_error: false,
+            display: Some(Display::Image {
+                path: path.display().to_string(),
+            }),
+            images: vec![url],
+        },
+        Ok(Err(e)) => ToolOutput::err(format!("Cannot read {}: {e}", path.display())),
+        Err(e) => ToolOutput::err(e.to_string()),
+    }
+}
+
 pub async fn read(args: &Value, ctx: &ToolContext) -> ToolOutput {
     let Some(p) = arg_str(args, "file_path") else {
         return ToolOutput::err("Missing `file_path`");
@@ -35,6 +95,9 @@ pub async fn read(args: &Value, ctx: &ToolContext) -> ToolOutput {
     let path = ctx.resolve(p);
     if path.is_dir() {
         return ToolOutput::err(format!("{} is a directory; use LS instead", path.display()));
+    }
+    if image_mime(&path).is_some() {
+        return read_image(&path).await;
     }
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
@@ -201,6 +264,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext::new(dir.path().to_path_buf());
         (dir, ctx)
+    }
+
+    #[tokio::test]
+    async fn read_returns_images_as_attachments() {
+        let (dir, ctx) = ctx();
+        // 1x1 PNG
+        let png = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52,
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0d, 0x49,
+            0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0,
+            0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(dir.path().join("dot.PNG"), png).unwrap();
+        let out = read(&json!({"file_path":"dot.PNG"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.images.len(), 1);
+        assert!(out.images[0].starts_with("data:image/png;base64,iVBOR"));
+        assert!(matches!(out.display, Some(Display::Image { .. })));
+        // The image is not stored with the result (it lives on the message).
+        let back: ToolOutput = serde_json::from_str(&serde_json::to_string(&out).unwrap()).unwrap();
+        assert!(back.images.is_empty());
     }
 
     #[tokio::test]

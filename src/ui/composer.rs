@@ -189,7 +189,17 @@ pub fn Composer() -> Element {
                     div { class: "attachments",
                         for (i, url) in attached.into_iter().enumerate() {
                             div { key: "{i}", class: "attachment",
-                                img { src: "{url}", alt: "attached image" }
+                                img { src: "{url}", alt: "attached image", title: "Open image",
+                                    onclick: move |_| {
+                                        let items: Vec<super::blocks::ViewImage> = images
+                                            .read()
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(k, u)| super::blocks::ViewImage { key: format!("d{k}"), name: "Attached image".into(), url: u.clone() })
+                                            .collect();
+                                        let mut viewer = app.viewer;
+                                        viewer.set(Some((items, i)));
+                                    } }
                                 button { class: "attachment-x", title: "Remove image",
                                     onclick: move |_| { if i < images.read().len() { images.write().remove(i); } },
                                     Icon { name: "close", size: 12 }

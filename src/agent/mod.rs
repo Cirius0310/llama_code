@@ -84,6 +84,8 @@ pub struct AgentRun {
     pub compactions: Vec<Compaction>,
     /// Tokens used by the previous request (prompt + completion), if known.
     pub last_tokens: u64,
+    /// The server has a vision projector loaded (images can be sent).
+    pub vision: bool,
 }
 
 /// Summarize everything before a new split point. `Ok(None)` if nothing can be dropped.
@@ -108,28 +110,7 @@ pub fn model_run_settings(
     (ms.sampling, effort, summary)
 }
 
-/// Data URL for an image file.
-pub fn image_data_url(path: &Path) -> anyhow::Result<String> {
-    use base64::Engine;
-    let bytes = std::fs::read(path)?;
-    let mime = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("bmp") => "image/bmp",
-        _ => anyhow::bail!("unsupported image type: {}", path.display()),
-    };
-    Ok(format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    ))
-}
+pub use crate::tools::fs::image_data_url;
 
 /// `chat_template_kwargs` carrying a reasoning effort.
 /// Chat-template arguments for an effort level: `on`/`off` drive Qwen-style
@@ -348,7 +329,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             let mode = *run.mode.lock().unwrap();
             let decision = decide(mode, name, &args, &run.always_allow);
 
-            let output = match decision {
+            let mut output = match decision {
                 Decision::Deny(reason) => ToolOutput::err(reason),
                 Decision::Allow => {
                     let _ = events.send(AgentEvent::ToolStart {
@@ -407,8 +388,14 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             if name == "TodoWrite" && !output.is_error {
                 let _ = events.send(AgentEvent::Todos(run.ctx.todos.lock().unwrap().clone()));
             }
-            let m = ChatMessage::tool(&call.id, &output.content);
-            est += compact::estimate_tokens(output.content.len() + 16);
+            if !output.images.is_empty() && !run.vision {
+                output = ToolOutput::err(
+                    "This model can't view images: no vision projector (mmproj) is loaded, or image input is turned off in Settings > Model.",
+                );
+            }
+            let mut m = ChatMessage::tool(&call.id, &output.content);
+            m.images = std::mem::take(&mut output.images);
+            est += compact::estimate_tokens(compact::messages_chars(std::slice::from_ref(&m)));
             run.messages.push(m.clone());
             run.tool_results.insert(call.id.clone(), output.clone());
             let _ = events.send(AgentEvent::ToolResult {
@@ -578,6 +565,7 @@ mod tests {
             n_ctx,
             compactions: Vec::new(),
             last_tokens: 0,
+            vision: false,
         };
         (run, dir)
     }
