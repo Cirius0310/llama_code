@@ -35,15 +35,30 @@ use state::{AppState, BuildState, Core, Pane, ServerStatus, View, use_app};
 
 const CSS: &str = include_str!("../../assets/style.css");
 
-pub fn launch() {
+/// Activation requests from later launches (see `crate::single`).
+static INSTANCE_LISTENER: Mutex<Option<std::os::unix::net::UnixListener>> = Mutex::new(None);
+
+pub fn launch(listener: Option<std::os::unix::net::UnixListener>) {
+    // Name the app for the window manager so the desktop matches the window to
+    // the launcher installed by `install`.
+    // On Wayland the app id is the program name; on X11 it becomes the WM_CLASS
+    // instance name (the class is GTK's capitalized "Llama-code").
+    glib::set_prgname(Some(crate::install::APP_ID));
+    *INSTANCE_LISTENER.lock().unwrap() = listener;
+    let saved = Config::load().window;
+    let (w, h) = saved.map_or((1400.0, 900.0), |s| (s.width, s.height));
+    let mut window = WindowBuilder::new()
+        .with_title("Llama Code")
+        .with_decorations(false)
+        .with_inner_size(LogicalSize::new(w.max(860.0), h.max(560.0)))
+        .with_min_inner_size(LogicalSize::new(860.0, 560.0))
+        .with_maximized(saved.is_some_and(|s| s.maximized));
+    match dioxus::desktop::icon_from_memory(crate::install::ICON_256) {
+        Ok(icon) => window = window.with_window_icon(Some(icon)),
+        Err(e) => eprintln!("window icon: {e}"),
+    }
     let cfg = DesktopConfig::new()
-        .with_window(
-            WindowBuilder::new()
-                .with_title("Llama Code")
-                .with_decorations(false)
-                .with_inner_size(LogicalSize::new(1400.0, 900.0))
-                .with_min_inner_size(LogicalSize::new(860.0, 560.0)),
-        )
+        .with_window(window)
         .with_menu(None)
         // Let the webview receive dropped files (image attachments).
         .with_disable_drag_drop_handler(true)
@@ -72,10 +87,18 @@ fn App() -> Element {
             .cloned()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("/"));
+        // Reopen the session that was open last time.
+        let restored = initial
+            .last_session
+            .as_deref()
+            .and_then(|id| Session::load(id).ok());
+        let nav = restored
+            .as_ref()
+            .map_or((Vec::new(), 0), |s| (vec![s.id.clone()], 0));
         AppState {
             config: Signal::new(initial.clone()),
             sessions: Signal::new(Session::list()),
-            session: Signal::new(Session::new(project)),
+            session: Signal::new(restored.unwrap_or_else(|| Session::new(project))),
             run: Signal::new(Default::default()),
             server: Signal::new(ServerStatus::Stopped),
             build: Signal::new(BuildState {
@@ -97,7 +120,7 @@ fn App() -> Element {
             tick: Signal::new(0),
             menu: Signal::new(None),
             settings: Signal::new(None),
-            nav: Signal::new((Vec::new(), 0)),
+            nav: Signal::new(nav),
             viewer: Signal::new(None),
         }
     });
@@ -119,6 +142,7 @@ fn App() -> Element {
     });
     automation::use_automation();
     localimg::use_local_images();
+    use_instance_and_window_state(app);
     // Clicking an image in a reply opens the viewer.
     use_hook(move || {
         spawn(async move {
@@ -246,4 +270,80 @@ fn Banner() -> Element {
             div { class: "strip-log", pre { "{log_tail}" } }
         }
     }
+}
+
+/// Bring the window forward when the app is launched again, remember the open
+/// session and the window size for next time.
+fn use_instance_and_window_state(app: AppState) {
+    let window = dioxus::desktop::use_window();
+    // Later launches ask us to show the window.
+    let w = window.clone();
+    use_hook(move || {
+        let Some(listener) = INSTANCE_LISTENER.lock().unwrap().take() else {
+            return;
+        };
+        spawn(async move {
+            if listener.set_nonblocking(true).is_err() {
+                return;
+            }
+            let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
+                return;
+            };
+            while let Ok((stream, _)) = listener.accept().await {
+                if crate::single::serve_one(stream).await {
+                    w.set_visible(true);
+                    w.set_minimized(false);
+                    w.set_focus();
+                }
+            }
+        });
+    });
+
+    // Remember the session in view (a new, empty one isn't saved, so forget it).
+    let current = use_memo(move || {
+        let s = app.session.read();
+        (!s.messages.is_empty()).then(|| s.id.clone())
+    });
+    use_effect(move || {
+        let id = current();
+        let mut config = app.config;
+        if config.peek().last_session != id {
+            config.write().last_session = id;
+            app.save_config();
+        }
+    });
+
+    // Window size: checked every couple of seconds, saved when it changed.
+    use_future(move || {
+        let window = window.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let w = &window.window;
+                let maximized = w.is_maximized();
+                let mut state = app.config.peek().window;
+                if maximized {
+                    // Keep the restored size; only note that it was maximized.
+                    let base = state.unwrap_or(crate::config::WindowState {
+                        width: 1400.0,
+                        height: 900.0,
+                        maximized: true,
+                    });
+                    state = Some(crate::config::WindowState { maximized: true, ..base });
+                } else if !w.is_minimized() {
+                    let size = w.inner_size().to_logical::<f64>(w.scale_factor());
+                    state = Some(crate::config::WindowState {
+                        width: size.width.round(),
+                        height: size.height.round(),
+                        maximized: false,
+                    });
+                }
+                let mut config = app.config;
+                if config.peek().window != state {
+                    config.write().window = state;
+                    app.save_config();
+                }
+            }
+        }
+    });
 }

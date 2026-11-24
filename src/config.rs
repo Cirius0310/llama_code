@@ -54,8 +54,20 @@ pub struct Config {
     pub theme: String,
     /// Check llama.cpp master for new commits on launch.
     pub check_updates_on_launch: bool,
+    /// Session that was open when the app was last used (reopened on launch).
+    pub last_session: Option<String>,
+    /// Window size and state from the last run.
+    pub window: Option<WindowState>,
     /// Per-model settings, keyed by model file name (without `.gguf`).
     pub models: BTreeMap<String, ModelSettings>,
+}
+
+/// Window geometry remembered between launches (logical pixels).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct WindowState {
+    pub width: f64,
+    pub height: f64,
+    pub maximized: bool,
 }
 
 /// Sampling parameters sent with each request. `None` = use the model's own
@@ -162,6 +174,8 @@ impl Default for Config {
             recent_projects: Vec::new(),
             theme: "dark".into(),
             check_updates_on_launch: true,
+            last_session: None,
+            window: None,
             models: BTreeMap::new(),
         }
     }

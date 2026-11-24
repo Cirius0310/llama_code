@@ -2806,6 +2806,7 @@ dependencies = [
  "dioxus",
  "dirs 7.0.0",
  "futures",
+ "glib",
  "globset",
  "ignore",
  "libc",

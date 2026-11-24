@@ -49,10 +49,24 @@ set of coding tools to work on a project folder — all on your machine.
 - Linux WebView deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev`
 - For GPU: CUDA toolkit (`/usr/local/cuda/bin/nvcc` is found automatically) or Vulkan SDK
 
+## Install
+
+```bash
+cargo build --release
+./target/release/llama_code install     # ~/.local/bin/llama-code, icon, menu launcher
+```
+
+Llama Code then shows up in the application menu (Development). Launching it again
+while it is open brings the existing window to the front instead of starting a second
+copy. It reopens the session you had open and its last window size.
+`llama-code uninstall` removes the binary, icon and launcher (settings, sessions and
+models stay). Re-run `install` after rebuilding to update.
+
 ## Usage
 
 ```bash
-cargo run --release            # desktop app
+llama-code                     # desktop app (or from the menu)
+cargo run --release            # desktop app from the source tree
 ```
 
 CLI helpers:
@@ -61,8 +75,9 @@ CLI helpers:
 llama_code status                                   # installed vs latest llama.cpp commit
 llama_code build                                    # fetch + build latest llama.cpp
 llama_code search "qwen coder"                      # search Hugging Face GGUF repos
-llama_code download unsloth/Qwen3-4B-Instruct-2507-GGUF                 # list quants
-llama_code download unsloth/Qwen3-4B-Instruct-2507-GGUF --quant Q4_K_M --select
+llama_code download unsloth/Qwen3.5-9B-GGUF                 # list quants
+llama_code download unsloth/Qwen3.5-9B-GGUF --quant Q8_0 --select
+llama_code download unsloth/Qwen3.5-9B-GGUF --mmproj        # vision projector
 llama_code models                                   # local GGUF models
 llama_code info                                     # effort levels, sampling defaults, vision of a model
 llama_code run "what's in this?" --image shot.png --effort low

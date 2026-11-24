@@ -71,6 +71,11 @@ pub enum Command {
         #[arg(long)]
         mmproj: bool,
     },
+    /// Install the app for this user: binary in ~/.local/bin, icon, and an
+    /// application-menu launcher. Run it from a release build.
+    Install,
+    /// Remove what `install` added (settings, sessions and models are kept).
+    Uninstall,
     /// Show what the app reads from a model file (effort levels, sampling defaults, vision).
     Info {
         /// Model path (default: the configured model).
@@ -80,6 +85,8 @@ pub enum Command {
 
 pub async fn main(cmd: Command) -> Result<()> {
     match cmd {
+        Command::Install => crate::install::install(),
+        Command::Uninstall => crate::install::uninstall(),
         Command::Run {
             prompt,
             cwd,

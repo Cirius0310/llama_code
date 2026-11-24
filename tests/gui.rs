@@ -48,6 +48,7 @@ struct Harness {
     xvfb: Child,
     _dir: tempfile::TempDir,
     cfg_file: PathBuf,
+    sessions: PathBuf,
     project: PathBuf,
     log: PathBuf,
     model: Option<PathBuf>,
@@ -241,34 +242,53 @@ impl Harness {
 
         let port = free_port();
         let log = dir.path().join("app.log");
-        let logf = std::fs::File::create(&log).unwrap();
-        let app = Command::new(env!("CARGO_BIN_EXE_llama_code"))
-            .current_dir(&project)
-            .env_remove("WAYLAND_DISPLAY")
-            .env("DISPLAY", &display)
-            .env("GDK_BACKEND", "x11")
-            .env("LLAMA_CODE_CONFIG_DIR", &cfg)
-            .env("LLAMA_CODE_SESSIONS_DIR", &sessions)
-            .env("LLAMA_CODE_AUTOMATION_PORT", port.to_string())
-            .stdout(logf.try_clone().unwrap())
-            .stderr(logf)
-            .spawn()
-            .unwrap();
-
         let cfg_file = cfg.join("config.toml");
-        let h = Harness {
+        let mut h = Harness {
             name: name.into(),
             display,
             port,
-            app: Some(app),
+            app: None,
             wm,
             xvfb,
             _dir: dir,
             cfg_file,
+            sessions,
             project,
             log,
             model: model.clone(),
         };
+        h.launch_app();
+        Some(h)
+    }
+
+    /// The app's command line, with this harness's display, config and sessions.
+    fn app_command(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_llama_code"));
+        c.current_dir(&self.project)
+            .env_remove("WAYLAND_DISPLAY")
+            .env("DISPLAY", &self.display)
+            .env("GDK_BACKEND", "x11")
+            .env("LLAMA_CODE_CONFIG_DIR", self.cfg_file.parent().unwrap())
+            .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
+            .env("LLAMA_CODE_AUTOMATION_PORT", self.port.to_string());
+        c
+    }
+
+    /// Start the app (again) and wait until its UI is up.
+    fn launch_app(&mut self) {
+        let logf = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        let app = self
+            .app_command()
+            .stdout(logf.try_clone().unwrap())
+            .stderr(logf)
+            .spawn()
+            .unwrap();
+        self.app = Some(app);
+        let h = self;
         let t = Instant::now();
         while h.post("/window", "state").is_err() {
             assert!(
@@ -279,7 +299,14 @@ impl Harness {
         }
         h.wait_js("UI rendered", "!!document.querySelector('.titlebar')", 30);
         sleep(Duration::from_millis(500));
-        Some(h)
+    }
+
+    /// Stop the app (like a crash or kill).
+    fn stop_app(&mut self) {
+        if let Some(mut a) = self.app.take() {
+            let _ = a.kill();
+            let _ = a.wait();
+        }
     }
 
     // ---- bridge
@@ -386,6 +413,17 @@ impl Harness {
             .output()
             .expect("xdotool");
         String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn xprop(&self, wid: &str, prop: &str) -> String {
+        let out = Command::new("xprop")
+            .env("DISPLAY", &self.display)
+            .args(["-id", wid, prop])
+            .output()
+            .expect("xprop (apt install x11-utils)");
+        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        // Icons are huge; keep the header (which has the size).
+        s.chars().take(300).collect()
     }
 
     fn wid(&self) -> String {
@@ -1545,4 +1583,91 @@ fn model_shows_images_inline_in_reply() {
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
     let mut h = h;
     h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn relaunch_focuses_window_and_restores_session() {
+    let Some(mut h) = Harness::start("relaunch", Opts::default()) else {
+        return;
+    };
+    // Named for the desktop's launcher, with an icon.
+    let wid = h.wid();
+    let class = h.xprop(&wid, "WM_CLASS");
+    assert!(class.to_lowercase().contains("\"llama-code\", \"llama-code\""), "{class}");
+    let icon = Command::new("xprop")
+        .env("DISPLAY", &h.display)
+        .args(["-id", &wid, "-f", "_NET_WM_ICON", "32c", "=$0,$1", "_NET_WM_ICON"])
+        .output()
+        .unwrap();
+    let icon = String::from_utf8_lossy(&icon.stdout);
+    assert!(icon.contains("=256,256"), "window icon set: {icon}");
+
+    // A saved session and window size from a previous run are restored.
+    let id = "restore-test-session";
+    let session = serde_json::json!({
+        "id": id,
+        "title": "Remember the llamas",
+        "project": h.project,
+        "created": "2026-11-24T10:00:00+00:00",
+        "updated": "2026-11-24T10:00:00+00:00",
+        "messages": [
+            {"role": "user", "content": "hello from last time"},
+            {"role": "assistant", "content": "Welcome back."}
+        ]
+    });
+    std::fs::write(h.sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+    h.stop_app();
+    let mut cfg = std::fs::read_to_string(&h.cfg_file).unwrap();
+    cfg = cfg
+        .lines()
+        .filter(|l| !l.starts_with("last_session") && !l.starts_with("[window]") && !l.starts_with("width") && !l.starts_with("height") && !l.starts_with("maximized"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cfg = format!("last_session = \"{id}\"\n{cfg}\n\n[window]\nwidth = 1100.0\nheight = 700.0\nmaximized = false\n");
+    std::fs::write(&h.cfg_file, cfg).unwrap();
+    h.launch_app();
+    h.wait_js(
+        "previous session shown",
+        "document.querySelector('.user-bubble')?.textContent.includes('hello from last time')",
+        10,
+    );
+    h.settle();
+    let (_, _, w, hgt) = h.geometry();
+    assert!(near(w, 1100, 4) && near(hgt, 700, 4), "window size restored: {w}x{hgt}");
+
+    // Launching again doesn't start a second app: it brings this window back.
+    h.xdo(&["windowminimize", "--sync", &h.wid()]);
+    let t = Instant::now();
+    while !h.window("state")["minimized"].as_bool().unwrap_or(false) {
+        assert!(t.elapsed() < Duration::from_secs(5), "window did not minimize");
+        sleep(Duration::from_millis(100));
+    }
+    let out = h.app_command().output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already running"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let t = Instant::now();
+    while h.window("state")["minimized"].as_bool().unwrap_or(true) {
+        assert!(t.elapsed() < Duration::from_secs(5), "window was not brought back");
+        sleep(Duration::from_millis(100));
+    }
+    h.screenshot("restored");
+
+    // Resizing is remembered; a new, empty session isn't reopened next time.
+    h.xdo(&["windowsize", "--sync", &h.wid(), "1180", "760"]);
+    h.click_text(".side-item", "New");
+    let t = Instant::now();
+    loop {
+        let c = h.config();
+        let width = c.get("window").and_then(|w| w.get("width")).and_then(|v| v.as_float());
+        if width == Some(1180.0) && c.get("last_session").is_none() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(8), "config not updated: {c:?}");
+        sleep(Duration::from_millis(300));
+    }
 }
