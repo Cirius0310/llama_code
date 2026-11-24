@@ -76,7 +76,7 @@ pub async fn glob(args: &Value, ctx: &ToolContext) -> ToolOutput {
                 hits.push((mtime, entry.path().to_path_buf()));
             }
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0));
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
         if hits.is_empty() {
             return ToolOutput::ok("No files found");
         }

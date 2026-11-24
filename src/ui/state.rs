@@ -101,6 +101,8 @@ pub struct PendingPermission {
 pub struct RunState {
     pub running: bool,
     pub started: Option<Instant>,
+    /// When the current phase (thinking, writing, preparing a tool…) began.
+    pub phase: Option<Instant>,
     pub content: String,
     pub reasoning: String,
     pub streaming_tool: Option<String>,
@@ -110,6 +112,12 @@ pub struct RunState {
     pub status: Option<String>,
     pub error: Option<String>,
     pub cancel: Option<CancellationToken>,
+}
+
+impl RunState {
+    pub fn new_phase(&mut self) {
+        self.phase = Some(Instant::now());
+    }
 }
 
 #[derive(Default, Clone, PartialEq)]

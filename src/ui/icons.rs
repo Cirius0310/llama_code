@@ -39,6 +39,7 @@ fn path_for(name: &str) -> &'static str {
             r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>"#
         }
         "arrow-up" => r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#,
+        "arrow-down" => r#"<path d="M12 5v14M5 12l7 7 7-7"/>"#,
         "image" => {
             r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-9 9"/>"#
         }

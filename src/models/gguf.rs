@@ -211,6 +211,11 @@ pub fn cached_info(path: &Path) -> Option<ModelInfo> {
 /// Find the reasoning-effort levels a chat template accepts.
 pub fn effort_levels(template: &str) -> (Vec<String>, Option<String>) {
     if !template.contains("reasoning_effort") {
+        // Qwen3-style on/off switch. llama-server passes enable_thinking=true unless told
+        // otherwise, so "on" is the default.
+        if template.contains("enable_thinking") {
+            return (vec!["off".into(), "on".into()], Some("on".into()));
+        }
         return (Vec::new(), None);
     }
     // Inkling-style: {%- set effort_map = {"none": 0.0, "low": 0.2, ...} -%}
@@ -313,5 +318,10 @@ mod tests {
             effort_levels("{% if reasoning_effort %}Reasoning: {{ reasoning_effort }}{% endif %}");
         assert_eq!(l, vec!["low", "medium", "high"]);
         assert_eq!(d.as_deref(), Some("medium"));
+        let (l, d) = effort_levels(
+            "{%- if enable_thinking is defined and enable_thinking is true %}<think>{% endif %}",
+        );
+        assert_eq!(l, vec!["off", "on"]);
+        assert_eq!(d.as_deref(), Some("on"));
     }
 }

@@ -34,10 +34,7 @@ pub fn use_automation() {
         spawn(async move {
             while let Some((req, reply)) = rx.recv().await {
                 let out = match req {
-                    Request::Eval(js) => match document::eval(&js).await {
-                        Ok(v) => json!({ "ok": v }),
-                        Err(e) => json!({ "error": e.to_string() }),
-                    },
+                    Request::Eval(js) => eval_value(&js).await,
                     Request::Window(action) => {
                         let w = &window.window;
                         match action.trim() {
@@ -59,6 +56,28 @@ pub fn use_automation() {
             }
         });
     });
+}
+
+/// Run `js` (which may `return` a value) and get the result.
+///
+/// The value comes back over the eval channel and the script waits for an ack:
+/// Dioxus frees an eval's Rust side when the webview garbage-collects its JS
+/// channel, which can happen before a plain `.await` on the eval reads the result.
+async fn eval_value(js: &str) -> Value {
+    let script = format!(
+        "let __r;
+         try {{ __r = {{ ok: await (async function () {{ {js} \n}})() ?? null }}; }}
+         catch (e) {{ __r = {{ error: String(e) }}; }}
+         dioxus.send(__r);
+         await dioxus.recv();"
+    );
+    let mut ev = document::eval(&script);
+    let out = match ev.recv::<Value>().await {
+        Ok(v) => v,
+        Err(e) => json!({ "error": e.to_string() }),
+    };
+    let _ = ev.send(true);
+    out
 }
 
 async fn serve(port: u16, tx: mpsc::UnboundedSender<Job>) {

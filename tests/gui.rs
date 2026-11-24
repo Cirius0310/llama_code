@@ -50,6 +50,7 @@ struct Harness {
     cfg_file: PathBuf,
     project: PathBuf,
     log: PathBuf,
+    model: Option<PathBuf>,
 }
 
 fn free_port() -> u16 {
@@ -63,8 +64,19 @@ fn free_port() -> u16 {
 fn free_display() -> u32 {
     (120..200)
         .find(|n| {
-            !Path::new(&format!("/tmp/.X{n}-lock")).exists()
-                && !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
+            let lock = format!("/tmp/.X{n}-lock");
+            let sock = format!("/tmp/.X11-unix/X{n}");
+            // Reclaim displays left behind by an Xvfb that was killed.
+            let owner_alive = std::fs::read_to_string(&lock)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+                .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
+            if owner_alive {
+                return false;
+            }
+            let _ = std::fs::remove_file(&lock);
+            let _ = std::fs::remove_file(&sock);
+            !Path::new(&sock).exists()
         })
         .expect("no free X display")
 }
@@ -75,6 +87,28 @@ fn user_model() -> Option<PathBuf> {
     let v: toml::Value = toml::from_str(&std::fs::read_to_string(cfg).ok()?).ok()?;
     let p = PathBuf::from(v.get("model_path")?.as_str()?);
     p.is_file().then_some(p)
+}
+
+/// Model for the tests: `LLAMA_CODE_TEST_MODEL`, else a downloaded Qwen3.5 4B (small and
+/// fast, with thinking and vision), else the user's configured model.
+fn test_model() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("LLAMA_CODE_TEST_MODEL").map(PathBuf::from) {
+        return p.is_file().then_some(p);
+    }
+    let models = user_data_dir().join("models");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&models)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .map(|f| f.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+            n.starts_with("qwen3.5-4b") && n.ends_with(".gguf") && !n.contains("mmproj")
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next().or_else(user_model)
 }
 
 /// llama-server arguments from the user's config (e.g. "-ub 128" for big models).
@@ -122,7 +156,7 @@ fn remote_sha() -> String {
 
 impl Harness {
     fn start(name: &str, opts: Opts) -> Option<Harness> {
-        let model = user_model();
+        let model = test_model();
         if opts.with_model && model.is_none() {
             eprintln!("skipping {name}: no model configured");
             return None;
@@ -183,11 +217,17 @@ impl Harness {
             Some(m) => format!("model_path = {:?}\n", m.display().to_string()),
             None => String::new(),
         };
+        // The user's extra server args are tuned for their own model.
+        let extra_args = if model.is_some() && model == user_model() {
+            user_extra_args()
+        } else {
+            String::new()
+        };
         std::fs::write(
             cfg.join("config.toml"),
             format!(
                 "{model_line}ctx_size = 16384\nn_gpu_layers = -1\nextra_args = {:?}\npermission_mode = \"{}\"\nmax_iterations = 20\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n",
-                user_extra_args(),
+                extra_args,
                 opts.mode,
                 project.display().to_string(),
                 opts.check_updates
@@ -223,6 +263,7 @@ impl Harness {
             cfg_file,
             project,
             log,
+            model: model.clone(),
         };
         let t = Instant::now();
         while h.post("/window", "state").is_err() {
@@ -696,7 +737,7 @@ fn navigation_pages_panes_and_menus() {
         "document.querySelector('.page-inner h1')?.textContent === 'Models'",
         10,
     );
-    if let Some(m) = user_model() {
+    if let Some(m) = h.model.clone() {
         let stem = m.file_stem().unwrap().to_string_lossy().to_string();
         h.wait_js(
             "model listed",
@@ -1165,7 +1206,13 @@ fn settings_dialog_sampling_and_effort_menu() {
         eprintln!("model has no reasoning effort; skipping effort checks");
         return;
     }
-    assert!(levels.iter().any(|l| l == "Low"), "levels: {levels:?}");
+    // Reasoning-effort templates offer levels; Qwen-style ones switch thinking on/off.
+    let switch = levels == ["Off", "On"];
+    let (pick, key) = if switch { ("Off", "off") } else { ("Low", "low") };
+    assert!(levels.iter().any(|l| l == pick), "levels: {levels:?}");
+    if switch {
+        assert!(h.js_bool("document.querySelector('#model-btn').textContent.includes('Thinking')"));
+    }
     h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
     h.wait_js(
         "effort flyout",
@@ -1173,7 +1220,7 @@ fn settings_dialog_sampling_and_effort_menu() {
         5,
     );
     h.screenshot("effort-menu");
-    h.click_text(".submenu .model-row", "Low");
+    h.click_text(".submenu .model-row", pick);
     h.wait_js(
         "menu closed",
         "!document.querySelector('.model-menu-keys')",
@@ -1181,10 +1228,14 @@ fn settings_dialog_sampling_and_effort_menu() {
     );
     h.wait_js(
         "button shows effort",
-        "document.querySelector('#model-btn').textContent.includes('Low')",
+        if switch {
+            "!document.querySelector('#model-btn').textContent.includes('Thinking')"
+        } else {
+            "document.querySelector('#model-btn').textContent.includes('Low')"
+        },
         5,
     );
-    assert_eq!(h.model_cfg().unwrap()["effort"].as_str(), Some("low"));
+    assert_eq!(h.model_cfg().unwrap()["effort"].as_str(), Some(key));
     h.screenshot("done");
 }
 
@@ -1201,7 +1252,7 @@ fn image_paste_and_vision_answer() {
     ) else {
         return;
     };
-    let model = user_model().unwrap();
+    let model = h.model.clone().unwrap();
     let has_mmproj = model
         .parent()
         .unwrap()
@@ -1247,6 +1298,91 @@ fn image_paste_and_vision_answer() {
         "[...document.querySelectorAll('.md')].pop()?.textContent.includes('7381')",
         10,
     );
+    h.screenshot("done");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn transcript_follows_output_and_shows_live_thinking() {
+    let Some(h) = Harness::start(
+        "scroll",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    h.send_prompt(
+        "Think step by step about which fruits are good in smoothies, then write a numbered list \
+         of 60 fruits, one per line, each with a short sentence about its taste. No tools.",
+    );
+
+    // While the model reasons, the collapsed block shows one line of its latest thinking.
+    h.wait_js(
+        "live thinking preview",
+        "document.querySelector('.thinking.live .thinking-preview')?.textContent.trim().length > 10",
+        240,
+    );
+    let first = h.js("return document.querySelector('.thinking-preview').textContent;");
+    assert!(
+        h.js_bool(
+            "[...document.querySelectorAll('.thinking.live .muted-line span')].some(s => s.textContent === 'Thinking')"
+        ),
+        "live block should say Thinking"
+    );
+    assert!(
+        h.js_bool(
+            "(() => { const p = document.querySelector('.thinking-preview'); return p.scrollHeight <= 30; })()"
+        ),
+        "preview must stay on one line"
+    );
+    sleep(Duration::from_secs(3));
+    let later = h.js("return document.querySelector('.thinking-preview')?.textContent ?? '';");
+    h.screenshot("thinking");
+    assert_ne!(first, later, "preview should follow the reasoning as it streams");
+
+    // Answer streams: transcript overflows and stays pinned to the bottom, with the
+    // newest line clear of the composer.
+    let bottom = "(() => { const t = document.querySelector('.transcript'); return t.scrollHeight > t.clientHeight + 200 && t.scrollHeight - t.scrollTop - t.clientHeight < 60; })()";
+    h.wait_js("answer overflows and is followed", bottom, 400);
+    let clear = "(() => { const items = [...document.querySelectorAll('.transcript-inner > *')]; const last = items[items.length - 1]; return last.getBoundingClientRect().bottom <= document.querySelector('.dock').getBoundingClientRect().top - 16; })()";
+    assert!(h.js_bool(clear), "latest output must sit above the composer");
+    h.screenshot("following");
+
+    // Scrolling up stops following and shows the jump button; streaming doesn't yank it back.
+    let running = h.js_bool("!!document.querySelector('.cmp-icon.stop')");
+    let p = h.point(".transcript", None, 0.5, 0.4);
+    h.move_to(p);
+    h.xdo(&["click", "--repeat", "8", "--delay", "40", "4"]);
+    h.wait_js(
+        "jump button shown",
+        "getComputedStyle(document.querySelector('.jump-bottom')).display !== 'none'",
+        5,
+    );
+    let top = h.js("return document.querySelector('.transcript').scrollTop;");
+    sleep(Duration::from_secs(2));
+    let top2 = h.js("return document.querySelector('.transcript').scrollTop;");
+    if running {
+        assert_eq!(top, top2, "view must not jump while the user is reading above");
+    }
+    h.screenshot("scrolled-up");
+    h.click(".jump-bottom");
+    h.wait_js("back at bottom", "(() => { const t = document.querySelector('.transcript'); return t.scrollHeight - t.scrollTop - t.clientHeight < 60; })()", 5);
+    h.wait_js(
+        "jump button hidden",
+        "getComputedStyle(document.querySelector('.jump-bottom')).display === 'none'",
+        5,
+    );
+
+    h.wait_idle(600);
+    // Committed thinking is a collapsed "Thought" row without the live preview.
+    assert!(h.js_bool("!document.querySelector('.thinking-preview')"));
+    assert!(h.js_bool(clear), "final answer must sit above the composer");
     h.screenshot("done");
     let mut h = h;
     h.kill_app_and_check_server_exits();

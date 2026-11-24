@@ -100,7 +100,11 @@ pub fn model_run_settings(
         .map(|i| i.effort_levels)
         .unwrap_or_default();
     let effort = ms.effort.filter(|e| levels.contains(e));
-    let summary = levels.iter().find(|l| l.as_str() == "low").cloned();
+    // Summaries don't need deep reasoning.
+    let summary = levels
+        .iter()
+        .find(|l| l.as_str() == "low" || l.as_str() == "off")
+        .cloned();
     (ms.sampling, effort, summary)
 }
 
@@ -128,8 +132,14 @@ pub fn image_data_url(path: &Path) -> anyhow::Result<String> {
 }
 
 /// `chat_template_kwargs` carrying a reasoning effort.
+/// Chat-template arguments for an effort level: `on`/`off` drive Qwen-style
+/// `enable_thinking`, anything else is passed as `reasoning_effort`.
 pub fn effort_kwargs(effort: Option<&str>) -> Option<Value> {
-    effort.map(|e| serde_json::json!({ "reasoning_effort": e }))
+    effort.map(|e| match e {
+        "on" => serde_json::json!({ "enable_thinking": true }),
+        "off" => serde_json::json!({ "enable_thinking": false }),
+        e => serde_json::json!({ "reasoning_effort": e }),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -167,7 +177,9 @@ pub async fn compact_messages(
         manual,
     };
     let sys = compact::system_with_summary(system_prompt, Some(&c));
-    c.tokens_after = compact::estimate_tokens(sys.len() + compact::messages_chars(&messages[at..]));
+    c.tokens_after = compact::estimate_tokens(
+        sys.len() + c.summary.len() + compact::messages_chars(&messages[at..]),
+    );
     Ok(Some(c))
 }
 
@@ -243,7 +255,12 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             &run.system_prompt,
             current,
         ))];
-        all.extend(compact::build_context(&run.messages, start, trim));
+        all.extend(compact::build_context(
+            &run.messages,
+            start,
+            trim,
+            current.map(|c| c.summary.as_str()),
+        ));
 
         let ev = events.clone();
         let result = client::stream_chat(

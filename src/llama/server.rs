@@ -34,6 +34,16 @@ pub struct ServerSpec {
     /// Vision projector to load with the model.
     pub mmproj: Option<PathBuf>,
     pub mmproj_on_cpu: bool,
+    /// Minimum image tokens (`--image-min-tokens`) when the model needs more than
+    /// llama.cpp gives by default.
+    pub image_min_tokens: Option<u32>,
+}
+
+/// Qwen-VL models read small text badly at llama.cpp's default image resolution
+/// (it warns that they need at least 1024 image tokens).
+pub fn image_min_tokens(architecture: Option<&str>, extra_args: &str) -> Option<u32> {
+    let qwen = architecture.is_some_and(|a| a.starts_with("qwen"));
+    (qwen && !extra_args.contains("--image-min-tokens")).then_some(1024)
 }
 
 impl ServerSpec {
@@ -45,11 +55,17 @@ impl ServerSpec {
         } else {
             None
         };
+        let extra_args = cfg.effective_extra_args();
+        let image_min_tokens = mmproj.as_ref().and_then(|_| {
+            let arch = crate::models::gguf::cached_info(&model).and_then(|i| i.architecture);
+            image_min_tokens(arch.as_deref(), &extra_args)
+        });
         Some(Self {
             binary,
             ctx_size: cfg.effective_ctx(),
             n_gpu_layers: cfg.effective_gpu_layers(),
-            extra_args: cfg.effective_extra_args(),
+            extra_args,
+            image_min_tokens,
             mmproj,
             mmproj_on_cpu: ms.mmproj_on_cpu,
             model,
@@ -105,6 +121,9 @@ impl Server {
             cmd.arg("--mmproj").arg(mm);
             if spec.mmproj_on_cpu {
                 cmd.arg("--no-mmproj-offload");
+            }
+            if let Some(n) = spec.image_min_tokens {
+                cmd.args(["--image-min-tokens", &n.to_string()]);
             }
         }
         cmd.args(spec.extra_args.split_whitespace());
@@ -283,4 +302,18 @@ pub fn model_alias(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "local".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_min_tokens;
+
+    #[test]
+    fn qwen_vision_gets_more_image_tokens() {
+        assert_eq!(image_min_tokens(Some("qwen35"), ""), Some(1024));
+        assert_eq!(image_min_tokens(Some("qwen2vl"), "-ub 128"), Some(1024));
+        assert_eq!(image_min_tokens(Some("qwen35"), "--image-min-tokens 512"), None);
+        assert_eq!(image_min_tokens(Some("gemma3"), ""), None);
+        assert_eq!(image_min_tokens(None, ""), None);
+    }
 }

@@ -20,9 +20,72 @@ fn elapsed_label(secs: u64) -> String {
     }
 }
 
+/// Keeps the transcript pinned to the bottom while output streams, unless the
+/// user scrolled up (then a "jump to bottom" button appears). Installed once per
+/// transcript element; re-running it scrolls to the bottom (session switch).
+const SCROLL_JS: &str = r#"
+(function () {
+  const t = document.querySelector('.transcript');
+  if (!t) return;
+  const inner = t.querySelector('.transcript-inner');
+  const users = () => inner.querySelectorAll('.user-row').length;
+  if (!t.__lc) {
+    const st = (t.__lc = { stick: true, userUntil: 0, users: 0 });
+    const atBottom = () => t.scrollHeight - t.scrollTop - t.clientHeight < 48;
+    const mark = () => st.stick ? t.removeAttribute('data-away') : t.setAttribute('data-away', '1');
+    st.toBottom = () => { st.stick = true; t.scrollTop = t.scrollHeight; mark(); };
+    t.addEventListener('scroll', () => { st.stick = atBottom(); mark(); }, { passive: true });
+    t.addEventListener('wheel', (e) => { if (e.deltaY < 0) { st.stick = false; mark(); } }, { passive: true });
+    // Clicks that expand or collapse something shouldn't yank the view.
+    t.addEventListener('pointerdown', () => { st.userUntil = Date.now() + 400; });
+    const grow = () => {
+      const n = users();
+      if (n > st.users) st.stick = true; // a new message was sent
+      st.users = n;
+      if (Date.now() < st.userUntil) st.stick = atBottom();
+      else if (st.stick) t.scrollTop = t.scrollHeight;
+      mark();
+    };
+    const ro = new ResizeObserver(grow);
+    ro.observe(inner);
+    ro.observe(t);
+    window.llamaToBottom = () => t.__lc && t.__lc.toBottom();
+  }
+  t.__lc.users = users();
+  t.__lc.toBottom();
+})();
+"#;
+
+/// The newest part of the reasoning, for the one-line preview while thinking.
+pub fn reasoning_preview(text: &str) -> String {
+    const MAX: usize = 110;
+    let line = text
+        .lines()
+        .map(|l| l.trim())
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("");
+    let line = line.trim_start_matches(['#', '-', '*', '>', ' ']).replace("**", "");
+    let n = line.chars().count();
+    if n <= MAX {
+        return line;
+    }
+    let tail: String = line.chars().skip(n - MAX).collect();
+    // Start at a word boundary.
+    let tail = match tail.find(' ') {
+        Some(i) if i < 30 => &tail[i + 1..],
+        _ => &tail[..],
+    };
+    format!("…{tail}")
+}
+
 #[component]
 pub fn ChatView() -> Element {
     let app = use_app();
+    let session_id = use_memo(move || app.session.read().id.clone());
+    use_effect(move || {
+        let _ = session_id();
+        document::eval(SCROLL_JS);
+    });
     let _tick = app.tick.read();
     let dark = app.config.read().theme != "light";
     let session = app.session.read();
@@ -45,7 +108,11 @@ pub fn ChatView() -> Element {
         .filter(|(id, _)| run.running_tools.contains(*id))
         .map(|(_, t)| t.elapsed().as_secs())
         .max();
-    let run_elapsed = run.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    let phase_elapsed = run
+        .phase
+        .or(run.started)
+        .map(|t| t.elapsed().as_secs())
+        .unwrap_or(0);
     let todos = session.todos.clone();
     let show_todos =
         !todos.is_empty() && (run.running || todos.iter().any(|t| t.status != "completed"));
@@ -83,7 +150,7 @@ pub fn ChatView() -> Element {
                             tool: run.streaming_tool.clone(),
                             status: run.status.clone(),
                             busy_tool: !run.running_tools.is_empty() || has_pending,
-                            elapsed: run_elapsed,
+                            elapsed: phase_elapsed,
                             dark,
                         }
                     }
@@ -94,6 +161,10 @@ pub fn ChatView() -> Element {
                 }
             }
             div { class: "dock",
+                button { class: "jump-bottom", title: "Scroll to bottom",
+                    onclick: move |_| { document::eval("window.llamaToBottom && llamaToBottom()"); },
+                    Icon { name: "arrow-down", size: 16 }
+                }
                 if has_pending { PermissionCard {} }
                 Composer {}
             }
@@ -369,22 +440,23 @@ fn Streaming(
     dark: bool,
 ) -> Element {
     let html = to_html(&content, dark);
+    let thinking_now = !reasoning.is_empty()
+        && content.is_empty()
+        && tool.is_none()
+        && status.is_none()
+        && !busy_tool;
     let line = if let Some(s) = status {
         Some(s)
     } else if let Some(t) = tool {
         Some(format!("Preparing {t}"))
-    } else if content.is_empty() && !busy_tool {
-        Some(if reasoning.is_empty() {
-            "Working".into()
-        } else {
-            "Thinking".into()
-        })
+    } else if content.is_empty() && !busy_tool && !thinking_now {
+        Some("Working".to_string())
     } else {
         None
     };
     rsx! {
-        if !reasoning.is_empty() && content.is_empty() && line.as_deref() != Some("Thinking") {
-            Thinking { text: reasoning.clone(), live: true }
+        if !reasoning.is_empty() {
+            LiveThinking { text: reasoning, active: thinking_now, elapsed }
         }
         if !content.is_empty() {
             div { class: "md", dangerous_inner_html: "{html}" }
@@ -394,6 +466,33 @@ fn Streaming(
                 Spinner {}
                 span { class: "tg-text", "{l}" }
                 span { class: "tg-time", "{elapsed_label(elapsed)}" }
+            }
+        }
+    }
+}
+
+/// Reasoning of the message being generated: while the model is thinking it
+/// shows a spinner and, collapsed, the latest line of its reasoning.
+#[component]
+fn LiveThinking(text: String, active: bool, elapsed: u64) -> Element {
+    let mut open = use_signal(|| false);
+    let preview = if active && !open() {
+        reasoning_preview(&text)
+    } else {
+        String::new()
+    };
+    rsx! {
+        div { class: "thinking live",
+            button { class: "muted-line", onclick: move |_| open.set(!open()),
+                if active { Spinner {} }
+                span { if active { "Thinking" } else { "Thought" } }
+                if active { span { class: "tg-time", "{elapsed_label(elapsed)}" } }
+                Icon { name: if open() { "chevron-down" } else { "chevron-right" }, size: 14 }
+            }
+            if open() {
+                div { class: "thinking-text", div { "{text}" } }
+            } else if !preview.is_empty() {
+                div { class: "thinking-preview", span { "{preview}" } }
             }
         }
     }
@@ -458,5 +557,25 @@ fn CompactedDivider(compaction: crate::agent::compact::Compaction, dark: bool) -
                 div { class: "compact-summary md", dangerous_inner_html: "{html}" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reasoning_preview;
+
+    #[test]
+    fn preview_shows_latest_line_tail() {
+        assert_eq!(reasoning_preview(""), "");
+        assert_eq!(
+            reasoning_preview("First idea.\n\n**Plan:** read the file\n  "),
+            "Plan: read the file"
+        );
+        let long = format!("start {}end of thought", "word ".repeat(80));
+        let p = reasoning_preview(&long);
+        assert!(p.starts_with('…'), "{p}");
+        assert!(p.ends_with("end of thought"));
+        assert!(p.chars().count() <= 111);
+        assert!(!p[3..].starts_with(' '));
     }
 }

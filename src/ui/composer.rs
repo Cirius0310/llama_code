@@ -273,6 +273,8 @@ pub fn effort_label(level: &str) -> String {
     match level {
         "xhigh" => "Extra high".into(),
         "none" => "None".into(),
+        "on" => "On".into(),
+        "off" => "Off".into(),
         l => {
             let mut c = l.chars();
             c.next()
@@ -313,6 +315,8 @@ fn ModelMenu() -> Element {
         .model_settings()
         .effort
         .filter(|e| levels.contains(e));
+    // Qwen-style templates only switch thinking on or off.
+    let is_switch = levels == ["off", "on"];
     let effective = chosen
         .clone()
         .or_else(|| info.as_ref().and_then(|i| i.default_effort.clone()));
@@ -330,7 +334,9 @@ fn ModelMenu() -> Element {
                 button { class: "meta-btn", id: "model-btn",
                     onclick: move |_| { document::eval("setTimeout(() => document.querySelector('.model-menu-keys')?.focus(), 30)"); },
                     span { "{name}" }
-                    if let Some(e) = effective.clone() { span { class: "meta-dim", "{effort_label(&e)}" } }
+                    if let Some(e) = effective.clone().filter(|e| e != "off") {
+                        span { class: "meta-dim", if e == "on" { "Thinking" } else { "{effort_label(&e)}" } }
+                    }
                 }
             },
             div { class: "model-menu-keys", tabindex: "0",
@@ -365,7 +371,7 @@ fn ModelMenu() -> Element {
                 if !levels.is_empty() {
                     div { class: "menu-sub",
                         div { class: "model-row sub-trigger", onclick: move |e: MouseEvent| e.stop_propagation(),
-                            span { class: "model-row-name", "Effort" }
+                            span { class: "model-row-name", if is_switch { "Thinking" } else { "Effort" } }
                             span { class: "model-row-right dim", "{effective.clone().map(|e| effort_label(&e)).unwrap_or_default()}" Icon { name: "chevron-right", size: 16 } }
                         }
                         div { class: "submenu",

@@ -54,26 +54,56 @@ pub fn messages_chars(ms: &[ChatMessage]) -> usize {
 /// The system prompt, extended with the latest summary if there is one.
 pub fn system_with_summary(system: &str, compaction: Option<&Compaction>) -> String {
     match compaction {
-        Some(c) => format!(
-            "{system}\n\n# Summary of the earlier conversation\nThe conversation grew too long for the context window, so its earlier part was replaced by this summary. Continue the work from where it left off; do not repeat finished steps.\n\n{}\n",
-            c.summary
+        Some(_) => format!(
+            "{system}\n\n# Earlier conversation\nThe conversation grew too long for the context window, so its earlier part was replaced by a summary at the start of the conversation. That summary is your memory of it: rely on it, and continue the work from where it left off without repeating finished steps.\n"
         ),
         None => system.to_string(),
     }
 }
 
+/// The summary as the model sees it, at the top of the first user turn. Small
+/// models pay far more attention to the conversation than to the system prompt.
+fn summary_preamble(summary: &str) -> String {
+    format!(
+        "This session continues an earlier conversation that grew too long for the context window. \
+Here is a summary of everything before this point; treat it as your own memory of the conversation, \
+including anything the user told you.\n\n<summary>\n{}\n</summary>",
+        summary.trim()
+    )
+}
+
 /// Messages to send to the model (without the system prompt): everything from
-/// `start` on, with old tool outputs shortened when `trim` is set. If the kept part
-/// doesn't start with a user message, a short one is inserted so chat templates
-/// always see a user turn first.
-pub fn build_context(messages: &[ChatMessage], start: usize, trim: bool) -> Vec<ChatMessage> {
+/// `start` on, with old tool outputs shortened when `trim` is set. The compaction
+/// summary, if any, opens the first user turn (a user turn is inserted when the
+/// kept part doesn't start with one, so chat templates always see a user first).
+pub fn build_context(
+    messages: &[ChatMessage],
+    start: usize,
+    trim: bool,
+    summary: Option<&str>,
+) -> Vec<ChatMessage> {
     let start = start.min(messages.len());
     let mut out: Vec<ChatMessage> = messages[start..].to_vec();
-    if out.first().is_some_and(|m| m.role != "user") || (out.is_empty() && start > 0) {
-        out.insert(
+    match (summary, out.first_mut()) {
+        (Some(s), Some(first)) if first.role == "user" => {
+            let text = first.content.take().unwrap_or_default();
+            first.content = Some(format!(
+                "{}\n\n---\n\n{text}",
+                summary_preamble(s)
+            ));
+        }
+        (Some(s), _) => out.insert(
+            0,
+            ChatMessage::user(format!(
+                "{}\n\nContinue the task from where it left off.",
+                summary_preamble(s)
+            )),
+        ),
+        (None, Some(first)) if first.role != "user" => out.insert(
             0,
             ChatMessage::user("(Continuing the task from the summary above.)"),
-        );
+        ),
+        (None, _) => {}
     }
     if trim {
         let tool_idx: Vec<usize> = out
@@ -321,7 +351,7 @@ mod tests {
             m.push(assistant_call(&format!("t{i}")));
             m.push(ChatMessage::tool(format!("t{i}"), "w".repeat(3000)));
         }
-        let ctx = build_context(&m, 5, true);
+        let ctx = build_context(&m, 5, true, None);
         assert_eq!(ctx[0].role, "user", "synthetic user turn inserted");
         let tools: Vec<&ChatMessage> = ctx.iter().filter(|m| m.role == "tool").collect();
         let shortened = tools
@@ -336,7 +366,24 @@ mod tests {
             "recent results untouched"
         );
         // Without trimming nothing changes.
-        assert_eq!(build_context(&m, 0, false), m);
+        assert_eq!(build_context(&m, 0, false, None), m);
+    }
+
+    #[test]
+    fn summary_opens_the_first_user_turn() {
+        let m = convo();
+        // Kept part starts with a user message: the summary is merged into it.
+        let user_at = m.iter().rposition(|x| x.role == "user").unwrap();
+        let ctx = build_context(&m, user_at, false, Some("Code word is PELICAN-42."));
+        assert_eq!(ctx.len(), m.len() - user_at, "no extra turn");
+        let first = ctx[0].content.as_deref().unwrap();
+        assert!(first.contains("PELICAN-42"));
+        assert!(first.ends_with(m[user_at].content.as_deref().unwrap()));
+        // Kept part starts mid-task: a user turn carrying the summary is inserted.
+        let ctx = build_context(&m, user_at + 1, false, Some("Code word is PELICAN-42."));
+        assert_eq!(ctx[0].role, "user");
+        assert!(ctx[0].content.as_deref().unwrap().contains("PELICAN-42"));
+        assert_eq!(ctx.len(), m.len() - user_at);
     }
 
     #[test]

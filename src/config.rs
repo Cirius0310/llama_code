@@ -116,6 +116,9 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
     };
     if m.contains("inkling") || m.contains("gpt-oss") {
         Some(s(1.0, 1.0, 0, 0.0))
+    } else if m.contains("qwen3.5") || m.contains("qwen3_5") {
+        // Thinking mode, precise coding tasks.
+        Some(s(0.6, 0.95, 20, 0.0))
     } else if m.contains("qwen3") && m.contains("coder") {
         Some(Sampling {
             repeat_penalty: Some(1.05),

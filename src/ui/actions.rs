@@ -97,6 +97,7 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
     *run.write() = RunState {
         running: true,
         started: Some(std::time::Instant::now()),
+        phase: Some(std::time::Instant::now()),
         status: Some("Preparing…".into()),
         cancel: Some(cancel.clone()),
         ..Default::default()
@@ -129,7 +130,11 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
             w.status = None;
             return;
         }
-        run.write().status = None;
+        {
+            let mut w = run.write();
+            w.status = None;
+            w.new_phase();
+        }
 
         let snapshot = session.read().clone();
         let session_id = snapshot.id.clone();
@@ -181,12 +186,31 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
                 continue;
             }
             match ev {
-                AgentEvent::ContentDelta(t) => run.write().content.push_str(&t),
-                AgentEvent::ReasoningDelta(t) => run.write().reasoning.push_str(&t),
-                AgentEvent::ToolCallStreaming(name) => run.write().streaming_tool = Some(name),
+                AgentEvent::ContentDelta(t) => {
+                    let mut w = run.write();
+                    if w.content.is_empty() {
+                        w.new_phase();
+                    }
+                    w.content.push_str(&t);
+                }
+                AgentEvent::ReasoningDelta(t) => {
+                    let mut w = run.write();
+                    if w.reasoning.is_empty() {
+                        w.new_phase();
+                    }
+                    w.reasoning.push_str(&t);
+                }
+                AgentEvent::ToolCallStreaming(name) => {
+                    let mut w = run.write();
+                    if w.streaming_tool.as_deref() != Some(name.as_str()) {
+                        w.new_phase();
+                    }
+                    w.streaming_tool = Some(name);
+                }
                 AgentEvent::AssistantMessage(m) => {
                     session.write().messages.push(m);
                     let mut w = run.write();
+                    w.new_phase();
                     w.content.clear();
                     w.reasoning.clear();
                     w.streaming_tool = None;
@@ -217,6 +241,9 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
                     {
                         let mut w = run.write();
                         w.running_tools.remove(&id);
+                        if w.running_tools.is_empty() {
+                            w.new_phase();
+                        }
                         if w.pending.as_ref().is_some_and(|p| p.id == id) {
                             w.pending = None;
                         }
@@ -228,7 +255,9 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
                 AgentEvent::Todos(t) => session.write().todos = t,
                 AgentEvent::Usage(u) => session.write().last_usage = Some(u),
                 AgentEvent::Compacting => {
-                    run.write().status = Some("Compacting conversation".into())
+                    let mut w = run.write();
+                    w.new_phase();
+                    w.status = Some("Compacting conversation".into());
                 }
                 AgentEvent::Compacted(c) => {
                     run.write().status = None;
@@ -258,6 +287,7 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
                     w.running_tools.clear();
                     w.cancel = None;
                     w.started = None;
+                    w.phase = None;
                     let cancelled = r.cancelled;
                     drop(w);
                     app.refresh_sessions();
@@ -674,6 +704,7 @@ pub fn compact_now(app: AppState, core: Arc<Core>) {
     *run.write() = RunState {
         running: true,
         started: Some(std::time::Instant::now()),
+        phase: Some(std::time::Instant::now()),
         status: Some("Compacting conversation".into()),
         cancel: Some(cancel.clone()),
         ..Default::default()

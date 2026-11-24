@@ -87,7 +87,9 @@ cargo test --test gui -- --ignored --test-threads=1 --skip update   # window, te
 cargo test --test gui -- --ignored --test-threads=1 update           # builds the latest llama.cpp via the banner
 ```
 
-Tests that need a model use the one in your config and are skipped without it. Failure
+Tests use a small fast model with thinking and vision: `LLAMA_CODE_TEST_MODEL=<path.gguf>`,
+else a downloaded Qwen3.5 4B (`llama_code download unsloth/Qwen3.5-4B-GGUF --quant Q4_K_M`
+plus `--mmproj`), else the model in your config. Tests needing a model are skipped without one. Failure
 screenshots go to `target/tmp/gui-shots/`.
 
 Dev aids for smoke tests: `LLAMA_CODE_AUTOPROMPT="..."` sends a prompt on startup,
