@@ -37,7 +37,15 @@ set of coding tools to work on a project folder — all on your machine.
 - **Agent harness**: OpenAI-style tool calling via `llama-server --jinja` with tools
   `Read`, `Write`, `Edit`, `Bash` (persistent cwd, timeouts, `run_in_background` for servers
   and long jobs), `TaskOutput` / `TaskStop` (check on or stop a background command), `Glob`,
-  `Grep`, `LS`, `TodoWrite`. Background commands are stopped when the app quits. Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`.
+  `Grep`, `LS`, `TodoWrite`. Background commands are stopped when the app quits.
+- **Background task notifications** (as in Claude Code): when a background command exits, the
+  model gets a `<task-notification>` with its status, exit code and the end of its output, once
+  per task. If the agent is still working, it arrives with the next request. If the agent is
+  idle, it is woken up and carries on by itself (the transcript shows a notice you can click to
+  see the output). So the model can start a build, keep writing code, or end its turn, without
+  polling. Tasks you stop yourself are reported but don't wake it; `TaskOutput` with `wait_ms`
+  still blocks when the result is needed right away. `llama_code run` (CLI) waits for running
+  background commands and continues the same way before exiting. Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`.
 - **Context compaction**: above 60% of the context window old tool outputs are shortened;
   above 80% (or if the server reports the context is full) older turns are summarized by the
   model and replaced in the prompt, keeping the latest turns verbatim. The full history stays

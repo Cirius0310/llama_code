@@ -2,7 +2,7 @@
 //! background) is registered here with its live output, so the UI can list it,
 //! show its output and stop it, and the model can check on background ones.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,8 @@ pub struct Task {
     pub started_at: DateTime<Local>,
     /// Cancelled when the user (or the model) stops the task.
     pub stop: CancellationToken,
+    /// The model has been told how the task ended (a background task is reported once).
+    notified: AtomicBool,
     state: Mutex<State>,
     done: watch::Sender<bool>,
 }
@@ -153,10 +155,54 @@ impl Task {
         }
     }
 
+    /// Don't report this task's end to the model (it already knows).
+    pub fn mark_notified(&self) {
+        self.notified.store(true, Ordering::SeqCst);
+    }
+
     /// Ask the task to stop (the runner kills its process group).
     pub fn request_stop(&self) {
         self.stop.cancel();
     }
+}
+
+/// What the model is told when a background task ends: status, exit code and the
+/// end of its output, in the `<task-notification>` shape Claude Code uses.
+pub fn notification(task: &Task) -> String {
+    const MAX_LINES: usize = 60;
+    const MAX_CHARS: usize = 6000;
+    let v = task.view();
+    let status = match v.status {
+        TaskStatus::Done => "completed",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Stopped => "killed",
+        TaskStatus::Running => "running",
+    };
+    let how = match (v.status, v.exit_code) {
+        (TaskStatus::Stopped, _) => "was stopped by the user".to_string(),
+        (_, Some(c)) => format!("{status} (exit code {c})"),
+        (_, None) => format!("{status} (terminated by a signal)"),
+    };
+    let out = task.output();
+    let lines: Vec<&str> = out.trim_end().lines().collect();
+    let mut tail = lines[lines.len().saturating_sub(MAX_LINES)..].join("\n");
+    if tail.len() > MAX_CHARS {
+        let cut = tail.len() - MAX_CHARS;
+        let cut = (cut..tail.len()).find(|&i| tail.is_char_boundary(i)).unwrap_or(cut);
+        tail = tail[cut..].to_string();
+    }
+    let note = if lines.len() > MAX_LINES || tail.len() < out.trim_end().len() {
+        "\n(end of the output; TaskOutput shows more)"
+    } else {
+        ""
+    };
+    format!(
+        "<task-notification>\n<task-id>{}</task-id>\n<status>{status}</status>\n<summary>Background command \"{}\" {how} after {} s.</summary>\n<output>\n{}\n</output>{note}\n</task-notification>",
+        v.id,
+        v.title,
+        v.elapsed.as_secs(),
+        if tail.trim().is_empty() { "(no output)" } else { &tail },
+    )
 }
 
 pub struct Registry {
@@ -197,6 +243,7 @@ impl Registry {
             started: Instant::now(),
             started_at: Local::now(),
             stop: CancellationToken::new(),
+            notified: AtomicBool::new(false),
             state: Mutex::new(State {
                 output: Vec::new(),
                 dropped: 0,
@@ -251,6 +298,30 @@ impl Registry {
             .any(|t| t.status() == TaskStatus::Running)
     }
 
+    /// Background tasks of `owner` that ended since the model last heard about them;
+    /// they count as reported from now on. Oldest first.
+    pub fn take_finished(&self, owner: &str) -> Vec<Arc<Task>> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.owner == owner && t.background && t.status() != TaskStatus::Running)
+            .filter(|t| !t.notified.swap(true, Ordering::SeqCst))
+            .cloned()
+            .collect()
+    }
+
+    /// A background task of `owner` exited on its own and the model hasn't been
+    /// told yet (tasks the user stopped don't wake the agent).
+    pub fn wake_pending(&self, owner: &str) -> bool {
+        self.tasks.lock().unwrap().iter().any(|t| {
+            t.owner == owner
+                && t.background
+                && matches!(t.status(), TaskStatus::Done | TaskStatus::Failed)
+                && !t.notified.load(Ordering::SeqCst)
+        })
+    }
+
     /// Forget the finished tasks of `owner`.
     pub fn clear_finished(&self, owner: &str) {
         self.tasks
@@ -299,5 +370,31 @@ mod tests {
         assert_eq!(v[0].status, TaskStatus::Done);
         registry().clear_finished(owner);
         assert!(registry().list(owner).is_empty());
+    }
+
+    #[test]
+    fn finished_background_tasks_are_reported_once() {
+        let owner = "test-owner-notify";
+        let fg = registry().start(owner, "fg", "true", false);
+        fg.finish(TaskStatus::Done, Some(0));
+        let bg = registry().start(owner, "Build it", "make", true);
+        assert!(!registry().wake_pending(owner), "still running");
+        bg.append(b"compiling\nerror: boom\n");
+        bg.finish(TaskStatus::Failed, Some(2));
+        assert!(registry().wake_pending(owner));
+        let got = registry().take_finished(owner);
+        assert_eq!(got.len(), 1, "only background tasks are reported");
+        let text = notification(&got[0]);
+        assert!(text.starts_with("<task-notification>"));
+        assert!(text.contains("<status>failed</status>"));
+        assert!(text.contains("\"Build it\" failed (exit code 2)"));
+        assert!(text.contains("error: boom"));
+        assert!(!registry().wake_pending(owner));
+        assert!(registry().take_finished(owner).is_empty(), "reported once");
+        // Stopped by the user: reported, but doesn't wake the agent.
+        let st = registry().start(owner, "Serve", "serve", true);
+        st.finish(TaskStatus::Stopped, None);
+        assert!(!registry().wake_pending(owner));
+        assert!(notification(&registry().take_finished(owner)[0]).contains("stopped by the user"));
     }
 }

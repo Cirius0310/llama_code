@@ -171,17 +171,17 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "Bash",
-            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Do not run interactive programs. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running and you get a task id to check with TaskOutput.",
+            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Do not run interactive programs. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running, you get a task id at once, and you are notified automatically (<task-notification>) when it exits.",
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "description":{"type":"string","description":"5-10 word description of what the command does"},
                 "timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 600000)"},
-                "run_in_background":{"type":"boolean","description":"Start the command and return at once (no timeout); read its output later with TaskOutput"}
+                "run_in_background":{"type":"boolean","description":"Start the command and return at once (no timeout). You are notified when it exits; don't poll or sleep"}
             },"required":["command"]}),
         ),
         tool(
             "TaskOutput",
-            "Status and output so far of a background task started with Bash run_in_background. Set wait_ms to wait for it to finish first.",
+            "Status and output so far of a background task started with Bash run_in_background. You are notified when a task exits anyway, so use this to peek at a running task, or with wait_ms to block until it finishes when you can't continue without the result.",
             json!({"type":"object","properties":{
                 "task_id":{"type":"string"},
                 "wait_ms":{"type":"integer","description":"Wait up to this long for the task to finish (max 600000)"}

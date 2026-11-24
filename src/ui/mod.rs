@@ -128,6 +128,7 @@ fn App() -> Element {
             viewer: Signal::new(None),
         }
     });
+    let core_wake = core.clone();
     use_hook(move || {
         if app.config.read().check_updates_on_launch {
             actions::check_updates(app);
@@ -185,6 +186,17 @@ fn App() -> Element {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
     });
+    // Wake the agent when a background task of the open session ends while it's idle.
+    {
+        let core = core_wake;
+        use_effect(move || {
+            let _ = app.tasks_rev.read();
+            let _ = app.session.read().id.len();
+            if !app.run.read().running {
+                actions::wake(app, core.clone());
+            }
+        });
+    }
     use_future(move || async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;

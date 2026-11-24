@@ -141,6 +141,7 @@ pub fn ChatView() -> Element {
                         match b {
                             Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{i}", idx, text, images, time, busy: run.running } },
                             Block::Reply { text, time } => rsx! { ReplyActions { key: "{i}", text, time } },
+                            Block::Notice { task_id, summary, time } => rsx! { TaskNoticeRow { key: "{i}", task_id, summary, time } },
                             Block::Text(t) => rsx! { div { key: "{i}", class: "md", dangerous_inner_html: to_html_in(&t, dark, Some(&project_path)) } },
                             Block::Thinking(t) => rsx! { Thinking { key: "{i}", text: t, live: false } },
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{i}", compaction: c, dark } },
@@ -281,6 +282,24 @@ fn CopyAction(text: String) -> Element {
                     copied.set(false);
                 });
             },
+        }
+    }
+}
+
+/// A background command ended (the model was told): click to see its output.
+#[component]
+fn TaskNoticeRow(task_id: String, summary: String, time: Option<DateTime<Local>>) -> Element {
+    let mut app = use_app();
+    let failed = summary.contains(" failed ");
+    rsx! {
+        div { class: "task-notice",
+            button { class: if failed { "task-notice-btn failed" } else { "task-notice-btn" },
+                title: "Show output",
+                onclick: move |_| app.open_tasks(Some(task_id.clone())),
+                Icon { name: "tasks", size: 15 }
+                span { "{summary}" }
+            }
+            if let Some(t) = time { Ago { time: t } }
         }
     }
 }

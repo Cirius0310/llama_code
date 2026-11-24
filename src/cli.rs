@@ -261,7 +261,8 @@ async fn run_headless(
     let handle = ServerHandle::default();
     let info = handle.ensure(&spec, |s| eprintln!("[server] {s}")).await?;
 
-    let ctx = ToolContext::new(project.clone());
+    let mut ctx = ToolContext::new(project.clone());
+    ctx.owner = "cli".into();
     let cancel = ctx.cancel.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
@@ -276,103 +277,156 @@ async fn run_headless(
         first.images.push(agent::image_data_url(img)?);
     }
     let (sampling, cfg_effort, summary_effort) = agent::model_run_settings(&cfg);
-    let run = AgentRun {
-        sampling,
-        effort: effort.or(cfg_effort),
-        summary_effort,
-        n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
-        compactions: Vec::new(),
-        last_tokens: 0,
-        vision: info.vision,
-        base_url: info.base_url,
-        system_prompt: agent::system_prompt(&project, &model_alias(&spec.model)),
-        messages: vec![first],
-        tool_results: HashMap::new(),
-        always_allow: Default::default(),
-        mode: Arc::new(Mutex::new(mode)),
-        max_iterations: cfg.max_iterations,
-        ctx: ctx.clone(),
-    };
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let task = tokio::spawn(agent::run(run, tx));
+    let effort = effort.or(cfg_effort);
+    let mut messages = vec![first];
+    let mut tool_results = HashMap::new();
+    let mut always_allow = std::collections::HashSet::new();
+    let mut compactions = Vec::new();
     let mut failed = false;
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            AgentEvent::ContentDelta(t) => {
-                print!("{t}");
-                let _ = std::io::stdout().flush();
-            }
-            AgentEvent::ReasoningDelta(t) => {
-                eprint!("\x1b[2m{t}\x1b[0m");
-            }
-            AgentEvent::AssistantMessage(m) => {
-                println!();
-                for c in m.tool_calls.unwrap_or_default() {
-                    let args = tools::parse_args(&c.function.arguments).unwrap_or_default();
-                    println!(
-                        "● {}({})",
-                        c.function.name,
-                        tools::summarize(&c.function.name, &args, Some(&ctx))
+    loop {
+        let run = AgentRun {
+            sampling: sampling.clone(),
+            effort: effort.clone(),
+            summary_effort: summary_effort.clone(),
+            n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
+            compactions: std::mem::take(&mut compactions),
+            last_tokens: 0,
+            vision: info.vision,
+            base_url: info.base_url.clone(),
+            system_prompt: agent::system_prompt(&project, &model_alias(&spec.model)),
+            messages: std::mem::take(&mut messages),
+            tool_results: std::mem::take(&mut tool_results),
+            always_allow: std::mem::take(&mut always_allow),
+            mode: Arc::new(Mutex::new(mode)),
+            max_iterations: cfg.max_iterations,
+            ctx: ctx.clone(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(agent::run(run, tx));
+        let mut result = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::ContentDelta(t) => {
+                    print!("{t}");
+                    let _ = std::io::stdout().flush();
+                }
+                AgentEvent::ReasoningDelta(t) => {
+                    eprint!("\x1b[2m{t}\x1b[0m");
+                }
+                AgentEvent::AssistantMessage(m) => {
+                    println!();
+                    for c in m.tool_calls.unwrap_or_default() {
+                        let args = tools::parse_args(&c.function.arguments).unwrap_or_default();
+                        println!(
+                            "● {}({})",
+                            c.function.name,
+                            tools::summarize(&c.function.name, &args, Some(&ctx))
+                        );
+                    }
+                }
+                AgentEvent::PermissionRequest {
+                    name, args, reply, ..
+                } => {
+                    print!(
+                        "Allow {name}({})? [y/N/a=always] ",
+                        tools::summarize(&name, &args, Some(&ctx))
                     );
+                    let _ = std::io::stdout().flush();
+                    let mut line = String::new();
+                    let _ = std::io::stdin().read_line(&mut line);
+                    let r = match line.trim() {
+                        "y" | "Y" => PermissionReply::Allow,
+                        "a" | "A" => PermissionReply::AlwaysAllow,
+                        _ => PermissionReply::Deny(None),
+                    };
+                    if let Some(tx) = reply.lock().unwrap().take() {
+                        let _ = tx.send(r);
+                    }
                 }
-            }
-            AgentEvent::PermissionRequest {
-                name, args, reply, ..
-            } => {
-                print!(
-                    "Allow {name}({})? [y/N/a=always] ",
-                    tools::summarize(&name, &args, Some(&ctx))
-                );
-                let _ = std::io::stdout().flush();
-                let mut line = String::new();
-                let _ = std::io::stdin().read_line(&mut line);
-                let r = match line.trim() {
-                    "y" | "Y" => PermissionReply::Allow,
-                    "a" | "A" => PermissionReply::AlwaysAllow,
-                    _ => PermissionReply::Deny(None),
-                };
-                if let Some(tx) = reply.lock().unwrap().take() {
-                    let _ = tx.send(r);
+                AgentEvent::ToolResult { output, .. } => {
+                    let mark = if output.is_error { "✗" } else { "⎿" };
+                    let preview: String = output
+                        .content
+                        .lines()
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .join("\n    ");
+                    println!("  {mark} {preview}");
                 }
-            }
-            AgentEvent::ToolResult { output, .. } => {
-                let mark = if output.is_error { "✗" } else { "⎿" };
-                let preview: String = output
-                    .content
-                    .lines()
-                    .take(8)
-                    .collect::<Vec<_>>()
-                    .join("\n    ");
-                println!("  {mark} {preview}");
-            }
-            AgentEvent::Usage(u) => eprintln!(
-                "[usage] prompt={} completion={}",
-                u.prompt_tokens, u.completion_tokens
-            ),
-            AgentEvent::Error(e) => {
-                eprintln!("error: {e}");
-                failed = true;
-            }
-            AgentEvent::Finished(r) => {
-                if r.cancelled {
-                    eprintln!("[interrupted]");
+                AgentEvent::Usage(u) => eprintln!(
+                    "[usage] prompt={} completion={}",
+                    u.prompt_tokens, u.completion_tokens
+                ),
+                AgentEvent::Error(e) => {
+                    eprintln!("error: {e}");
+                    failed = true;
                 }
-                break;
+                AgentEvent::Finished(r) => {
+                    if r.cancelled {
+                        eprintln!("[interrupted]");
+                    }
+                    result = Some(r);
+                    break;
+                }
+                AgentEvent::TaskNotice(m) => {
+                    let summary = m.content.as_deref().unwrap_or("");
+                    let line = summary
+                        .split("<summary>")
+                        .nth(1)
+                        .and_then(|r| r.split("</summary>").next())
+                        .unwrap_or("background task ended");
+                    eprintln!("[{line}]");
+                }
+                AgentEvent::Compacting => eprintln!("[compacting conversation]"),
+                AgentEvent::Compacted(c) => eprintln!(
+                    "[compacted: kept messages from #{}, ~{} -> ~{} tokens]\n--- summary ---\n{}\n---",
+                    c.at, c.tokens_before, c.tokens_after, c.summary
+                ),
+                AgentEvent::ToolStart { .. }
+                | AgentEvent::ToolCallStreaming(_)
+                | AgentEvent::Todos(_) => {}
             }
-            AgentEvent::Compacting => eprintln!("[compacting conversation]"),
-            AgentEvent::Compacted(c) => eprintln!(
-                "[compacted: kept messages from #{}, ~{} -> ~{} tokens]\n--- summary ---\n{}\n---",
-                c.at, c.tokens_before, c.tokens_after, c.summary
-            ),
-            AgentEvent::ToolStart { .. }
-            | AgentEvent::ToolCallStreaming(_)
-            | AgentEvent::Todos(_) => {}
         }
+        let _ = task.await;
+        let Some(r) = result.filter(|r| !r.cancelled) else {
+            break;
+        };
+        if failed {
+            break;
+        }
+        messages = r.messages;
+        tool_results = r.tool_results;
+        always_allow = r.always_allow;
+        compactions = r.compactions;
+        // Commands still running in the background: wait for them, then let the
+        // model see how they ended.
+        if !wait_for_background(&ctx).await {
+            break;
+        }
+        eprintln!("[background task finished; continuing]");
     }
-    let _ = task.await;
     handle.stop().await;
     if failed {
         bail!("agent run failed");
     }
     Ok(())
+}
+
+/// Wait until a background task of this run ends on its own. False if none is
+/// running any more (or the user pressed Ctrl+C).
+async fn wait_for_background(ctx: &ToolContext) -> bool {
+    use crate::tools::tasks::{TaskStatus, registry};
+    loop {
+        if registry().wake_pending(&ctx.owner) {
+            return true;
+        }
+        let running = registry()
+            .list(&ctx.owner)
+            .iter()
+            .any(|t| t.background && t.status == TaskStatus::Running);
+        if !running || ctx.cancel.is_cancelled() {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
 }

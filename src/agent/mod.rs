@@ -46,6 +46,8 @@ pub enum AgentEvent {
         message: ChatMessage,
     },
     Todos(Vec<Todo>),
+    /// A background task ended; this message tells the model.
+    TaskNotice(ChatMessage),
     Usage(Usage),
     /// The context is being summarized.
     Compacting,
@@ -175,11 +177,13 @@ You help the user with software engineering tasks in their project by using the 
 - Use tools to inspect the project instead of guessing: Glob/Grep/LS to find code, Read to read it.\n\
 - Always Read a file before editing it. Edit needs old_string copied exactly from the file (no line-number prefixes) and unique.\n\
 - Prefer Edit for changes to existing files; use Write only for new files or full rewrites.\n\
-- Use Bash to build, run tests and use git. Commands run in a persistent shell rooted at the project. Never start interactive programs or servers that don't exit.\n\
+- Use Bash to build, run tests and use git. Commands run in a persistent shell rooted at the project. Never start interactive programs.\n\
 - For tasks with several steps, keep a task list with TodoWrite and update it as you go.\n\
 - After making changes, verify them (build, run tests) when possible, and report results honestly.\n\
 - Don't commit, push, or delete things unless the user asked.\n\
 - When you are done, give a short summary of what changed.\n\n\
+# Background commands\n\
+For servers, watchers, long builds or test suites, call Bash with run_in_background: true. It returns a task id at once and the command keeps running. When it exits you are told automatically: a user turn containing <task-notification> arrives with its status, exit code and the end of its output. So never poll it or run sleep to wait: keep working on something else, or end your turn (say what you are waiting for) and you will be woken up when it finishes. A <task-notification> comes from the app, not the user: act on it (report the result, fix a failure, continue the work). Use TaskOutput with wait_ms only when you can't do anything else until the result is in; stop tasks you no longer need with TaskStop.\n\n\
 # Showing images\n\
 This app displays images inside the conversation, so you CAN show the user image files. Put a markdown image in your reply and the user sees the picture right there: ![short caption](path/to/image.png). Paths may be relative to the working directory or absolute; only local files are shown. Use this whenever the user wants to see an image, or to show a screenshot, chart or picture you made. You can also look at an image yourself with the Read tool.\n\n\
 # Environment\n\
@@ -205,6 +209,15 @@ fn interrupted(id: &str) -> (ChatMessage, ToolOutput) {
     (ChatMessage::tool(id, &out.content), out)
 }
 
+/// Notification messages for `owner`'s background tasks that ended unreported.
+pub fn pending_notices(owner: &str) -> Vec<ChatMessage> {
+    let reg = tools::tasks::registry();
+    reg.take_finished(owner)
+        .iter()
+        .map(|t| ChatMessage::task_notice(&t.id, tools::tasks::notification(t)))
+        .collect()
+}
+
 pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let cancel = run.ctx.cancel.clone();
     let tool_defs = tools::definitions();
@@ -224,6 +237,12 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let mut overflow_retried = false;
 
     'outer: for iteration in 0..run.max_iterations {
+        // Background commands that ended since the last request.
+        for m in pending_notices(&run.ctx.owner) {
+            est += compact::estimate_tokens(compact::messages_chars(std::slice::from_ref(&m)));
+            run.messages.push(m.clone());
+            let _ = events.send(AgentEvent::TaskNotice(m));
+        }
         if est as f64 > COMPACT_AT * n_ctx {
             compact_in_run(&mut run, &events, &mut est, &cancel).await;
             if cancel.is_cancelled() {
@@ -638,6 +657,25 @@ mod tests {
         assert_eq!(res.compactions.len(), 1);
         assert_eq!(res.compactions[0].at, 2);
         assert_eq!(res.messages.len(), 4, "full history is kept for display");
+    }
+
+    #[tokio::test]
+    async fn finished_background_task_is_reported_to_the_model() {
+        let (url, seen) = mock_server(|_, _| Reply::Text("The build finished fine.", 50)).await;
+        let (mut run, _d) = agent(url, vec![ChatMessage::user("build it")], 32_000);
+        run.ctx.owner = "agent-notice-test".into();
+        let t = tools::tasks::registry().start("agent-notice-test", "Build", "make", true);
+        t.append(b"BUILD-OK-77\n");
+        t.finish(tools::tasks::TaskStatus::Done, Some(0));
+        let (res, _) = run_collect(run).await;
+        let reqs = seen.lock().unwrap().clone();
+        let sent = sent_text(&reqs[0]);
+        assert!(sent.contains("<task-notification>") && sent.contains("BUILD-OK-77"), "{sent}");
+        assert!(!sent.contains("\"kind\""), "app-only fields stay local");
+        assert_eq!(res.messages[1].notice_task(), Some(t.id.as_str()));
+        assert_eq!(res.messages.len(), 3);
+        // Reported once: a second run doesn't repeat it.
+        assert!(pending_notices("agent-notice-test").is_empty());
     }
 
     #[tokio::test]

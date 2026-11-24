@@ -41,6 +41,10 @@ pub struct ChatMessage {
     /// When the message was written (shown in the app; never sent to the model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<chrono::DateTime<chrono::Local>>,
+    /// Set on messages the app wrote rather than the user: `task:<id>` for a
+    /// background task notification. Not sent to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl ChatMessage {
@@ -50,6 +54,7 @@ impl ChatMessage {
         if let Some(obj) = v.as_object_mut() {
             obj.remove("images");
             obj.remove("time");
+            obj.remove("kind");
             if !self.images.is_empty() {
                 let mut parts: Vec<Value> = self
                     .images
@@ -81,6 +86,17 @@ impl ChatMessage {
             time: Some(chrono::Local::now()),
             ..Default::default()
         }
+    }
+    /// A background task ended (sent as a user turn so any chat template accepts it).
+    pub fn task_notice(task_id: &str, text: impl Into<String>) -> Self {
+        Self {
+            kind: Some(format!("task:{task_id}")),
+            ..Self::user(text)
+        }
+    }
+    /// The task id if this is a background task notification.
+    pub fn notice_task(&self) -> Option<&str> {
+        self.kind.as_deref()?.strip_prefix("task:")
     }
     pub fn tool(id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
@@ -225,6 +241,7 @@ impl Accumulator {
             tool_call_id: None,
             images: Vec::new(),
             time: Some(chrono::Local::now()),
+            kind: None,
         };
         (msg, self.usage, self.finish_reason)
     }

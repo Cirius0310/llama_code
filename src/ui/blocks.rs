@@ -197,6 +197,12 @@ pub enum Block {
         images: Vec<ViewImage>,
         time: Option<DateTime<Local>>,
     },
+    /// A background task ended and the model was told.
+    Notice {
+        task_id: String,
+        summary: String,
+        time: Option<DateTime<Local>>,
+    },
     /// End of a finished reply: its last text (for Copy) and when it was written.
     Reply {
         text: String,
@@ -240,15 +246,25 @@ pub fn build(
     // The reply being built: its latest text and time.
     let mut turn: Option<(String, Option<DateTime<Local>>)> = None;
     for (i, m) in messages.iter().enumerate() {
-        if m.role == "user"
-            && let Some((text, time)) = turn.take()
-        {
+        // A user message ends the reply before it; so does a task notice that
+        // arrives after the agent had finished (it starts a new turn).
+        let ends_turn = m.role == "user"
+            && (m.notice_task().is_none()
+                || i.checked_sub(1).is_some_and(|p| {
+                    messages[p].role == "assistant" && messages[p].tool_calls.is_none()
+                }));
+        if ends_turn && let Some((text, time)) = turn.take() {
             blocks.push(Block::Reply { text, time });
         }
         for c in compactions.iter().filter(|c| c.at == i) {
             blocks.push(Block::Compacted(c.clone()));
         }
         match m.role.as_str() {
+            "user" if m.notice_task().is_some() => blocks.push(Block::Notice {
+                task_id: m.notice_task().unwrap_or_default().to_string(),
+                summary: notice_summary(m.content.as_deref().unwrap_or("")),
+                time: m.time,
+            }),
             "user" => blocks.push(Block::User {
                 idx: i,
                 text: m.content.clone().unwrap_or_default(),
@@ -312,6 +328,15 @@ pub fn build(
         blocks.push(Block::Compacted(c.clone()));
     }
     blocks
+}
+
+/// The `<summary>` line of a task notification.
+pub fn notice_summary(text: &str) -> String {
+    text.split("<summary>")
+        .nth(1)
+        .and_then(|r| r.split("</summary>").next())
+        .unwrap_or("A background command ended.")
+        .to_string()
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -545,6 +570,38 @@ mod tests {
         };
         let b = build(&msgs, &HashMap::new(), &[], &busy);
         assert!(!matches!(b.last(), Some(Block::Reply { .. })));
+    }
+
+    #[test]
+    fn task_notices_render_as_notices() {
+        let notice = |id: &str| {
+            ChatMessage::task_notice(
+                id,
+                format!("<task-notification>\n<task-id>{id}</task-id>\n<summary>Background command \"Build\" completed (exit code 0) after 3 s.</summary>\n</task-notification>"),
+            )
+        };
+        let msgs = vec![
+            ChatMessage::user("build it"),
+            assistant(Some("Started; waiting."), vec![]),
+            notice("bg1"),
+            assistant(Some("Build passed."), vec![]),
+        ];
+        let idle = RunView {
+            running: false,
+            running_tools: &HashSet::new(),
+            pending: None,
+        };
+        let b = build(&msgs, &HashMap::new(), &[], &idle);
+        assert!(matches!(&b[2], Block::Reply { text, .. } if text == "Started; waiting."));
+        match &b[3] {
+            Block::Notice { task_id, summary, .. } => {
+                assert_eq!(task_id, "bg1");
+                assert!(summary.starts_with("Background command \"Build\" completed"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(b.last(), Some(Block::Reply { text, .. }) if text == "Build passed."));
+        assert!(!b.iter().any(|x| matches!(x, Block::User { idx: 2, .. })));
     }
 
     #[test]

@@ -82,8 +82,6 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
         return;
     }
     let mut session = app.session;
-    let mut run = app.run;
-    let mut server = app.server;
     let mut app = app;
 
     let project = session.read().project.clone();
@@ -92,7 +90,35 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
     session.write().messages.push(msg);
     let _ = session.write().save();
     app.refresh_sessions();
+    start_run(app, core);
+}
 
+/// A background task of the open session ended while the agent was idle: tell
+/// the model and let it carry on (as Claude Code does).
+pub fn wake(app: AppState, core: Arc<Core>) {
+    if app.run.read().running {
+        return;
+    }
+    let id = app.session.read().id.clone();
+    if !crate::tools::tasks::registry().wake_pending(&id) {
+        return;
+    }
+    let notices = agent::pending_notices(&id);
+    if notices.is_empty() {
+        return;
+    }
+    let mut session = app.session;
+    session.write().messages.extend(notices);
+    let _ = session.write().save();
+    start_run(app, core);
+}
+
+/// Run the agent on the open session as it stands.
+fn start_run(app: AppState, core: Arc<Core>) {
+    let mut session = app.session;
+    let mut run = app.run;
+    let mut server = app.server;
+    let mut app = app;
     let cancel = CancellationToken::new();
     *run.write() = RunState {
         running: true,
@@ -254,6 +280,7 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
                     s.tool_results.insert(id, output);
                 }
                 AgentEvent::Todos(t) => session.write().todos = t,
+                AgentEvent::TaskNotice(m) => session.write().messages.push(m),
                 AgentEvent::Usage(u) => session.write().last_usage = Some(u),
                 AgentEvent::Compacting => {
                     let mut w = run.write();

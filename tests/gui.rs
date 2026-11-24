@@ -1563,6 +1563,58 @@ fn background_tasks_panel_and_stop() {
 
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn agent_wakes_when_background_task_finishes() {
+    let Some(h) = Harness::start(
+        "bgwake",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    h.send_prompt(
+        "Use Bash with run_in_background set to true to run `sleep 8; echo BG-DONE-4821` \
+         (description \"Short wait\"). Then end your turn by replying only: Waiting for it. \
+         Do not call TaskOutput and do not sleep. When you are notified that it finished, \
+         reply with the exact line it printed.",
+    );
+    h.wait_idle(300);
+    let replies = "document.querySelectorAll('.transcript .md').length";
+    let before = h.js(&format!("return {replies};"));
+    assert!(
+        h.js_bool("!document.querySelector('.task-notice')"),
+        "no notice while the command runs"
+    );
+    h.screenshot("waiting");
+    // The task ends on its own: the model is told and answers without a new prompt.
+    h.wait_js(
+        "notice shown",
+        "document.querySelector('.task-notice')?.textContent.includes('\"Short wait\" completed (exit code 0)')",
+        60,
+    );
+    h.wait_js("woken up", "!!document.querySelector('.cmp-icon.stop')", 20);
+    h.wait_idle(300);
+    h.wait_js(
+        "reported the output",
+        &format!("{replies} > {before} && [...document.querySelectorAll('.transcript .md')].pop().textContent.includes('BG-DONE-4821')"),
+        10,
+    );
+    assert!(h.js_bool("document.querySelectorAll('.user-bubble').length === 1"), "no user message was added");
+    h.screenshot("woken");
+    // The notice opens the task's output.
+    h.click(".task-notice-btn");
+    h.wait_js("task panel", "[...document.querySelectorAll('.task-out')].some(o => o.textContent.includes('BG-DONE-4821'))", 5);
+    // Reported once: no second wake-up.
+    sleep(Duration::from_secs(3));
+    assert!(h.js_bool("!document.querySelector('.cmp-icon.stop') && document.querySelectorAll('.task-notice').length === 1"));
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
 fn message_actions_copy_edit_rewind() {
     let Some(h) = Harness::start(
         "msgactions",

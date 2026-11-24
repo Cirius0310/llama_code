@@ -182,7 +182,7 @@ fn run_background(args: &Value, command: &str, cwd: &std::path::Path, ctx: &Tool
         t.finish(status, code);
     });
     ToolOutput::ok(format!(
-        "Started background task {id}. It keeps running while you work; check its output with TaskOutput (task_id \"{id}\") and stop it with TaskStop.",
+        "Started background task {id}. You will be notified automatically when it exits (a <task-notification> with its status and the end of its output), so don't poll or sleep: carry on with other work, or end your turn and you'll be woken up when it finishes. To block until it's done, call TaskOutput with task_id \"{id}\" and wait_ms; stop it with TaskStop.",
         id = task.id
     ))
 }
@@ -205,6 +205,10 @@ pub async fn task_output(args: &Value, ctx: &ToolContext) -> ToolOutput {
         }
     }
     let v = task.view();
+    if v.status != TaskStatus::Running {
+        // The model sees how it ended here; no separate notification.
+        task.mark_notified();
+    }
     let status = match (v.status, v.exit_code) {
         (TaskStatus::Running, _) => format!("running for {} s", v.elapsed.as_secs()),
         (s, Some(c)) => format!("{} (exit code {c})", s.label()),
@@ -229,6 +233,7 @@ pub async fn task_stop(args: &Value, ctx: &ToolContext) -> ToolOutput {
     if task.status() != TaskStatus::Running {
         return ToolOutput::ok(format!("Task {id} already {}.", task.status().label()));
     }
+    task.mark_notified();
     task.request_stop();
     task.wait(Duration::from_secs(5)).await;
     ToolOutput::ok(format!("Task {id} stopped."))
