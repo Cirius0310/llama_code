@@ -77,9 +77,13 @@ a.link { color: var(--clay); cursor: pointer; }
 .menu.below-right { top: calc(100% + 6px); right: 0; }
 .menu.above-left { bottom: calc(100% + 8px); left: 0; }
 .menu.above-right { bottom: calc(100% + 8px); right: 0; }
+.menu.float { position: fixed; top: 0; left: 0; visibility: hidden; min-width: 250px; }
+.menu-keys { display: flex; flex-direction: column; outline: none; }
 .menu-item { display: flex; align-items: center; gap: 10px; text-align: left; padding: 8px 10px; border-radius: 8px; color: var(--text); font-size: 14px; white-space: nowrap; }
 .menu-item:hover { background: var(--hover); }
 .menu-item.danger { color: var(--red); }
+.menu-item:disabled { opacity: .45; cursor: default; }
+.menu-item:disabled:hover { background: none; }
 .menu-label { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .menu-hint { color: var(--muted); font-size: 12.5px; }
 .menu-check { color: var(--text); }
@@ -104,7 +108,9 @@ a.link { color: var(--clay); cursor: pointer; }
 .side-session.disabled { opacity: .55; cursor: default; }
 .side-session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-session-menu { display: none; }
-.side-session:hover .side-session-menu, .side-session.active .side-session-menu { display: block; }
+.side-session:hover .side-session-menu, .side-session.active .side-session-menu, .side-session.menu-open .side-session-menu { display: block; }
+.side-session.menu-open:not(.active) { background: var(--hover); }
+.side-session.menu-open .dots-btn { background: var(--line-2); }
 .dots-btn { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; color: var(--text-2); }
 .dots-btn:hover { background: var(--line-2); }
 .side-rename { flex: 1; background: var(--field); border: 1px solid var(--line-2); border-radius: 6px; padding: 3px 7px; outline: none; font-size: 14px; }
@@ -137,6 +143,14 @@ a.link { color: var(--clay); cursor: pointer; }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
 .btn.ghost:hover { color: var(--text); background: var(--hover); }
 .btn.danger { color: var(--red); }
+.btn.danger-fill { background: var(--red); border-color: var(--red); color: #fff; font-weight: 500; }
+.btn.danger-fill:hover { filter: brightness(1.08); }
+.confirm-modal { width: min(420px, 90vw); padding: 22px 22px 18px; gap: 10px; }
+.confirm-title { font-size: 17px; font-weight: 500; }
+.confirm-text { color: var(--text-2); font-size: 14.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.group-label.static { cursor: default; }
+.group-label.static:hover { color: var(--muted); }
 .btn.small { padding: 5px 11px; font-size: 13px; border-radius: 8px; }
 
 /* ---------- Conversation ---------- */

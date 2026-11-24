@@ -459,8 +459,19 @@ pub fn open_session(app: AppState, id: &str) {
     }
 }
 
+/// Ask before deleting a session (the dialog calls `delete_session`).
+pub fn confirm_delete(app: AppState, id: &str) {
+    let mut app = app;
+    app.menu.set(None);
+    app.confirm_delete.set(Some(id.to_string()));
+}
+
 pub fn delete_session(app: AppState, id: &str) {
     let mut app = app;
+    // The running session can't be deleted out from under the agent.
+    if app.run.read().running && app.session.read().id == id {
+        return;
+    }
     let _ = Session::delete(id);
     if app.session.read().id == id {
         let project = app.session.read().project.clone();
@@ -717,10 +728,47 @@ pub fn rename_session(app: AppState, id: &str, title: String) {
     let mut app = app;
     if app.session.read().id == id {
         app.session.write().title = title;
-        let _ = app.session.write().save();
+        let _ = app.session.read().save_meta();
     } else if let Ok(mut s) = Session::load(id) {
         s.title = title;
-        let _ = s.save();
+        let _ = s.save_meta();
+    }
+    app.refresh_sessions();
+}
+
+/// Copy a session under a new id and open the copy.
+pub fn fork_session(app: AppState, id: &str) {
+    if app.run.read().running {
+        return;
+    }
+    let mut app = app;
+    let source = if app.session.read().id == id {
+        Ok(app.session.read().clone())
+    } else {
+        Session::load(id)
+    };
+    match source {
+        Ok(s) => {
+            let mut f = s.fork();
+            if let Err(e) = f.save() {
+                app.run.write().error = Some(format!("Could not fork session: {e}"));
+                return;
+            }
+            app.refresh_sessions();
+            open_session(app, &f.id);
+        }
+        Err(e) => app.run.write().error = Some(format!("Could not fork session: {e}")),
+    }
+}
+
+pub fn set_pinned(app: AppState, id: &str, pinned: bool) {
+    let mut app = app;
+    if app.session.read().id == id {
+        app.session.write().pinned = pinned;
+        let _ = app.session.read().save_meta();
+    } else if let Ok(mut s) = Session::load(id) {
+        s.pinned = pinned;
+        let _ = s.save_meta();
     }
     app.refresh_sessions();
 }

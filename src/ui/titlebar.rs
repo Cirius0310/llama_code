@@ -128,7 +128,7 @@ pub fn TitleBar() -> Element {
                                 } }
                                 MenuItem { label: "New session in this folder", icon: "plus", onclick: move |_| { let p = app.session.read().project.clone(); actions::new_session(app, Some(p)); } }
                                 MenuSeparator {}
-                                MenuItem { label: "Delete session", danger: true, onclick: move |_| { let id = app.session.read().id.clone(); actions::delete_session(app, &id); } }
+                                MenuItem { label: "Delete session", danger: true, onclick: move |_| { let id = app.session.read().id.clone(); actions::confirm_delete(app, &id); } }
                             }
                         }
                     }

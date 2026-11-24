@@ -123,6 +123,7 @@ fn App() -> Element {
             clock: Signal::new(0),
             tick: Signal::new(0),
             menu: Signal::new(None),
+            confirm_delete: Signal::new(None),
             settings: Signal::new(None),
             nav: Signal::new(nav),
             viewer: Signal::new(None),
@@ -232,6 +233,7 @@ fn App() -> Element {
                 panes::PaneHost {}
             }
             settings::SettingsDialog {}
+            sidebar::ConfirmDelete {}
             viewer::ImageViewer {}
             if menu_open {
                 div { class: "menu-backdrop", onclick: move |_| app.menu.set(None) }

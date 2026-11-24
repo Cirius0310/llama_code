@@ -2048,3 +2048,134 @@ fn relaunch_focuses_window_and_restores_session() {
         sleep(Duration::from_millis(300));
     }
 }
+
+#[test]
+#[ignore]
+fn sidebar_session_menu() {
+    let Some(mut h) = Harness::start("session-menu", Opts::default()) else {
+        return;
+    };
+    for (id, title, at) in [
+        ("menu-a", "First chat about llamas", "10:00"),
+        ("menu-b", "Second chat about alpacas", "11:00"),
+    ] {
+        let session = serde_json::json!({
+            "id": id, "title": title, "project": h.project,
+            "created": format!("2026-11-24T{at}:00+00:00"), "updated": format!("2026-11-24T{at}:00+00:00"),
+            "messages": [{"role": "user", "content": format!("hello {id}")}, {"role": "assistant", "content": "Hi."}]
+        });
+        std::fs::write(h.sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+    }
+    h.stop_app();
+    h.launch_app();
+    h.wait_js("sessions listed", "document.querySelectorAll('.side-session').length == 2", 10);
+
+    // Hover a row and click its "…" button (the button only shows on hover).
+    let open_menu = |h: &Harness, title: &str| {
+        h.move_to(h.point(".side-session", Some(title), 0.5, 0.5));
+        sleep(Duration::from_millis(200));
+        let p = h.js(&format!(
+            "const row = [...document.querySelectorAll('.side-session')].find(r => r.textContent.includes({t}));
+             const r = row.querySelector('.dots-btn').getBoundingClientRect();
+             return [r.left + r.width / 2, r.top + r.height / 2];",
+            t = serde_json::to_string(title).unwrap()
+        ));
+        let (x, y, _, _) = h.geometry();
+        h.click_at((x + p[0].as_f64().unwrap() as i32, y + p[1].as_f64().unwrap() as i32));
+        h.wait_js(
+            "session menu visible",
+            "(() => { const m = document.querySelector('.menu.float'); if (!m) return false;
+                      const r = m.getBoundingClientRect(); const s = getComputedStyle(m);
+                      return s.visibility == 'visible' && r.width > 200 && r.height > 100
+                          && r.top >= 0 && r.bottom <= innerHeight; })()",
+            5,
+        );
+    };
+    let menu_open = "!!document.querySelector('.menu.float')";
+    let side_titles = "[...document.querySelectorAll('.side-session-title')].map(e => e.textContent).join('|')";
+
+    // The menu opens and stays visible after the mouse moves onto it (it used to
+    // vanish with the hover and leave an invisible layer over the whole window).
+    open_menu(&h, "Second chat");
+    h.move_to(h.point(".menu.float .menu-item", Some("Rename"), 0.5, 0.5));
+    sleep(Duration::from_millis(300));
+    assert!(h.js_bool("getComputedStyle(document.querySelector('.menu.float')).visibility == 'visible'"));
+    let items = h.js("return [...document.querySelectorAll('.menu.float .menu-item')].map(e => e.textContent);");
+    assert_eq!(items, serde_json::json!(["PinP", "RenameR", "ForkF", "DeleteD"]));
+    h.screenshot("menu-open");
+    h.key("Escape");
+    h.wait_js("menu closed by Escape", &format!("!{menu_open}"), 3);
+
+    // Clicking outside closes it, and the click doesn't get stuck.
+    open_menu(&h, "Second chat");
+    h.click(".cmp-input");
+    h.wait_js("menu closed by outside click", &format!("!{menu_open}"), 3);
+
+    // Pin: the session moves to a Pinned group at the top, and stays pinned.
+    open_menu(&h, "Second chat");
+    h.click_text(".menu.float .menu-item", "Pin");
+    h.wait_js(
+        "pinned group",
+        "document.querySelector('.side-pinned')?.textContent.includes('Second chat')",
+        5,
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(h.sessions.join("menu-b.json")).unwrap()).unwrap();
+    assert_eq!(saved["pinned"], true);
+    let updated = chrono::DateTime::parse_from_rfc3339(saved["updated"].as_str().unwrap()).unwrap();
+    assert_eq!(updated, chrono::DateTime::parse_from_rfc3339("2026-11-24T11:00:00+00:00").unwrap(), "pinning keeps the session's time");
+
+    // Fork with the keyboard shortcut: a copy opens.
+    open_menu(&h, "First chat");
+    h.key("f");
+    h.wait_js(
+        "fork opened",
+        "document.querySelector('.tb-title-text')?.textContent.includes('First chat about llamas (fork)')
+         && document.querySelector('.transcript')?.textContent.includes('hello menu-a')",
+        5,
+    );
+    assert!(h.js_bool(&format!("{side_titles}.includes('First chat about llamas (fork)')")));
+
+    // Rename from the menu.
+    open_menu(&h, "(fork)");
+    h.key("r");
+    h.wait_js("rename field", "document.activeElement?.classList.contains('side-rename')", 3);
+    h.type_text("Llama fork");
+    h.key("Return");
+    h.wait_js("renamed", &format!("{side_titles}.includes('Llama fork')"), 3);
+
+    // Delete asks first; Cancel keeps the session.
+    open_menu(&h, "First chat");
+    h.click_text(".menu.float .menu-item", "Delete");
+    h.wait_js(
+        "delete confirmation",
+        "document.querySelector('.confirm-modal')?.textContent.includes('First chat about llamas')",
+        3,
+    );
+    h.screenshot("confirm-delete");
+    h.click_text(".confirm-modal .btn", "Cancel");
+    h.wait_js("dialog closed", "!document.querySelector('.confirm-modal')", 3);
+    assert!(h.sessions.join("menu-a.json").exists());
+
+    // Confirming deletes it.
+    open_menu(&h, "First chat");
+    h.key("d");
+    h.wait_js("delete confirmation again", "!!document.querySelector('.confirm-modal')", 3);
+    h.click_text(".confirm-modal .btn", "Delete");
+    h.wait_js("deleted", &format!("!{side_titles}.includes('First chat about llamas')"), 5);
+    assert!(!h.sessions.join("menu-a.json").exists());
+
+    // The app still responds: opening another session works.
+    h.click_text(".side-session", "Second chat");
+    h.wait_js(
+        "other session opens",
+        "document.querySelector('.transcript')?.textContent.includes('hello menu-b')",
+        5,
+    );
+
+    // A row near the bottom of a short window opens its menu upwards, fully visible.
+    h.xdo(&["windowsize", "--sync", &h.wid(), "1000", "420"]);
+    h.settle();
+    let last = h.js("const t = [...document.querySelectorAll('.side-session-title')]; return t[t.length - 1].textContent;");
+    open_menu(&h, last.as_str().unwrap());
+    h.screenshot("menu-flipped");
+}

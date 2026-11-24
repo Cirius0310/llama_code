@@ -245,6 +245,8 @@ pub struct AppState {
     pub tick: Signal<u64>,
     /// Id of the open popover menu (one at a time).
     pub menu: Signal<Option<String>>,
+    /// Session waiting for the user to confirm its deletion.
+    pub confirm_delete: Signal<Option<String>>,
     /// Open settings dialog section, if any.
     pub settings: Signal<Option<&'static str>>,
     /// Visited session ids and the current position (back/forward).

@@ -8,17 +8,24 @@ use dioxus::prelude::*;
 use super::actions;
 use super::icons::Icon;
 use super::state::{ServerStatus, View, use_app};
-use super::widgets::{MenuItem, Popover};
+use super::widgets::{MenuItem, MenuSeparator, Popover};
 use crate::llama::build::short;
 use crate::session::SessionSummary;
 
 const PER_GROUP: usize = 5;
 
-fn group_by_project(list: &[SessionSummary], filter: &str) -> Vec<(PathBuf, Vec<SessionSummary>)> {
+/// Sessions matching `filter`: the pinned ones, then the rest grouped by project
+/// (both keep the list's order, newest first).
+fn group_sessions(list: &[SessionSummary], filter: &str) -> (Vec<SessionSummary>, Vec<(PathBuf, Vec<SessionSummary>)>) {
     let filter = filter.trim().to_lowercase();
+    let mut pinned = Vec::new();
     let mut groups: Vec<(PathBuf, Vec<SessionSummary>)> = Vec::new();
     for s in list {
         if !filter.is_empty() && !s.title.to_lowercase().contains(&filter) {
+            continue;
+        }
+        if s.pinned {
+            pinned.push(s.clone());
             continue;
         }
         match groups.iter_mut().find(|(p, _)| p == &s.project) {
@@ -26,7 +33,7 @@ fn group_by_project(list: &[SessionSummary], filter: &str) -> Vec<(PathBuf, Vec<
             None => groups.push((s.project.clone(), vec![s.clone()])),
         }
     }
-    groups
+    (pinned, groups)
 }
 
 #[component]
@@ -34,14 +41,13 @@ pub fn Sidebar() -> Element {
     let app = use_app();
     let mut view = app.view;
     let current_view = *view.read();
-    let current_id = app.session.read().id.clone();
     let running = app.run.read().running;
     let mut searching = use_signal(|| false);
     let mut query = use_signal(String::new);
     let mut collapsed = use_signal(HashSet::<PathBuf>::new);
     let mut expanded = use_signal(HashSet::<PathBuf>::new);
-    let mut renaming = use_signal(|| None::<(String, String)>);
-    let groups = group_by_project(&app.sessions.read(), &query.read());
+    let renaming = use_signal(|| None::<(String, String)>);
+    let (pinned, groups) = group_sessions(&app.sessions.read(), &query.read());
     let server = app.server.read().clone();
     let installed = app.build.read().installed.clone();
     let (dot, server_label) = match &server {
@@ -74,6 +80,14 @@ pub fn Sidebar() -> Element {
                     onclick: move |_| super::settings::open(app, "general"), Icon { name: "settings" } span { "Settings" } }
             }
             div { class: "side-sessions",
+                if !pinned.is_empty() {
+                    div { class: "side-group side-pinned",
+                        div { class: "group-label static", span { "Pinned" } }
+                        for s in pinned.into_iter() {
+                            SessionRow { key: "{s.id}", s: s.clone(), renaming }
+                        }
+                    }
+                }
                 for (project, items) in groups.into_iter() {
                     {
                         let name = project.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| project.display().to_string());
@@ -91,48 +105,7 @@ pub fn Sidebar() -> Element {
                                 }
                                 if !is_collapsed {
                                     for s in items.into_iter().take(if show_all { usize::MAX } else { PER_GROUP }) {
-                                        {
-                                            let id = s.id.clone();
-                                            let id_r = s.id.clone();
-                                            let id_d = s.id.clone();
-                                            let title_r = s.title.clone();
-                                            let active = s.id == current_id && current_view == View::Chat;
-                                            let editing = renaming.read().as_ref().filter(|(i, _)| i == &s.id).map(|(_, t)| t.clone());
-                                            rsx! {
-                                                div { key: "{s.id}",
-                                                    class: if active { "side-session active" } else if running { "side-session disabled" } else { "side-session" },
-                                                    onclick: move |_| actions::open_session(app, &id),
-                                                    if let Some(t) = editing {
-                                                        input { class: "side-rename", initial_value: "{t}", autofocus: true,
-                                                            onclick: move |e: MouseEvent| e.stop_propagation(),
-                                                            oninput: move |e| { let id = id_r.clone(); renaming.set(Some((id, e.value()))); },
-                                                            onkeydown: move |e: KeyboardEvent| {
-                                                                if e.key() == Key::Enter {
-                                                                    if let Some((i, t)) = renaming() { actions::rename_session(app, &i, t); }
-                                                                    renaming.set(None);
-                                                                } else if e.key() == Key::Escape { renaming.set(None); }
-                                                            },
-                                                            onblur: move |_| {
-                                                                if let Some((i, t)) = renaming() { actions::rename_session(app, &i, t); }
-                                                                renaming.set(None);
-                                                            },
-                                                        }
-                                                    } else {
-                                                        span { class: "side-session-title", "{s.title}" }
-                                                    }
-                                                    div { class: "side-session-menu", onclick: move |e: MouseEvent| e.stop_propagation(),
-                                                        Popover { id: "s-{s.id}", placement: "below-right",
-                                                            trigger: rsx! { button { class: "dots-btn", Icon { name: "dots", size: 16 } } },
-                                                            MenuItem { label: "Rename", onclick: move |_| renaming.set(Some((id_d.clone(), title_r.clone()))) }
-                                                            MenuItem { label: "Delete", danger: true, onclick: {
-                                                                let id = s.id.clone();
-                                                                move |_| if !running { actions::delete_session(app, &id); }
-                                                            } }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        SessionRow { key: "{s.id}", s: s.clone(), renaming }
                                     }
                                     if total > PER_GROUP && !show_all {
                                         button { class: "show-more", onclick: move |_| { expanded.write().insert(p2.clone()); }, "Show more" }
@@ -154,5 +127,160 @@ pub fn Sidebar() -> Element {
                 }
             }
         }
+    }
+}
+
+/// One session in the sidebar, with its "…" menu (or the rename field).
+#[component]
+fn SessionRow(s: SessionSummary, renaming: Signal<Option<(String, String)>>) -> Element {
+    let app = use_app();
+    let current_id = app.session.read().id.clone();
+    let running = app.run.read().running;
+    let active = s.id == current_id && *app.view.read() == View::Chat;
+    let menu_id = format!("s-{}", s.id);
+    let menu_open = app.menu.read().as_deref() == Some(menu_id.as_str());
+    let editing = renaming.read().as_ref().filter(|(i, _)| i == &s.id).map(|(_, t)| t.clone());
+    let mut class = String::from("side-session");
+    if active {
+        class.push_str(" active");
+    } else if running {
+        class.push_str(" disabled");
+    }
+    if menu_open {
+        class.push_str(" menu-open");
+    }
+    // Forking opens the copy, which can't happen mid-run; nor can the running
+    // session be deleted.
+    let can_fork = !running;
+    let can_delete = !(running && s.id == current_id);
+    let pinned = s.pinned;
+
+    let id = s.id.clone();
+    let open = move |_| actions::open_session(app, &id);
+    let id = s.id.clone();
+    let pin = move || actions::set_pinned(app, &id, !pinned);
+    let (id, title) = (s.id.clone(), s.title.clone());
+    let mut rename = move || {
+        renaming.set(Some((id.clone(), title.clone())));
+        document::eval("setTimeout(() => { const i = document.querySelector('.side-rename'); i?.focus(); i?.select(); }, 30)");
+    };
+    let id = s.id.clone();
+    let fork = move || if can_fork { actions::fork_session(app, &id) };
+    let id = s.id.clone();
+    let delete = move || if can_delete { actions::confirm_delete(app, &id) };
+    let (mut pin2, mut rename2, mut fork2, mut delete2) = (pin.clone(), rename.clone(), fork.clone(), delete.clone());
+    let mut menu = app.menu;
+    let id_r = s.id.clone();
+
+    rsx! {
+        div { class: "{class}", onclick: open,
+            if let Some(t) = editing {
+                input { class: "side-rename", initial_value: "{t}", autofocus: true,
+                    onclick: move |e: MouseEvent| e.stop_propagation(),
+                    oninput: move |e| { let id = id_r.clone(); renaming.set(Some((id, e.value()))); },
+                    onkeydown: move |e: KeyboardEvent| {
+                        if e.key() == Key::Enter {
+                            if let Some((i, t)) = renaming() { actions::rename_session(app, &i, t); }
+                            renaming.set(None);
+                        } else if e.key() == Key::Escape { renaming.set(None); }
+                    },
+                    onblur: move |_| {
+                        if let Some((i, t)) = renaming() { actions::rename_session(app, &i, t); }
+                        renaming.set(None);
+                    },
+                }
+            } else {
+                span { class: "side-session-title", title: "{s.title}", "{s.title}" }
+            }
+            div { class: "side-session-menu", onclick: move |e: MouseEvent| e.stop_propagation(),
+                Popover { id: menu_id.clone(), placement: "float",
+                    trigger: rsx! { button { class: "dots-btn", title: "More options", Icon { name: "dots", size: 16 } } },
+                    div { class: "menu-keys", tabindex: "0",
+                        onkeydown: move |e: KeyboardEvent| {
+                            let Key::Character(c) = e.key() else { return };
+                            let act: &mut dyn FnMut() = match c.to_lowercase().as_str() {
+                                "p" => &mut pin2,
+                                "r" => &mut rename2,
+                                "f" => &mut fork2,
+                                "d" => &mut delete2,
+                                _ => return,
+                            };
+                            e.prevent_default();
+                            menu.set(None);
+                            act();
+                        },
+                        MenuItem { label: if pinned { "Unpin" } else { "Pin" }, hint: "P", onclick: move |_| pin() }
+                        MenuItem { label: "Rename", hint: "R", onclick: move |_| rename() }
+                        MenuItem { label: "Fork", hint: "F", disabled: !can_fork, onclick: move |_| fork() }
+                        MenuSeparator {}
+                        MenuItem { label: "Delete", hint: "D", danger: true, disabled: !can_delete, onclick: move |_| delete() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// "Delete session?" dialog for `app.confirm_delete`.
+#[component]
+pub fn ConfirmDelete() -> Element {
+    let app = use_app();
+    let mut confirm = app.confirm_delete;
+    let Some(id) = confirm() else { return rsx! {} };
+    let title = app.sessions.read().iter().find(|s| s.id == id).map(|s| s.title.clone())
+        .unwrap_or_else(|| app.session.read().title.clone());
+    let id2 = id.clone();
+    let delete = move || {
+        confirm.set(None);
+        actions::delete_session(app, &id2);
+    };
+    let mut delete2 = delete.clone();
+    let mut delete3 = delete.clone();
+    document::eval("setTimeout(() => document.querySelector('.confirm-modal .btn.danger-fill')?.focus(), 30)");
+    rsx! {
+        div { class: "modal-backdrop", onclick: move |_| confirm.set(None),
+            div { class: "modal confirm-modal", onclick: move |e: MouseEvent| e.stop_propagation(),
+                onkeydown: move |e: KeyboardEvent| {
+                    if e.key() == Key::Escape { confirm.set(None); }
+                    else if e.key() == Key::Enter { e.prevent_default(); delete2(); }
+                },
+                div { class: "confirm-title", "Delete session?" }
+                div { class: "confirm-text",
+                    "“{title}” will be permanently deleted. This can’t be undone."
+                }
+                div { class: "confirm-actions",
+                    button { class: "btn", onclick: move |_| confirm.set(None), "Cancel" }
+                    button { class: "btn danger-fill", onclick: move |_| delete3(), "Delete" }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Local;
+
+    fn summary(id: &str, title: &str, project: &str, pinned: bool) -> SessionSummary {
+        SessionSummary { id: id.into(), title: title.into(), project: project.into(), updated: Local::now(), pinned }
+    }
+
+    #[test]
+    fn pinned_sessions_get_their_own_group() {
+        let list = vec![
+            summary("a", "Parser fix", "/p1", false),
+            summary("b", "Docs", "/p2", true),
+            summary("c", "Parser tests", "/p1", false),
+            summary("d", "Parser pinned", "/p2", true),
+        ];
+        let (pinned, groups) = group_sessions(&list, "");
+        assert_eq!(pinned.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "d"]);
+        assert_eq!(groups.len(), 1, "/p2 has only pinned sessions");
+        assert_eq!(groups[0].1.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+
+        let (pinned, groups) = group_sessions(&list, "parser");
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(groups[0].1.len(), 2);
     }
 }

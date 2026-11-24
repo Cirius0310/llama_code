@@ -34,6 +34,9 @@ pub struct Session {
     pub compactions: Vec<crate::agent::compact::Compaction>,
     #[serde(default)]
     pub model: Option<String>,
+    /// Shown in the sidebar's Pinned group.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +45,7 @@ pub struct SessionSummary {
     pub title: String,
     pub project: PathBuf,
     pub updated: DateTime<Local>,
+    pub pinned: bool,
 }
 
 impl Session {
@@ -60,6 +64,20 @@ impl Session {
             last_usage: None,
             compactions: Vec::new(),
             model: None,
+            pinned: false,
+        }
+    }
+
+    /// A copy of this conversation under a new id, to continue it separately.
+    pub fn fork(&self) -> Session {
+        let now = Local::now();
+        Session {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: format!("{} (fork)", self.title),
+            created: now,
+            updated: now,
+            pinned: false,
+            ..self.clone()
         }
     }
 
@@ -81,6 +99,19 @@ impl Session {
             self.title = make_title(first.content.as_deref().unwrap_or(""));
         }
         self.updated = Local::now();
+        self.write()
+    }
+
+    /// Save a change that isn't new activity (pin, rename): keeps `updated`, so the
+    /// session keeps its place in the sidebar.
+    pub fn save_meta(&self) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        self.write()
+    }
+
+    fn write(&self) -> Result<()> {
         std::fs::create_dir_all(sessions_dir())?;
         let tmp = Self::path(&self.id).with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
@@ -111,6 +142,7 @@ impl Session {
                     title: s.title,
                     project: s.project,
                     updated: s.updated,
+                    pinned: s.pinned,
                 })
             })
             .collect();
@@ -130,4 +162,23 @@ pub fn make_title(text: &str) -> String {
         t.push('…');
     }
     if t.is_empty() { "Untitled".into() } else { t }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_copies_the_conversation_under_a_new_id() {
+        let mut s = Session::new(PathBuf::from("/tmp/p"));
+        s.title = "Fix the parser".into();
+        s.pinned = true;
+        s.messages.push(ChatMessage::user("hello"));
+        let f = s.fork();
+        assert_ne!(f.id, s.id);
+        assert_eq!(f.title, "Fix the parser (fork)");
+        assert_eq!(f.messages, s.messages);
+        assert_eq!(f.project, s.project);
+        assert!(!f.pinned);
+    }
 }

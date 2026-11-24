@@ -6,6 +6,10 @@ use super::icons::Icon;
 use super::state::use_app;
 
 /// Wrapper that shows `children` as a popover when `id` is the open menu.
+///
+/// Placement `float` puts the menu in a fixed layer below the trigger's right edge
+/// (above it when there's no room), so scrolling containers can't clip it, and
+/// focuses its first `tabindex` element for keyboard shortcuts.
 #[component]
 pub fn Popover(
     id: String,
@@ -17,21 +21,48 @@ pub fn Popover(
     let mut menu = app.menu;
     let open = menu.read().as_deref() == Some(id.as_str());
     let id2 = id.clone();
+    let placement2 = placement.clone();
     rsx! {
         div { class: "popover-anchor",
             div { class: "popover-trigger",
                 onclick: move |e: MouseEvent| {
                     e.stop_propagation();
                     let cur = menu.read().clone();
-                    menu.set(if cur.as_deref() == Some(id2.as_str()) { None } else { Some(id2.clone()) });
+                    let opening = cur.as_deref() != Some(id2.as_str());
+                    menu.set(if opening { Some(id2.clone()) } else { None });
+                    if opening && placement2 == "float" {
+                        place_float(&id2);
+                    }
                 },
                 {trigger}
             }
             if open {
-                div { class: "menu {placement}", onclick: move |_| menu.set(None), {children} }
+                div { class: "menu {placement}", "data-menu": "{id}", onclick: move |_| menu.set(None), {children} }
             }
         }
     }
+}
+
+/// Position a `float` menu once it is rendered (it starts hidden).
+fn place_float(id: &str) {
+    let js = format!(
+        "let n = 0; const place = () => {{
+            const m = document.querySelector('[data-menu=' + CSS.escape({id}) + ']');
+            if (!m) {{ if (n++ < 30) setTimeout(place, 16); return; }}
+            const a = m.parentElement.querySelector('.popover-trigger').getBoundingClientRect();
+            const r = m.getBoundingClientRect();
+            let top = a.bottom + 6;
+            if (top + r.height > innerHeight - 8) top = Math.max(8, a.top - 6 - r.height);
+            const left = Math.max(8, Math.min(a.right - r.width, innerWidth - r.width - 8));
+            m.style.top = top + 'px';
+            m.style.left = left + 'px';
+            m.style.visibility = 'visible';
+            m.querySelector('[tabindex]')?.focus();
+        }};
+        place();",
+        id = serde_json::to_string(id).unwrap()
+    );
+    document::eval(&js);
 }
 
 #[component]
@@ -42,9 +73,10 @@ pub fn MenuItem(
     #[props(default)] checked: bool,
     #[props(default)] danger: bool,
     #[props(default)] icon: String,
+    #[props(default)] disabled: bool,
 ) -> Element {
     rsx! {
-        button { class: if danger { "menu-item danger" } else { "menu-item" },
+        button { class: if danger { "menu-item danger" } else { "menu-item" }, disabled,
             onclick: move |e| onclick.call(e),
             if !icon.is_empty() { Icon { name: icon.clone(), size: 16 } }
             span { class: "menu-label", "{label}" }
