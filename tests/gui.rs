@@ -1100,8 +1100,10 @@ impl Harness {
 
     fn set_field(&self, id: &str, value: &str) {
         self.click(&format!("#{id}"));
-        self.xdo(&["key", "ctrl+a"]);
-        self.type_text(value);
+        self.xdo(&["key", "ctrl+a", "BackSpace"]);
+        if !value.is_empty() {
+            self.type_text(value);
+        }
         self.key("Tab");
         sleep(Duration::from_millis(400));
     }
@@ -1186,6 +1188,18 @@ fn settings_dialog_sampling_and_effort_menu() {
         "document.body.textContent.includes('Image input')",
         5,
     );
+    // Image token budget (only shown for models with a vision projector).
+    if h.js_bool("!!document.querySelector('#img-min-tokens')") {
+        h.set_field("img-min-tokens", "1536");
+        h.set_field("img-max-tokens", "4096");
+        h.screenshot("model-section");
+        let m = h.model_cfg().expect("model settings saved");
+        assert_eq!(m["image_min_tokens"].as_integer(), Some(1536));
+        assert_eq!(m["image_max_tokens"].as_integer(), Some(4096));
+        // Clearing a field goes back to automatic.
+        h.set_field("img-max-tokens", "");
+        assert!(h.model_cfg().unwrap().get("image_max_tokens").is_none());
+    }
     h.key("Escape");
     h.wait_js(
         "dialog closed",
@@ -1298,6 +1312,13 @@ fn image_paste_and_vision_answer() {
         "[...document.querySelectorAll('.md')].pop()?.textContent.includes('7381')",
         10,
     );
+    // Qwen vision models get a bigger automatic image budget.
+    if model.to_string_lossy().to_lowercase().contains("qwen") {
+        let pid = h.servers().first().cloned().expect("llama-server running");
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        assert!(cmdline.contains("--image-min-tokens 1024"), "{cmdline}");
+    }
     h.screenshot("done");
     let mut h = h;
     h.kill_app_and_check_server_exits();

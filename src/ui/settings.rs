@@ -210,6 +210,32 @@ fn ModelSection(q: String) -> Element {
     let mut upd3 = upd;
     let mut upd4 = upd;
     let mut upd5 = upd;
+    let mut upd6 = upd;
+    let mut upd7 = upd;
+    // What "automatic" means for this model's minimum image tokens.
+    let m2 = model.clone();
+    let extra = cfg.effective_extra_args();
+    let auto_min = use_resource(move || {
+        let (p, extra) = (m2.clone(), extra.clone());
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let arch = gguf::cached_info(&p).and_then(|i| i.architecture);
+                crate::llama::server::image_min_tokens(arch.as_deref(), &extra)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    });
+    let auto_min = (*auto_min.read()).flatten();
+    let min_placeholder = match auto_min {
+        Some(n) => n.to_string(),
+        None => "Model default".to_string(),
+    };
+    let min_desc = match auto_min {
+        Some(n) => format!("--image-min-tokens. More tokens let the model read small text and detail; each image uses more context. Empty uses {n}, which this model family needs to read text reliably."),
+        None => "--image-min-tokens. More tokens let the model read small text and detail; each image uses more context. Empty uses the model's default.".to_string(),
+    };
     rsx! {
         Heading { title: "Model", q: q.clone() }
         Row { title: "{name}", desc: "{model.display()}", q: q.clone(),
@@ -233,6 +259,16 @@ fn ModelSection(q: String) -> Element {
         }
         Row { title: "Keep vision projector on CPU", desc: "Leaves its VRAM to the model. Image reading gets slower.", q: q.clone(),
             Toggle { on: ms.mmproj_on_cpu, onchange: move |v| upd5(Box::new(move |m| m.mmproj_on_cpu = v)) }
+        }
+        if mmproj.is_some() {
+            Row { title: "Minimum image tokens", desc: "{min_desc}", q: q.clone(),
+                input { class: "input set-input", id: "img-min-tokens", r#type: "number", min: "1", value: "{fmt(ms.image_min_tokens)}", placeholder: "{min_placeholder}",
+                    onchange: move |e| { let v = opt(&e.value()); upd6(Box::new(move |m| m.image_min_tokens = v)); } }
+            }
+            Row { title: "Maximum image tokens", desc: "--image-max-tokens. Caps the context one image can use; large images are scaled down to fit. Empty uses the model's default.", q: q.clone(),
+                input { class: "input set-input", id: "img-max-tokens", r#type: "number", min: "1", value: "{fmt(ms.image_max_tokens)}", placeholder: "Model default",
+                    onchange: move |e| { let v = opt(&e.value()); upd7(Box::new(move |m| m.image_max_tokens = v)); } }
+            }
         }
         Row { title: "Restart llama-server", desc: "Server settings apply the next time it starts.", q: q.clone(),
             button { class: "btn", onclick: restart, "Restart" }

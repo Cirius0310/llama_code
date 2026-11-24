@@ -88,7 +88,7 @@ cargo test --test gui -- --ignored --test-threads=1 update           # builds th
 ```
 
 Tests use a small fast model with thinking and vision: `LLAMA_CODE_TEST_MODEL=<path.gguf>`,
-else a downloaded Qwen3.5 4B (`llama_code download unsloth/Qwen3.5-4B-GGUF --quant Q4_K_M`
+else a downloaded Qwen3.5 4B (`llama_code download unsloth/Qwen3.5-4B-GGUF --quant Q8_0`
 plus `--mmproj`), else the model in your config. Tests needing a model are skipped without one. Failure
 screenshots go to `target/tmp/gui-shots/`.
 

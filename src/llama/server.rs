@@ -34,13 +34,13 @@ pub struct ServerSpec {
     /// Vision projector to load with the model.
     pub mmproj: Option<PathBuf>,
     pub mmproj_on_cpu: bool,
-    /// Minimum image tokens (`--image-min-tokens`) when the model needs more than
-    /// llama.cpp gives by default.
+    /// Image token budget per image (`--image-min-tokens` / `--image-max-tokens`).
     pub image_min_tokens: Option<u32>,
+    pub image_max_tokens: Option<u32>,
 }
 
-/// Qwen-VL models read small text badly at llama.cpp's default image resolution
-/// (it warns that they need at least 1024 image tokens).
+/// Automatic minimum image tokens. Qwen-VL models read small text badly at
+/// llama.cpp's default image resolution (it warns that they need at least 1024).
 pub fn image_min_tokens(architecture: Option<&str>, extra_args: &str) -> Option<u32> {
     let qwen = architecture.is_some_and(|a| a.starts_with("qwen"));
     (qwen && !extra_args.contains("--image-min-tokens")).then_some(1024)
@@ -56,16 +56,24 @@ impl ServerSpec {
             None
         };
         let extra_args = cfg.effective_extra_args();
-        let image_min_tokens = mmproj.as_ref().and_then(|_| {
-            let arch = crate::models::gguf::cached_info(&model).and_then(|i| i.architecture);
-            image_min_tokens(arch.as_deref(), &extra_args)
-        });
+        let (image_min_tokens, image_max_tokens) = match &mmproj {
+            Some(_) => (
+                ms.image_min_tokens.or_else(|| {
+                    let arch =
+                        crate::models::gguf::cached_info(&model).and_then(|i| i.architecture);
+                    image_min_tokens(arch.as_deref(), &extra_args)
+                }),
+                ms.image_max_tokens,
+            ),
+            None => (None, None),
+        };
         Some(Self {
             binary,
             ctx_size: cfg.effective_ctx(),
             n_gpu_layers: cfg.effective_gpu_layers(),
             extra_args,
             image_min_tokens,
+            image_max_tokens,
             mmproj,
             mmproj_on_cpu: ms.mmproj_on_cpu,
             model,
@@ -124,6 +132,9 @@ impl Server {
             }
             if let Some(n) = spec.image_min_tokens {
                 cmd.args(["--image-min-tokens", &n.to_string()]);
+            }
+            if let Some(n) = spec.image_max_tokens {
+                cmd.args(["--image-max-tokens", &n.to_string()]);
             }
         }
         cmd.args(spec.extra_args.split_whitespace());

@@ -88,6 +88,10 @@ pub struct ModelSettings {
     pub vision: bool,
     /// Keep the projector in system RAM to leave VRAM for the model.
     pub mmproj_on_cpu: bool,
+    /// Image token budget per image (`--image-min-tokens` / `--image-max-tokens`)
+    /// for vision models with dynamic resolution. `None` = automatic.
+    pub image_min_tokens: Option<u32>,
+    pub image_max_tokens: Option<u32>,
 }
 
 impl Default for ModelSettings {
@@ -100,6 +104,8 @@ impl Default for ModelSettings {
             extra_args: None,
             vision: true,
             mmproj_on_cpu: false,
+            image_min_tokens: None,
+            image_max_tokens: None,
         }
     }
 }
