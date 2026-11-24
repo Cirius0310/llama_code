@@ -1,19 +1,21 @@
 //! Bash tool with a persistent working directory.
 
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use super::tasks::{Task, TaskStatus, registry};
 use super::{ToolContext, ToolOutput};
 
-const CWD_MARKER: &str = "__LLAMA_CODE_CWD__";
+pub(crate) const CWD_MARKER: &str = "__LLAMA_CODE_CWD__";
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
-fn kill_group(pid: Option<u32>) {
+pub(crate) fn kill_group(pid: Option<u32>) {
     if let Some(pid) = pid {
         // SAFETY: plain libc call; negative pid targets the process group we created.
         unsafe {
@@ -22,28 +24,11 @@ fn kill_group(pid: Option<u32>) {
     }
 }
 
-pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
-    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return ToolOutput::err("Missing `command`");
-    };
-    let timeout_ms = args
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(1000, MAX_TIMEOUT_MS);
-    let cwd = {
-        let c = ctx.cwd.lock().unwrap().clone();
-        if c.is_dir() { c } else { ctx.project.clone() }
-    };
-
-    // Merge stderr into stdout and report the final working directory.
-    let script = format!(
-        "exec 2>&1\n{command}\n__lc_status=$?\nprintf '\\n{CWD_MARKER}%s\\n' \"$PWD\"\nexit $__lc_status\n"
-    );
+fn shell(script: String, cwd: &std::path::Path) -> Command {
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
         .arg(script)
-        .current_dir(&cwd)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -52,40 +37,88 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
         .env("PAGER", "cat")
         .process_group(0)
         .kill_on_drop(true);
-    let mut child = match cmd.spawn() {
+    cmd
+}
+
+/// Copy the command's output into the task as it arrives.
+fn collect(mut stdout: tokio::process::ChildStdout, task: Arc<Task>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n) = stdout.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            task.append(&buf[..n]);
+        }
+    })
+}
+
+fn title_of(args: &Value, command: &str) -> String {
+    args.get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| command.lines().next().unwrap_or("").trim().to_string())
+}
+
+pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
+    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+        return ToolOutput::err("Missing `command`");
+    };
+    let cwd = {
+        let c = ctx.cwd.lock().unwrap().clone();
+        if c.is_dir() { c } else { ctx.project.clone() }
+    };
+    let background = args
+        .get("run_in_background")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if background {
+        return run_background(args, command, &cwd, ctx);
+    }
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(1000, MAX_TIMEOUT_MS);
+
+    // Merge stderr into stdout and report the final working directory.
+    let script = format!(
+        "exec 2>&1\n{command}\n__lc_status=$?\nprintf '\\n{CWD_MARKER}%s\\n' \"$PWD\"\nexit $__lc_status\n"
+    );
+    let mut child = match shell(script, &cwd).spawn() {
         Ok(c) => c,
         Err(e) => return ToolOutput::err(format!("Failed to start bash: {e}")),
     };
+    let task = registry().start(&ctx.owner, &title_of(args, command), command, false);
     let pid = child.id();
-    let mut stdout = child.stdout.take().unwrap();
-    let reader = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf).await;
-        buf
-    });
+    task.set_pgid(pid);
+    let reader = collect(child.stdout.take().unwrap(), task.clone());
 
-    let (status, note) = tokio::select! {
-        s = child.wait() => (s.ok(), None),
+    let (status, note, how) = tokio::select! {
+        s = child.wait() => (s.ok(), None, None),
         _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
             kill_group(pid);
             let _ = child.wait().await;
-            (None, Some(format!("Command timed out after {} s and was killed.", timeout_ms / 1000)))
+            (None, Some(format!("Command timed out after {} s and was killed.", timeout_ms / 1000)), Some(TaskStatus::Failed))
         }
         _ = ctx.cancel.cancelled() => {
             kill_group(pid);
             let _ = child.wait().await;
-            (None, Some("Command interrupted by user.".to_string()))
+            (None, Some("Command interrupted by user.".to_string()), Some(TaskStatus::Stopped))
+        }
+        _ = task.stop.cancelled() => {
+            kill_group(pid);
+            let _ = child.wait().await;
+            (None, Some("Command stopped by the user.".to_string()), Some(TaskStatus::Stopped))
         }
     };
     // Background children may still hold the pipe open; don't wait forever.
-    let raw = match tokio::time::timeout(Duration::from_secs(2), reader).await {
-        Ok(Ok(b)) => b,
-        _ => {
-            kill_group(pid);
-            Vec::new()
-        }
-    };
-    let mut text = String::from_utf8_lossy(&raw).to_string();
+    if tokio::time::timeout(Duration::from_secs(2), reader).await.is_err() {
+        kill_group(pid);
+    }
+    let mut text = String::from_utf8_lossy(&task.raw_output()).to_string();
 
     if let Some(idx) = text.rfind(CWD_MARKER) {
         let new_cwd = text[idx + CWD_MARKER.len()..].trim().to_string();
@@ -95,8 +128,13 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
         }
     }
     let text = text.trim_end().to_string();
+    task.set_output(&text);
 
     let code = status.and_then(|s| s.code());
+    task.finish(
+        how.unwrap_or(if code == Some(0) { TaskStatus::Done } else { TaskStatus::Failed }),
+        code,
+    );
     let mut out = if text.is_empty() {
         "(no output)".to_string()
     } else {
@@ -111,6 +149,89 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
         Some(c) => ToolOutput::err(format!("{out}\n[exit code {c}]")),
         None => ToolOutput::err(format!("{out}\n[terminated by signal]")),
     }
+}
+
+/// Start the command and return at once; it keeps running as a task.
+fn run_background(args: &Value, command: &str, cwd: &std::path::Path, ctx: &ToolContext) -> ToolOutput {
+    let mut child = match shell(format!("exec 2>&1\n{command}\n"), cwd).spawn() {
+        Ok(c) => c,
+        Err(e) => return ToolOutput::err(format!("Failed to start bash: {e}")),
+    };
+    let task = registry().start(&ctx.owner, &title_of(args, command), command, true);
+    let pid = child.id();
+    task.set_pgid(pid);
+    let reader = collect(child.stdout.take().unwrap(), task.clone());
+    let t = task.clone();
+    tokio::spawn(async move {
+        let (code, stopped) = tokio::select! {
+            s = child.wait() => (s.ok().and_then(|s| s.code()), false),
+            _ = t.stop.cancelled() => {
+                kill_group(pid);
+                let _ = child.wait().await;
+                (None, true)
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(2), reader).await.is_err() {
+            kill_group(pid);
+        }
+        let status = match (stopped, code) {
+            (true, _) => TaskStatus::Stopped,
+            (_, Some(0)) => TaskStatus::Done,
+            _ => TaskStatus::Failed,
+        };
+        t.finish(status, code);
+    });
+    ToolOutput::ok(format!(
+        "Started background task {id}. It keeps running while you work; check its output with TaskOutput (task_id \"{id}\") and stop it with TaskStop.",
+        id = task.id
+    ))
+}
+
+/// TaskOutput tool: status and output of a background task, optionally waiting for it.
+pub async fn task_output(args: &Value, ctx: &ToolContext) -> ToolOutput {
+    let id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let Some(task) = registry().get(id).filter(|t| t.owner == ctx.owner) else {
+        return ToolOutput::err(format!("No task `{id}`."));
+    };
+    let wait_ms = args
+        .get("wait_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(MAX_TIMEOUT_MS);
+    if wait_ms > 0 && task.status() == TaskStatus::Running {
+        tokio::select! {
+            _ = task.wait(Duration::from_millis(wait_ms)) => {}
+            _ = ctx.cancel.cancelled() => {}
+        }
+    }
+    let v = task.view();
+    let status = match (v.status, v.exit_code) {
+        (TaskStatus::Running, _) => format!("running for {} s", v.elapsed.as_secs()),
+        (s, Some(c)) => format!("{} (exit code {c})", s.label()),
+        (s, None) => s.label().to_string(),
+    };
+    let out = task.output();
+    let out = out.trim_end();
+    ToolOutput::ok(format!(
+        "Task {} ({}): {status}\n{}",
+        v.id,
+        v.title,
+        if out.is_empty() { "(no output yet)" } else { out }
+    ))
+}
+
+/// TaskStop tool.
+pub async fn task_stop(args: &Value, ctx: &ToolContext) -> ToolOutput {
+    let id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let Some(task) = registry().get(id).filter(|t| t.owner == ctx.owner) else {
+        return ToolOutput::err(format!("No task `{id}`."));
+    };
+    if task.status() != TaskStatus::Running {
+        return ToolOutput::ok(format!("Task {id} already {}.", task.status().label()));
+    }
+    task.request_stop();
+    task.wait(Duration::from_secs(5)).await;
+    ToolOutput::ok(format!("Task {id} stopped."))
 }
 
 #[cfg(test)]
@@ -147,5 +268,52 @@ mod tests {
         assert!(out.is_error);
         assert!(out.content.contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn background_task_runs_and_can_be_stopped() {
+        let mut ctx = ToolContext::new(std::env::temp_dir());
+        ctx.owner = "bash-bg-test".into();
+        let out = run(
+            &json!({"command":"echo started; sleep 30", "run_in_background": true, "description": "Sleep a while"}),
+            &ctx,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        let id = out.content.split_whitespace().nth(3).unwrap().trim_end_matches('.').to_string();
+        let task = registry().get(&id).expect("task registered");
+        assert_eq!(task.title, "Sleep a while");
+        // Output arrives while it runs.
+        let o = task_output(&json!({"task_id": id, "wait_ms": 500}), &ctx).await;
+        assert!(o.content.contains("running") && o.content.contains("started"), "{}", o.content);
+        // Another session can't see it.
+        let other = ToolContext::new(std::env::temp_dir());
+        assert!(task_output(&json!({"task_id": id}), &other).await.is_error);
+        let start = std::time::Instant::now();
+        let s = task_stop(&json!({"task_id": id}), &ctx).await;
+        assert!(s.content.contains("stopped"), "{}", s.content);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(task.status(), TaskStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn foreground_command_is_tracked_and_stoppable() {
+        let mut ctx = ToolContext::new(std::env::temp_dir());
+        ctx.owner = "bash-fg-test".into();
+        let c2 = ctx.clone();
+        let h = tokio::spawn(async move { run(&json!({"command":"echo go; sleep 30"}), &c2).await });
+        let task = loop {
+            if let Some(t) = registry().latest("bash-fg-test") {
+                break t;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(task.output().contains("go"));
+        task.request_stop();
+        let out = h.await.unwrap();
+        assert!(out.is_error && out.content.contains("stopped by the user"), "{}", out.content);
+        assert_eq!(task.status(), TaskStatus::Stopped);
+        assert_eq!(task.output(), "go");
     }
 }

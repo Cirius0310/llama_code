@@ -1,5 +1,7 @@
 //! Conversation view: user bubbles, assistant text, grouped tool calls.
 
+use chrono::{DateTime, Local};
+
 use dioxus::prelude::*;
 
 use super::blocks::{self, Block, RunView, Step, StepState, ViewImage};
@@ -9,7 +11,7 @@ use super::highlight;
 use super::icons::{Icon, Spinner};
 use super::markdown::{to_html, to_html_in};
 use super::permission::PermissionCard;
-use super::state::{Pane, use_app};
+use super::state::{Pane, use_app, use_core};
 use crate::tools::{Display, Todo};
 
 fn elapsed_label(secs: u64) -> String {
@@ -137,7 +139,8 @@ pub fn ChatView() -> Element {
                     }
                     for (i, b) in list.into_iter().enumerate() {
                         match b {
-                            Block::User(t, imgs) => rsx! { UserBubble { key: "{i}", text: t, images: imgs } },
+                            Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{i}", idx, text, images, time, busy: run.running } },
+                            Block::Reply { text, time } => rsx! { ReplyActions { key: "{i}", text, time } },
                             Block::Text(t) => rsx! { div { key: "{i}", class: "md", dangerous_inner_html: to_html_in(&t, dark, Some(&project_path)) } },
                             Block::Thinking(t) => rsx! { Thinking { key: "{i}", text: t, live: false } },
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{i}", compaction: c, dark } },
@@ -213,15 +216,110 @@ fn EmptyState(project: String) -> Element {
     }
 }
 
+/// "just now", "5 minutes ago", "yesterday", …
+pub fn ago(t: DateTime<Local>, now: DateTime<Local>) -> String {
+    let s = (now - t).num_seconds().max(0);
+    match s {
+        0..45 => "just now".into(),
+        45..90 => "1 minute ago".into(),
+        90..3600 => format!("{} minutes ago", (s + 30) / 60),
+        3600..5400 => "1 hour ago".into(),
+        5400..86_400 => format!("{} hours ago", (s + 1800) / 3600),
+        86_400..172_800 => "yesterday".into(),
+        172_800..2_592_000 => format!("{} days ago", s / 86_400),
+        _ => t.format("%b %-d, %Y").to_string(),
+    }
+}
+
+/// Relative time, with the full date on hover.
 #[component]
-fn UserBubble(text: String, images: Vec<ViewImage>) -> Element {
+fn Ago(time: DateTime<Local>) -> Element {
+    let app = use_app();
+    let _clock = app.clock.read();
+    let full = time.format("%b %-d, %Y, %-I:%M %p").to_string();
+    rsx! {
+        span { class: "msg-time has-tip",
+            "{ago(time, Local::now())}"
+            span { class: "tip", span { class: "tip-title", "{full}" } }
+        }
+    }
+}
+
+/// Icon button with a tooltip (a label and, optionally, what it does).
+#[component]
+fn TipButton(
+    icon: String,
+    label: String,
+    #[props(default)] desc: String,
+    onclick: EventHandler<MouseEvent>,
+) -> Element {
+    rsx! {
+        button { class: "msg-btn has-tip", "aria-label": "{label}",
+            onclick: move |e| onclick.call(e),
+            Icon { name: icon.clone(), size: 16 }
+            span { class: if desc.is_empty() { "tip" } else { "tip wide" },
+                span { class: "tip-title", "{label}" }
+                if !desc.is_empty() { span { class: "tip-desc", "{desc}" } }
+            }
+        }
+    }
+}
+
+#[component]
+fn CopyAction(text: String) -> Element {
+    let mut copied = use_signal(|| false);
+    rsx! {
+        TipButton {
+            icon: if copied() { "check" } else { "copy" },
+            label: if copied() { "Copied" } else { "Copy" },
+            onclick: move |_| {
+                let js = format!("navigator.clipboard.writeText({})", serde_json::to_string(&text).unwrap_or_default());
+                document::eval(&js);
+                copied.set(true);
+                spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    copied.set(false);
+                });
+            },
+        }
+    }
+}
+
+/// Shown under a finished reply on hover: copy it, and when it was written.
+#[component]
+fn ReplyActions(text: String, time: Option<DateTime<Local>>) -> Element {
+    rsx! {
+        div { class: "msg-actions reply",
+            CopyAction { text }
+            if let Some(t) = time { Ago { time: t } }
+        }
+    }
+}
+
+#[component]
+fn UserBubble(
+    idx: usize,
+    text: String,
+    images: Vec<ViewImage>,
+    time: Option<DateTime<Local>>,
+    busy: bool,
+) -> Element {
     let mut app = use_app();
+    let core = use_core();
+    let mut editing = use_signal(|| None::<String>);
     // Hide the hint we append for @file mentions.
     let shown = text
         .split("\n\n(Referenced files:")
         .next()
         .unwrap_or(&text)
         .to_string();
+    let save = move || {
+        if let Some(t) = editing() {
+            editing.set(None);
+            super::actions::edit_and_resend(app, core.clone(), idx, t);
+        }
+    };
+    let edit_id = format!("edit-{idx}");
     rsx! {
         div { class: "user-row",
             div { class: "user-col",
@@ -233,8 +331,47 @@ fn UserBubble(text: String, images: Vec<ViewImage>) -> Element {
                         }
                     }
                 }
-                if !shown.trim().is_empty() {
+                if let Some(draft) = editing() {
+                    div { class: "user-edit",
+                        textarea { id: "{edit_id}", class: "user-edit-input", rows: "3", initial_value: "{draft}",
+                            onmounted: move |e| async move { let _ = e.data().set_focus(true).await; },
+                            oninput: move |e| editing.set(Some(e.value())),
+                            onkeydown: {
+                                let mut save = save.clone();
+                                move |e: KeyboardEvent| match e.key() {
+                                    Key::Enter if !e.modifiers().shift() => { e.prevent_default(); save() }
+                                    Key::Escape => editing.set(None),
+                                    _ => {}
+                                }
+                            },
+                        }
+                        div { class: "user-edit-bar",
+                            button { class: "btn", onclick: move |_| editing.set(None), "Cancel" }
+                            button { class: "btn primary", onclick: {
+                                let mut save = save.clone();
+                                move |_| save()
+                            }, "Save" }
+                        }
+                    }
+                } else if !shown.trim().is_empty() {
                     div { class: "user-bubble", "{shown}" }
+                }
+                if editing().is_none() {
+                    div { class: "msg-actions",
+                        if let Some(t) = time { Ago { time: t } }
+                        if !busy {
+                            TipButton { icon: "rewind", label: "Rewind to here",
+                                desc: "Takes this message and everything after it out of the conversation.",
+                                onclick: move |_| super::actions::rewind(app, idx) }
+                            TipButton { icon: "pencil", label: "Edit",
+                                desc: "Saving sends this as your latest message and restarts from here.",
+                                onclick: {
+                                    let shown = shown.clone();
+                                    move |_| editing.set(Some(shown.clone()))
+                                } }
+                        }
+                        CopyAction { text: shown.clone() }
+                    }
                 }
             }
         }
@@ -385,7 +522,11 @@ fn StepView(step: Step, dark: bool) -> Element {
                     CopyButton { text: cmd.clone() }
                     pre { code { span { class: "prompt", "$ " } span { dangerous_inner_html: "{cmd_html}" } } }
                 }
-                if out.is_some() {
+                if let Some(id) = background_task_id(&output) {
+                    BackgroundNote { id }
+                } else if out.is_none() && step.state == StepState::Running {
+                    LiveOutput {}
+                } else if out.is_some() {
                     if output.trim() == "(no output)" {
                         div { class: "step-note", "No output" }
                     } else {
@@ -462,6 +603,54 @@ fn StepView(step: Step, dark: bool) -> Element {
                     if let Some(e) = error_text { div { class: "step-output err", pre { "{e}" } } }
                 }
             }
+        }
+    }
+}
+
+/// The task id in Bash's reply to `run_in_background`.
+fn background_task_id(output: &str) -> Option<String> {
+    let rest = output.strip_prefix("Started background task ")?;
+    Some(rest.split(['.', ' ']).next()?.to_string())
+}
+
+/// Output of the command running right now, as it arrives.
+#[component]
+fn LiveOutput() -> Element {
+    let app = use_app();
+    let _rev = app.tasks_rev.read();
+    let owner = app.session.read().id.clone();
+    let text = crate::tools::tasks::registry()
+        .latest(&owner)
+        .filter(|t| t.status() == crate::tools::tasks::TaskStatus::Running && !t.background)
+        .map(|t| t.output())
+        .unwrap_or_default();
+    // Show the end of long output.
+    let tail: String = {
+        let lines: Vec<&str> = text.trim_end().lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
+    };
+    if tail.trim().is_empty() {
+        return rsx! {};
+    }
+    rsx! { div { class: "step-output live", pre { "{tail}" } } }
+}
+
+/// A command the model started in the background: its state and a link to it.
+#[component]
+fn BackgroundNote(id: String) -> Element {
+    let mut app = use_app();
+    let _rev = app.tasks_rev.read();
+    let task = crate::tools::tasks::registry().get(&id).map(|t| t.view());
+    let state = match task.as_ref().map(|t| t.status) {
+        Some(crate::tools::tasks::TaskStatus::Running) => "Running in the background".to_string(),
+        Some(s) => format!("Background task {}", s.label()),
+        None => "Background task".to_string(),
+    };
+    rsx! {
+        button { class: "bg-note", onclick: move |_| app.open_tasks(Some(id.clone())),
+            Icon { name: "tasks", size: 15 }
+            span { "{state}" }
+            span { class: "link", "Show output" }
         }
     }
 }
@@ -616,7 +805,20 @@ fn CompactedDivider(compaction: crate::agent::compact::Compaction, dark: bool) -
 
 #[cfg(test)]
 mod tests {
-    use super::reasoning_preview;
+    use super::{ago, reasoning_preview};
+    use chrono::Local;
+
+    #[test]
+    fn relative_times() {
+        let now = Local::now();
+        let m = |s: i64| ago(now - chrono::Duration::seconds(s), now);
+        assert_eq!(m(5), "just now");
+        assert_eq!(m(60), "1 minute ago");
+        assert_eq!(m(13 * 60), "13 minutes ago");
+        assert_eq!(m(3 * 3600), "3 hours ago");
+        assert_eq!(m(30 * 3600), "yesterday");
+        assert_eq!(m(4 * 86_400), "4 days ago");
+    }
 
     #[test]
     fn preview_shows_latest_line_tail() {

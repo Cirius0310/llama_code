@@ -1,6 +1,7 @@
 //! Turns a session's message list into display blocks (Claude Code style):
 //! user bubbles, assistant text, thinking, and grouped runs of tool calls.
 
+use chrono::{DateTime, Local};
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
@@ -162,6 +163,8 @@ impl Step {
                 }
             }
             "TodoWrite" => "Updated tasks".into(),
+            "TaskOutput" => format!("Checked task {}", self.arg("task_id")),
+            "TaskStop" => format!("Stopped task {}", self.arg("task_id")),
             other => format!("Used {other}"),
         }
     }
@@ -187,7 +190,18 @@ impl Step {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
-    User(String, Vec<ViewImage>),
+    /// A user message: its index in the conversation, text, images, time.
+    User {
+        idx: usize,
+        text: String,
+        images: Vec<ViewImage>,
+        time: Option<DateTime<Local>>,
+    },
+    /// End of a finished reply: its last text (for Copy) and when it was written.
+    Reply {
+        text: String,
+        time: Option<DateTime<Local>>,
+    },
     Thinking(String),
     Text(String),
     Tools(Vec<Step>),
@@ -223,16 +237,30 @@ pub fn build(
         .enumerate()
         .filter_map(|(i, m)| m.tool_call_id.as_deref().map(|id| (id, i)))
         .collect();
+    // The reply being built: its latest text and time.
+    let mut turn: Option<(String, Option<DateTime<Local>>)> = None;
     for (i, m) in messages.iter().enumerate() {
+        if m.role == "user"
+            && let Some((text, time)) = turn.take()
+        {
+            blocks.push(Block::Reply { text, time });
+        }
         for c in compactions.iter().filter(|c| c.at == i) {
             blocks.push(Block::Compacted(c.clone()));
         }
         match m.role.as_str() {
-            "user" => blocks.push(Block::User(
-                m.content.clone().unwrap_or_default(),
-                images_of(i),
-            )),
+            "user" => blocks.push(Block::User {
+                idx: i,
+                text: m.content.clone().unwrap_or_default(),
+                images: images_of(i),
+                time: m.time,
+            }),
             "assistant" => {
+                match (m.content.as_ref().filter(|t| !t.trim().is_empty()), turn.as_mut()) {
+                    (Some(t), _) => turn = Some((t.clone(), m.time)),
+                    (None, Some(cur)) => cur.1 = m.time.or(cur.1),
+                    (None, None) => {}
+                }
                 if let Some(r) = m
                     .reasoning_content
                     .as_ref()
@@ -275,6 +303,11 @@ pub fn build(
             _ => {}
         }
     }
+    if !run.running
+        && let Some((text, time)) = turn
+    {
+        blocks.push(Block::Reply { text, time });
+    }
     for c in compactions.iter().filter(|c| c.at >= messages.len()) {
         blocks.push(Block::Compacted(c.clone()));
     }
@@ -298,6 +331,7 @@ pub fn summarize(steps: &[Step]) -> String {
     let mut searches = 0;
     let mut lists = 0;
     let mut todos = 0;
+    let mut tasks = 0;
     let mut other = 0;
     for s in steps {
         match s.name() {
@@ -322,6 +356,7 @@ pub fn summarize(steps: &[Step]) -> String {
             "Glob" | "Grep" => searches += 1,
             "LS" => lists += 1,
             "TodoWrite" => todos += 1,
+            "TaskOutput" | "TaskStop" => tasks += 1,
             _ => other += 1,
         }
     }
@@ -355,6 +390,12 @@ pub fn summarize(steps: &[Step]) -> String {
     }
     if todos > 0 {
         parts.push("updated tasks".into());
+    }
+    if tasks > 0 {
+        parts.push(format!(
+            "checked {}",
+            plural(tasks, "a background task", "background tasks")
+        ));
     }
     if other > 0 {
         parts.push(format!("used {}", plural(other, "a tool", "tools")));
@@ -459,6 +500,54 @@ mod tests {
     }
 
     #[test]
+    fn finished_replies_end_with_a_reply_block() {
+        let msgs = vec![
+            ChatMessage::user("one"),
+            assistant(Some("first answer"), vec![]),
+            ChatMessage::user("two"),
+            assistant(Some("checking"), vec![call("x", "LS", "{}")]),
+            ChatMessage::tool("x", "a/"),
+            assistant(Some("second answer"), vec![]),
+        ];
+        let idle = RunView {
+            running: false,
+            running_tools: &HashSet::new(),
+            pending: None,
+        };
+        let b = build(&msgs, &HashMap::new(), &[], &idle);
+        let kinds: Vec<String> = b
+            .iter()
+            .map(|b| match b {
+                Block::User { idx, .. } => format!("user{idx}"),
+                Block::Reply { text, .. } => format!("reply:{text}"),
+                Block::Text(_) => "text".into(),
+                Block::Tools(_) => "tools".into(),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "user0",
+                "text",
+                "reply:first answer",
+                "user2",
+                "text",
+                "tools",
+                "text",
+                "reply:second answer"
+            ]
+        );
+        // No reply actions while the reply is still being written.
+        let busy = RunView {
+            running: true,
+            ..idle
+        };
+        let b = build(&msgs, &HashMap::new(), &[], &busy);
+        assert!(!matches!(b.last(), Some(Block::Reply { .. })));
+    }
+
+    #[test]
     fn images_are_listed_and_keyed() {
         let mut user = ChatMessage::user("look");
         user.images = vec!["data:image/png;base64,U".into()];
@@ -480,7 +569,7 @@ mod tests {
         };
         let blocks = build(&msgs, &HashMap::new(), &[], &run);
         match &blocks[0] {
-            Block::User(_, imgs) => assert_eq!(imgs[0].key, "m0:0"),
+            Block::User { images, .. } => assert_eq!(images[0].key, "m0:0"),
             b => panic!("{b:?}"),
         }
         match &blocks[1] {

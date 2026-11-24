@@ -24,8 +24,8 @@ pub struct Core {
     pub mode: Arc<Mutex<PermissionMode>>,
     /// Tool contexts per session (keeps Bash cwd and todos between turns).
     pub tool_ctx: Mutex<HashMap<String, ToolContext>>,
-    /// Shell contexts for the Terminal pane, per project.
-    pub term_ctx: Mutex<HashMap<PathBuf, ToolContext>>,
+    /// Shell contexts for the Terminal pane, per tab.
+    pub term_ctx: Mutex<HashMap<u64, ToolContext>>,
     pub vram_mib: Option<u64>,
 }
 
@@ -34,22 +34,33 @@ impl Core {
         let mut map = self.tool_ctx.lock().unwrap();
         let ctx = map
             .entry(session_id.to_string())
-            .or_insert_with(|| ToolContext::new(project.to_path_buf()));
+            .or_insert_with(|| {
+                let mut c = ToolContext::new(project.to_path_buf());
+                c.owner = session_id.to_string();
+                c
+            });
         // Fresh cancel token per run; cwd/todos are shared.
         let mut c = ctx.clone();
         c.cancel = CancellationToken::new();
         c
     }
 
-    pub fn terminal_context(&self, project: &std::path::Path) -> ToolContext {
+    pub fn terminal_context(&self, tab: u64, project: &std::path::Path) -> ToolContext {
         let mut map = self.term_ctx.lock().unwrap();
-        let ctx = map
-            .entry(project.to_path_buf())
-            .or_insert_with(|| ToolContext::new(project.to_path_buf()));
+        let ctx = map.entry(tab).or_insert_with(|| {
+            let mut c = ToolContext::new(project.to_path_buf());
+            c.owner = term_owner(tab);
+            c
+        });
         let mut c = ctx.clone();
         c.cancel = CancellationToken::new();
         c
     }
+}
+
+/// Task owner name for a Terminal tab's commands.
+pub fn term_owner(tab: u64) -> String {
+    format!("term:{tab}")
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -154,8 +165,53 @@ pub struct Draft {
 #[derive(Clone, PartialEq)]
 pub struct TermEntry {
     pub command: String,
+    /// Prompt directory when the command was typed.
+    pub cwd: String,
     pub output: Option<String>,
     pub is_error: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct TermTab {
+    pub id: u64,
+    pub entries: Vec<TermEntry>,
+    pub history: Vec<String>,
+    pub running: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct TermState {
+    pub tabs: Vec<TermTab>,
+    pub active: usize,
+    next: u64,
+}
+
+impl Default for TermState {
+    fn default() -> Self {
+        let mut s = TermState {
+            tabs: Vec::new(),
+            active: 0,
+            next: 1,
+        };
+        s.add();
+        s
+    }
+}
+
+impl TermState {
+    pub fn add(&mut self) {
+        self.tabs.push(TermTab {
+            id: self.next,
+            entries: Vec::new(),
+            history: Vec::new(),
+            running: false,
+        });
+        self.next += 1;
+        self.active = self.tabs.len() - 1;
+    }
+    pub fn tab_mut(&mut self, id: u64) -> Option<&mut TermTab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -176,7 +232,15 @@ pub struct AppState {
     pub queue: Signal<Vec<Draft>>,
     /// File to focus in the Diff pane.
     pub diff_focus: Signal<Option<String>>,
-    pub terminal: Signal<Vec<TermEntry>>,
+    pub terminal: Signal<TermState>,
+    /// Bumped when shell tasks start, print or end.
+    pub tasks_rev: Signal<u64>,
+    /// The background tasks panel (shown beside the pane).
+    pub tasks_open: Signal<bool>,
+    /// Task to expand and scroll to in that panel.
+    pub task_focus: Signal<Option<String>>,
+    /// Bumped every 30 s (relative times like "5 minutes ago").
+    pub clock: Signal<u64>,
     /// Bumped once per second while a run is active (drives elapsed timers).
     pub tick: Signal<u64>,
     /// Id of the open popover menu (one at a time).
@@ -231,6 +295,12 @@ impl AppState {
         if let Some(i) = items.iter().position(pred) {
             self.viewer.set(Some((items, i)));
         }
+    }
+
+    /// Open the background tasks panel, optionally on one task.
+    pub fn open_tasks(&mut self, focus: Option<String>) {
+        self.task_focus.set(focus);
+        self.tasks_open.set(true);
     }
 
     pub fn toggle_pane(&mut self, p: Pane) {

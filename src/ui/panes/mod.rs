@@ -3,6 +3,7 @@
 pub mod diff;
 pub mod files;
 pub mod info;
+pub mod tasks;
 pub mod terminal;
 
 use dioxus::prelude::*;
@@ -13,24 +14,27 @@ use super::state::{Pane, use_app};
 #[component]
 pub fn PaneHost() -> Element {
     let app = use_app();
-    let Some(pane) = *app.pane.read() else {
-        return rsx! {};
-    };
+    let pane = *app.pane.read();
+    let tasks_open = *app.tasks_open.read();
     let mut wide = use_signal(|| false);
     let class = match (pane, wide()) {
         (_, true) => "pane wide",
-        (Pane::Info, _) => "pane narrow",
+        (Some(Pane::Info), _) => "pane narrow",
         _ => "pane",
     };
     rsx! {
-        aside { class: "{class}",
-            match pane {
-                Pane::Info => rsx! { info::InfoPane {} },
-                Pane::Diff => rsx! { diff::DiffPane { wide: wide() , on_expand: move |_| wide.set(!wide()) } },
-                Pane::Terminal => rsx! { terminal::TerminalPane { wide: wide(), on_expand: move |_| wide.set(!wide()) } },
-                Pane::Files => rsx! { files::FilesPane { wide: wide(), on_expand: move |_| wide.set(!wide()) } },
+        if let Some(pane) = pane {
+            aside { class: "{class}",
+                match pane {
+                    Pane::Info => rsx! { info::InfoPane {} },
+                    Pane::Diff => rsx! { diff::DiffPane { wide: wide() , on_expand: move |_| wide.set(!wide()) } },
+                    Pane::Terminal => rsx! { terminal::TerminalPane { wide: wide(), on_expand: move |_| wide.set(!wide()) } },
+                    Pane::Files => rsx! { files::FilesPane { wide: wide(), on_expand: move |_| wide.set(!wide()) } },
+                }
             }
         }
+        // The background tasks panel opens beside the pane.
+        if tasks_open { tasks::TasksPanel {} }
     }
 }
 

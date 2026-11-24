@@ -2,7 +2,9 @@
 
 use dioxus::prelude::*;
 
-use super::diff::git_branch;
+use super::diff::{git_branch, git_changes};
+use super::tasks::{StopTask, short_duration};
+use crate::tools::tasks::{TaskStatus, registry};
 use crate::llama::build::short;
 use crate::tools::Display;
 use crate::ui::icons::Icon;
@@ -59,6 +61,36 @@ pub fn InfoPane() -> Element {
     }
     let todos = session.todos.clone();
     let installed = app.build.read().installed.clone();
+    // Working-tree changes (git), refreshed as the conversation moves on.
+    let n_msgs = session.messages.len();
+    let p3 = project.clone();
+    let changes = use_resource(use_reactive!(|n_msgs| {
+        let p = p3.clone();
+        let _ = n_msgs;
+        async move {
+            tokio::spawn(async move { git_changes(&p).await })
+                .await
+                .ok()
+                .flatten()
+                .map(|files| {
+                    files
+                        .iter()
+                        .fold((files.len(), 0, 0), |(n, a, d), f| (n, a + f.added, d + f.removed))
+                })
+        }
+    }));
+    let _rev = app.tasks_rev.read();
+    let tasks = registry().list(&session.id);
+    let running: Vec<_> = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Running)
+        .cloned()
+        .collect();
+    let n_finished = tasks.len() - running.len();
+    let n_failed = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Failed)
+        .count();
 
     rsx! {
         div { class: "info-pane",
@@ -110,6 +142,43 @@ pub fn InfoPane() -> Element {
                             move |_| { app.diff_focus.set(Some(o.clone())); app.pane.set(Some(Pane::Diff)); }
                         },
                         Icon { name: "file", size: 17 } span { class: "ellipsis", "{o}" }
+                    }
+                }
+            }
+            if let Some(Some((n, added, removed))) = (*changes.read()).filter(|c| c.is_some_and(|c| c.0 > 0)) {
+                section { class: "info-sec",
+                    div { class: "info-h", "Changes" }
+                    button { class: "info-row link-row", title: "Show changes",
+                        onclick: move |_| app.pane.set(Some(Pane::Diff)),
+                        Icon { name: "diff", size: 17 }
+                        span { class: "add", "+{added}" }
+                        span { class: "del", "−{removed}" }
+                        span { class: "muted", if n == 1 { "1 file" } else { "{n} files" } }
+                    }
+                }
+            }
+            section { class: "info-sec",
+                div { class: "info-h", "Background tasks" }
+                if tasks.is_empty() {
+                    div { class: "muted small", "Commands the agent runs appear here." }
+                }
+                for t in running.into_iter() {
+                    div { key: "{t.id}", class: "info-row link-row task-row", role: "button", title: "{t.command}",
+                        onclick: {
+                            let id = t.id.clone();
+                            move |_| app.open_tasks(Some(id.clone()))
+                        },
+                        Icon { name: "terminal", size: 17 }
+                        span { class: "ellipsis grow", "{t.title}" }
+                        span { class: "muted", "{short_duration(t.elapsed)}" }
+                        StopTask { id: t.id.clone() }
+                    }
+                }
+                if n_finished > 0 {
+                    button { class: "info-row link-row", onclick: move |_| app.open_tasks(None),
+                        Icon { name: "tasks", size: 17 }
+                        span { class: "grow", "{n_finished} finished" }
+                        if n_failed > 0 { span { class: "del", "{n_failed} failed" } }
                     }
                 }
             }

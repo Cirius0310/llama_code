@@ -3,6 +3,7 @@
 pub mod bash;
 pub mod fs;
 pub mod search;
+pub mod tasks;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,8 @@ impl ToolOutput {
 #[derive(Clone)]
 pub struct ToolContext {
     pub project: PathBuf,
+    /// Session that owns the commands run here (labels its shell tasks).
+    pub owner: String,
     /// Working directory of the Bash tool; persists across calls.
     pub cwd: Arc<Mutex<PathBuf>>,
     pub todos: Arc<Mutex<Vec<Todo>>>,
@@ -80,6 +83,7 @@ impl ToolContext {
         Self {
             cwd: Arc::new(Mutex::new(project.clone())),
             project,
+            owner: String::new(),
             todos: Arc::new(Mutex::new(Vec::new())),
             cancel: CancellationToken::new(),
         }
@@ -108,7 +112,16 @@ impl ToolContext {
     }
 }
 
-pub const READ_ONLY_TOOLS: &[&str] = &["Read", "LS", "Glob", "Grep", "TodoWrite"];
+/// Tools that never need permission (stopping a task only ends what the agent started).
+pub const READ_ONLY_TOOLS: &[&str] = &[
+    "Read",
+    "LS",
+    "Glob",
+    "Grep",
+    "TodoWrite",
+    "TaskOutput",
+    "TaskStop",
+];
 pub const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
 
 pub fn is_read_only(name: &str) -> bool {
@@ -158,12 +171,28 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "Bash",
-            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Do not run interactive programs or long-lived servers.",
+            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Do not run interactive programs. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running and you get a task id to check with TaskOutput.",
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "description":{"type":"string","description":"5-10 word description of what the command does"},
-                "timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 600000)"}
+                "timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 600000)"},
+                "run_in_background":{"type":"boolean","description":"Start the command and return at once (no timeout); read its output later with TaskOutput"}
             },"required":["command"]}),
+        ),
+        tool(
+            "TaskOutput",
+            "Status and output so far of a background task started with Bash run_in_background. Set wait_ms to wait for it to finish first.",
+            json!({"type":"object","properties":{
+                "task_id":{"type":"string"},
+                "wait_ms":{"type":"integer","description":"Wait up to this long for the task to finish (max 600000)"}
+            },"required":["task_id"]}),
+        ),
+        tool(
+            "TaskStop",
+            "Stop a background task.",
+            json!({"type":"object","properties":{
+                "task_id":{"type":"string"}
+            },"required":["task_id"]}),
         ),
         tool(
             "Glob",
@@ -241,6 +270,7 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
             let p = path("path");
             if p.is_empty() { ".".into() } else { p }
         }
+        "TaskOutput" | "TaskStop" => s(args, "task_id").to_string(),
         "TodoWrite" => {
             let n = args
                 .get("todos")
@@ -268,8 +298,10 @@ pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutpu
         "Glob" => search::glob(&args, ctx).await,
         "Grep" => search::grep(&args, ctx).await,
         "TodoWrite" => todo_write(&args, ctx),
+        "TaskOutput" => bash::task_output(&args, ctx).await,
+        "TaskStop" => bash::task_stop(&args, ctx).await,
         other => ToolOutput::err(format!(
-            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, Glob, Grep, LS, TodoWrite"
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, TodoWrite"
         )),
     };
     ToolOutput {

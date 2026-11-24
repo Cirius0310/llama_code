@@ -329,6 +329,58 @@ fn with_file_refs(text: &str, project: &std::path::Path) -> String {
     }
 }
 
+/// Take message `idx` and everything after it out of the conversation.
+pub fn rewind(app: AppState, idx: usize) {
+    if app.run.read().running {
+        return;
+    }
+    let mut session = app.session;
+    {
+        let mut s = session.write();
+        if idx >= s.messages.len() {
+            return;
+        }
+        let removed: Vec<String> = s.messages[idx..]
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().flatten().map(|c| c.id.clone()))
+            .collect();
+        s.messages.truncate(idx);
+        for id in removed {
+            s.tool_results.remove(&id);
+        }
+        // A summary of messages that are still there stays valid.
+        s.compactions.retain(|c| c.at <= idx);
+        s.last_usage = None;
+        if s.messages.is_empty() {
+            // Nothing left: empty sessions aren't kept on disk.
+            let _ = crate::session::Session::delete(&s.id);
+            s.title = "New session".into();
+        } else {
+            let _ = s.save();
+        }
+    }
+    let mut run = app.run;
+    run.write().error = None;
+    let mut app = app;
+    app.refresh_sessions();
+}
+
+/// Replace message `idx` with `text` and continue the conversation from there.
+pub fn edit_and_resend(app: AppState, core: Arc<Core>, idx: usize, text: String) {
+    let images = app
+        .session
+        .read()
+        .messages
+        .get(idx)
+        .map(|m| m.images.clone())
+        .unwrap_or_default();
+    if app.run.read().running || (text.trim().is_empty() && images.is_empty()) {
+        return;
+    }
+    rewind(app, idx);
+    send_message(app, core, Draft { text, images });
+}
+
 pub fn stop(app: AppState) {
     let mut run = app.run;
     let mut w = run.write();

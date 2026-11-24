@@ -38,6 +38,9 @@ pub struct ChatMessage {
     /// Attached images as `data:` URLs (user messages only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// When the message was written (shown in the app; never sent to the model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<chrono::DateTime<chrono::Local>>,
 }
 
 impl ChatMessage {
@@ -46,6 +49,7 @@ impl ChatMessage {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(obj) = v.as_object_mut() {
             obj.remove("images");
+            obj.remove("time");
             if !self.images.is_empty() {
                 let mut parts: Vec<Value> = self
                     .images
@@ -74,6 +78,7 @@ impl ChatMessage {
         Self {
             role: "user".into(),
             content: Some(text.into()),
+            time: Some(chrono::Local::now()),
             ..Default::default()
         }
     }
@@ -82,6 +87,7 @@ impl ChatMessage {
             role: "tool".into(),
             content: Some(text.into()),
             tool_call_id: Some(id.into()),
+            time: Some(chrono::Local::now()),
             ..Default::default()
         }
     }
@@ -218,6 +224,7 @@ impl Accumulator {
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
             tool_call_id: None,
             images: Vec::new(),
+            time: Some(chrono::Local::now()),
         };
         (msg, self.usage, self.finish_reason)
     }
@@ -408,6 +415,7 @@ mod tests {
         assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,AAAA");
         assert_eq!(parts[1]["text"], "what is this?");
         assert!(body["messages"][1].get("images").is_none());
+        assert!(body["messages"][1].get("time").is_none(), "timestamps stay local");
     }
 
     #[test]

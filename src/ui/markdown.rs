@@ -6,7 +6,7 @@ use super::{highlight, localimg};
 
 const COPY_BTN: &str = r#"<button class="copy-btn" title="Copy" onclick="navigator.clipboard.writeText(this.parentElement.querySelector('code').innerText)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg></button>"#;
 
-fn options() -> Options {
+pub fn options() -> Options {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);

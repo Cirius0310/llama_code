@@ -59,6 +59,16 @@ fn path_for(name: &str) -> &'static str {
         "llama" => {
             r#"<path d="M8 21v-6c-2 0-3-1.5-3-3.5V7l1.5-3L8 6h2l1-2 1 3v4h4c2 0 3 1.5 3 3.5V21M13 21v-4M16 21v-4"/>"#
         }
+        "trash" => {
+            r#"<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V7"/>"#
+        }
+        "rewind" => r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>"#,
+        "pencil" => {
+            r#"<path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>"#
+        }
+        "code" => r#"<path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/>"#,
+        "outline" => r#"<path d="M4 6h16M8 12h12M8 18h12"/>"#,
+        "tasks" => r#"<path d="M12 2.5 21.5 12 12 21.5 2.5 12Z"/><path d="M12 8v4l2 2"/>"#,
         _ => r#"<circle cx="12" cy="12" r="8"/>"#,
     }
 }

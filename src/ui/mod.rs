@@ -116,7 +116,11 @@ fn App() -> Element {
             sidebar_open: Signal::new(true),
             queue: Signal::new(Vec::new()),
             diff_focus: Signal::new(None),
-            terminal: Signal::new(Vec::new()),
+            terminal: Signal::new(Default::default()),
+            tasks_rev: Signal::new(0),
+            tasks_open: Signal::new(false),
+            task_focus: Signal::new(None),
+            clock: Signal::new(0),
             tick: Signal::new(0),
             menu: Signal::new(None),
             settings: Signal::new(None),
@@ -165,6 +169,26 @@ fn App() -> Element {
             if app.run.peek().running {
                 *app.tick.write() += 1;
             }
+        }
+    });
+
+    // Shell tasks changed (debounced), and once a second while one runs.
+    use_future(move || async move {
+        let reg = crate::tools::tasks::registry();
+        let mut rx = reg.subscribe();
+        loop {
+            tokio::select! {
+                r = rx.changed() => if r.is_err() { break },
+                _ = tokio::time::sleep(Duration::from_secs(1)), if reg.any_running() => {}
+            }
+            *app.tasks_rev.write() += 1;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    });
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            *app.clock.write() += 1;
         }
     });
 

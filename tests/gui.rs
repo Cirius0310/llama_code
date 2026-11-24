@@ -747,15 +747,64 @@ fn terminal_pane_runs_commands() {
         20,
     );
 
-    // Long-running command can be interrupted.
-    h.type_text("sleep 60");
+    // Output shows while a command runs; the stop button interrupts it.
+    h.type_text("echo live-line; sleep 60");
     h.key("Return");
     h.wait_js("running", "!!document.querySelector('.term-running')", 10);
+    h.wait_js(
+        "live output",
+        "[...document.querySelectorAll('.term-out')].some(e => e.textContent.includes('live-line'))",
+        10,
+    );
+    h.screenshot("running");
     h.click(".pane-actions .tb-btn[title=Interrupt]");
     h.wait_js(
         "interrupted",
-        "!document.querySelector('.term-running') && document.body.textContent.includes('interrupted')",
+        "!document.querySelector('.term-running') && document.body.textContent.includes('stopped by the user')",
         15,
+    );
+    // Ctrl+C stops a command too.
+    h.type_text("sleep 61");
+    h.key("Return");
+    h.wait_js("running again", "!!document.querySelector('.term-running')", 10);
+    sleep(Duration::from_millis(400));
+    h.key("ctrl+c");
+    h.wait_js("ctrl+c stopped it", "!document.querySelector('.term-running')", 15);
+
+    // Up arrow recalls earlier commands.
+    h.click(".term-input");
+    h.key("Up");
+    h.key("Up");
+    h.wait_js(
+        "history recall",
+        "document.querySelector('.term-input').value === 'echo live-line; sleep 60'",
+        5,
+    );
+    h.key("ctrl+a");
+    h.key("BackSpace");
+
+    // The prompt reads like a shell's.
+    assert!(h.js_bool(
+        "document.querySelector('.term-input-row .t-path')?.textContent.endsWith('/project/subdir')"
+    ));
+    h.screenshot("prompt");
+
+    // A second tab has its own directory; closing it goes back to the first.
+    h.click(".tb-btn[title='New terminal']");
+    h.wait_js("second tab", "document.querySelectorAll('.term-tab').length === 2 && document.querySelectorAll('.term-entry').length === 0", 5);
+    h.click(".term-input");
+    h.type_text("pwd");
+    h.key("Return");
+    h.wait_js(
+        "fresh tab starts in the project",
+        "[...document.querySelectorAll('.term-out')].some(e => e.textContent.trim().endsWith('/project'))",
+        20,
+    );
+    h.click(".term-tab.active .term-tab-x");
+    h.wait_js(
+        "back to first tab",
+        "document.querySelectorAll('.term-tab').length === 1 && document.querySelector('.term-tab .term-cwd').textContent === 'subdir'",
+        5,
     );
 
     h.type_text("clear");
@@ -765,6 +814,24 @@ fn terminal_pane_runs_commands() {
         "document.querySelectorAll('.term-entry').length === 0",
         10,
     );
+
+    // Quitting the app stops commands that are still running.
+    h.type_text("sleep 345");
+    h.key("Return");
+    h.wait_js("sleeping", "!!document.querySelector('.term-running')", 10);
+    let sleeping = || {
+        Command::new("pgrep")
+            .args(["-f", "^sleep 345$"])
+            .output()
+            .map(|o| !o.stdout.is_empty())
+            .unwrap_or(false)
+    };
+    assert!(sleeping(), "command should be running");
+    let mut h = h;
+    h.click(".win-btn.close");
+    assert!(h.app_exited(15), "close button did not quit the app");
+    sleep(Duration::from_millis(500));
+    assert!(!sleeping(), "running command left behind after quitting");
 }
 
 #[test]
@@ -849,6 +916,45 @@ fn navigation_pages_panes_and_menus() {
     );
     h.click_text(".tree-row", "calc.py");
     h.wait_js("file viewer", "!!document.querySelector('.code-frame') && document.querySelector('.code-frame').textContent.includes('def add')", 10);
+    assert!(h.js_bool("document.querySelector('.file-tab.active')?.textContent.includes('calc.py')"));
+    assert!(h.js_bool("document.querySelector('.tree-row.selected')?.textContent.includes('calc.py')"));
+    // Markdown renders, with an outline; a second file opens in its own tab.
+    std::fs::create_dir_all(h.project.join("docs")).unwrap();
+    std::fs::write(
+        h.project.join("docs/GUIDE.md"),
+        format!("# Guide\n\nIntro.\n\n## Setup\n\n{0}\n\n## Usage\n\nRun `calc`.\n\n{0}\n", "Words. ".repeat(400)),
+    )
+    .unwrap();
+    h.click("#files-filter");
+    h.type_text("guide");
+    h.wait_js("filter result", "[...document.querySelectorAll('.tree-row.hit')].length === 1", 10);
+    h.click(".tree-row.hit");
+    h.wait_js("markdown preview", "document.querySelector('.file-md h1')?.textContent === 'Guide'", 10);
+    assert!(h.js_bool("document.querySelectorAll('.file-tab').length === 2"));
+    assert!(h.js_bool("document.querySelectorAll('.outline-dash').length === 3"));
+    h.screenshot("markdown");
+    let p = h.point(".outline", None, 0.5, 0.2);
+    h.move_to(p);
+    h.wait_js("outline list", "getComputedStyle(document.querySelector('.outline-list')).display !== 'none'", 5);
+    h.click_text(".outline-item", "Usage");
+    h.wait_js(
+        "scrolled to heading",
+        "(() => { const h = [...document.querySelectorAll('.file-md h2')].find(e => e.textContent === 'Usage'); const c = document.querySelector('.file-content').getBoundingClientRect(); const r = h.getBoundingClientRect(); return r.top >= c.top - 4 && r.top < c.top + 120; })()",
+        5,
+    );
+    h.click(".tb-btn[title='Show source']");
+    h.wait_js("markdown source", "document.querySelector('.code-frame')?.textContent.includes('## Setup')", 5);
+    // "?" searches file contents.
+    h.js("const i = document.getElementById('files-filter'); i.focus(); i.select(); return true;");
+    h.type_text("?a + b");
+    h.wait_js("content search", "[...document.querySelectorAll('.tree-row.hit')].some(r => r.textContent.includes('calc.py'))", 10);
+    h.key("Escape");
+    h.wait_js("tree back", "!document.querySelector('.tree-row.hit') && [...document.querySelectorAll('.tree-row')].some(r => r.textContent.includes('docs'))", 5);
+    // Closing tabs goes back to the tree alone.
+    h.click(".file-tab.active .file-tab-x");
+    h.wait_js("one tab left", "document.querySelectorAll('.file-tab').length === 1", 5);
+    h.click(".file-tab.active .file-tab-x");
+    h.wait_js("tree only", "!document.querySelector('.file-tab') && !!document.querySelector('#files-filter')", 5);
     h.click(".pane-actions .tb-btn[title=Close]");
     h.wait_js("pane closed", "!document.querySelector('.pane')", 5);
 
@@ -1373,6 +1479,159 @@ fn image_paste_and_vision_answer() {
     h.key("Escape");
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
     h.screenshot("done");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn background_tasks_panel_and_stop() {
+    let Some(h) = Harness::start(
+        "bgtasks",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    h.click(".tb-btn[title='Session details']");
+    h.wait_js("info pane", "!!document.querySelector('.info-pane')", 10);
+    assert!(h.js_bool("document.body.textContent.includes('Commands the agent runs appear here.')"));
+
+    h.send_prompt(
+        "Use the Bash tool twice. First run `echo quick-check` normally with the description \
+         \"Quick check\". Then run `for i in $(seq 1 600); do echo tick-$i; sleep 1; done` with \
+         run_in_background set to true and the description \"Ticking counter\". Then reply \
+         with just the word started. Do not check on the task.",
+    );
+    h.wait_idle(400);
+    // The running task is listed with its time and a stop button; the finished one is counted.
+    h.wait_js(
+        "running task listed",
+        "[...document.querySelectorAll('.task-row')].some(r => r.textContent.includes('Ticking counter'))",
+        10,
+    );
+    h.wait_js(
+        "finished count",
+        "[...document.querySelectorAll('.info-row')].some(r => /\\d+ finished/.test(r.textContent))",
+        10,
+    );
+    // The transcript step links to the task.
+    h.js("document.querySelectorAll('.tool-group > .muted-line').forEach(b => { if (!b.parentElement.querySelector('.tg-panel')) b.click(); }); return true;");
+    h.wait_js("background note", "[...document.querySelectorAll('.bg-note')].some(b => b.textContent.includes('Running in the background'))", 10);
+    h.screenshot("info");
+
+    // Clicking the task opens the panel on it, with live output.
+    h.click_text(".task-row", "Ticking counter");
+    h.wait_js("tasks panel", "!!document.querySelector('.tasks-pane') && !!document.querySelector('.info-pane')", 5);
+    h.wait_js(
+        "live output",
+        "[...document.querySelectorAll('.task-out')].some(o => o.textContent.includes('tick-2'))",
+        20,
+    );
+    let shown = h.js("return [...document.querySelectorAll('.task-out')].map(o => o.textContent).join('|');");
+    sleep(Duration::from_secs(3));
+    let later = h.js("return [...document.querySelectorAll('.task-out')].map(o => o.textContent).join('|');");
+    assert_ne!(shown, later, "output keeps arriving");
+    assert!(h.js_bool("document.querySelector('.tasks-sec')?.textContent.includes('Running 1')"));
+    h.screenshot("panel");
+
+    // The square button stops it.
+    h.click(".task-card .stop-sq");
+    h.wait_js(
+        "stopped",
+        "!document.querySelector('.task-row') && [...document.querySelectorAll('.task-card.stopped')].some(c => c.textContent.includes('Ticking counter'))",
+        10,
+    );
+    h.wait_js("no running section", "![...document.querySelectorAll('.tasks-sec')].some(s => s.textContent.includes('Running'))", 5);
+    assert!(h.js_bool("[...document.querySelectorAll('.task-card')].some(c => c.textContent.includes('Quick check'))"));
+    h.screenshot("stopped");
+
+    // Clear finished empties the list; the More menu reopens the panel.
+    h.click(".tasks-pane .tb-btn[title='Clear finished']");
+    h.wait_js("cleared", "document.querySelectorAll('.task-card').length === 0", 5);
+    h.click(".tasks-pane .tb-btn[title=Close]");
+    h.wait_js("panel closed", "!document.querySelector('.tasks-pane')", 5);
+    h.click(".tb-btn[title=More]");
+    h.click_text(".menu-item", "Background tasks");
+    h.wait_js("panel reopened", "!!document.querySelector('.tasks-pane .pane-empty')", 5);
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn message_actions_copy_edit_rewind() {
+    let Some(h) = Harness::start(
+        "msgactions",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    h.send_prompt("Reply with only the word apple, in lowercase. No tools.");
+    h.wait_idle(300);
+    h.wait_js("reply", "document.querySelector('.md')?.textContent.toLowerCase().includes('apple')", 10);
+
+    // Hovering the message shows when it was sent and its actions.
+    let hidden = "getComputedStyle(document.querySelector('.user-row .msg-actions')).opacity === '0'";
+    assert!(h.js_bool(hidden), "actions hidden until hover");
+    h.move_to(h.point(".user-bubble", None, 0.5, 0.5));
+    h.wait_js("actions on hover", "getComputedStyle(document.querySelector('.user-row .msg-actions')).opacity === '1'", 5);
+    assert!(h.js_bool("document.querySelector('.user-row .msg-time')?.firstChild.textContent === 'just now'"));
+    for label in ["Rewind to here", "Edit", "Copy"] {
+        assert!(
+            h.js_bool(&format!("!!document.querySelector('.user-row .msg-btn[aria-label=\"{label}\"]')")),
+            "{label} button"
+        );
+    }
+    // Tooltip explains the button.
+    h.move_to(h.point(".user-row .msg-btn[aria-label='Edit']", None, 0.5, 0.5));
+    h.wait_js(
+        "edit tooltip",
+        "getComputedStyle(document.querySelector('.user-row .msg-btn[aria-label=\"Edit\"] .tip')).opacity === '1'",
+        5,
+    );
+    h.screenshot("user-hover");
+    h.click(".user-row .msg-btn[aria-label='Copy']");
+    h.wait_js("copied", "!!document.querySelector('.user-row .msg-btn[aria-label=\"Copied\"]')", 5);
+
+    // The reply shows copy and time on hover.
+    h.move_to(h.point(".md", None, 0.5, 0.5));
+    h.wait_js("reply actions", "getComputedStyle(document.querySelector('.msg-actions.reply')).opacity === '1'", 5);
+    assert!(h.js_bool("!!document.querySelector('.msg-actions.reply .msg-btn[aria-label=\"Copy\"]') && !!document.querySelector('.msg-actions.reply .msg-time')"));
+    h.screenshot("reply-hover");
+
+    // Edit: the message is replaced and the conversation restarts from it.
+    h.move_to(h.point(".user-bubble", None, 0.5, 0.5));
+    h.click(".user-row .msg-btn[aria-label='Edit']");
+    h.wait_js("editing", "document.activeElement?.classList.contains('user-edit-input')", 5);
+    h.key("ctrl+a");
+    h.type_text("Reply with only the word banana, in lowercase. No tools.");
+    h.screenshot("editing");
+    h.click_text(".user-edit-bar .btn", "Save");
+    h.wait_js("resent", "!!document.querySelector('.cmp-icon.stop')", 30);
+    h.wait_idle(300);
+    assert!(h.js_bool("document.querySelectorAll('.user-bubble').length === 1"));
+    assert!(h.js_bool("document.querySelector('.user-bubble').textContent.includes('banana')"));
+    h.wait_js("new reply", "document.querySelector('.md')?.textContent.toLowerCase().includes('banana')", 10);
+    assert!(
+        h.js_bool("!document.querySelector('.transcript').textContent.includes('apple')"),
+        "old turn gone"
+    );
+
+    // Rewind takes the message and the reply out; the session file agrees.
+    h.move_to(h.point(".user-bubble", None, 0.5, 0.5));
+    h.click(".user-row .msg-btn[aria-label='Rewind to here']");
+    h.wait_js("rewound", "!document.querySelector('.user-bubble') && !document.querySelector('.md')", 5);
+    // Nothing is left, so the session is no longer kept.
+    let saved = std::fs::read_dir(&h.sessions).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(saved, 0, "emptied session removed from disk");
     let mut h = h;
     h.kill_app_and_check_server_exits();
 }

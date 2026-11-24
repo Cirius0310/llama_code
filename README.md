@@ -13,6 +13,20 @@ set of coding tools to work on a project folder — all on your machine.
   (highlighted `$ command` blocks, line-numbered diffs, copy buttons), permission prompts,
   message queue while the agent works, model / permission / context controls under the input,
   and right-hand panes for session details, changes (git diff), a terminal and a file browser.
+  - Hovering a message shows when it was sent ("5 minutes ago", full date on hover) with
+    **Copy**, **Edit** (saving resends it and restarts the conversation from there) and
+    **Rewind to here** (takes it and everything after it out); replies show Copy and the time.
+  - **Session details**: environment, context use, the files the agent changed, the working
+    tree's `+added −removed`, and **background tasks**: running commands with their time and a
+    ■ stop button, plus a count of finished and failed ones.
+  - **Background tasks panel** (click a task, or ⋯ › Background tasks): every command the
+    agent ran in the session, running ones first, each expandable to its command and live
+    output; stop running ones, clear finished ones.
+  - **Terminal**: tabs (＋ for another shell, each with its own directory), a shell-style
+    `user@host:path$` prompt, live output, Up/Down history, Ctrl+C to stop, Ctrl+L to clear.
+  - **Files**: open files in tabs next to the project tree; Markdown is rendered with an
+    outline (toggle to source), other files are highlighted. The filter box narrows the tree
+    by name, or searches file contents when it starts with `?`.
 - **llama.cpp auto-build**: on launch it compares the installed build with `master`
   (`git ls-remote`) and offers to build the update. Builds use CUDA (GPU arch detected via
   `nvidia-smi`), Vulkan or CPU, install to `builds/<commit>/`, and keep the previous build
@@ -21,8 +35,9 @@ set of coding tools to work on a project folder — all on your machine.
   hint, resumable downloads (split GGUFs supported), and discovery of GGUFs already in the
   Hugging Face / llama.cpp caches.
 - **Agent harness**: OpenAI-style tool calling via `llama-server --jinja` with tools
-  `Read`, `Write`, `Edit`, `Bash` (persistent cwd, timeouts), `Glob`, `Grep`, `LS`,
-  `TodoWrite`. Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`.
+  `Read`, `Write`, `Edit`, `Bash` (persistent cwd, timeouts, `run_in_background` for servers
+  and long jobs), `TaskOutput` / `TaskStop` (check on or stop a background command), `Glob`,
+  `Grep`, `LS`, `TodoWrite`. Background commands are stopped when the app quits. Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`.
 - **Context compaction**: above 60% of the context window old tool outputs are shortened;
   above 80% (or if the server reports the context is full) older turns are summarized by the
   model and replaced in the prompt, keeping the latest turns verbatim. The full history stays

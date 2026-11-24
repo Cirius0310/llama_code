@@ -22,6 +22,7 @@ pub fn TitleBar() -> Element {
     let sidebar_open = *app.sidebar_open.read();
     let view = *app.view.read();
     let pane = *app.pane.read();
+    let tasks_open = *app.tasks_open.read();
     let title = match view {
         View::Chat => app.session.read().title.clone(),
         View::Models => "Models".to_string(),
@@ -144,8 +145,9 @@ pub fn TitleBar() -> Element {
                     MenuItem { label: "Terminal", checked: pane == Some(Pane::Terminal), onclick: move |_| app.toggle_pane(Pane::Terminal) }
                     MenuItem { label: "Changes", checked: pane == Some(Pane::Diff), onclick: move |_| app.toggle_pane(Pane::Diff) }
                     MenuItem { label: "Files", checked: pane == Some(Pane::Files), onclick: move |_| app.toggle_pane(Pane::Files) }
+                    MenuItem { label: "Background tasks", checked: tasks_open, onclick: move |_| { let o = *app.tasks_open.peek(); if o { app.tasks_open.set(false) } else { app.open_tasks(None) } } }
                     MenuSeparator {}
-                    MenuItem { label: "Close pane", onclick: move |_| app.pane.set(None) }
+                    MenuItem { label: "Close pane", onclick: move |_| { app.pane.set(None); app.tasks_open.set(false); } }
                 }
                 div { class: "win-controls",
                     button { class: "win-btn", title: "Minimize", onclick: move |_| w_min.window.set_minimized(true), Icon { name: "minimize", size: 17 } }
