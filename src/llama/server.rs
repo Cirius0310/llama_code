@@ -81,9 +81,13 @@ impl Server {
             .arg(&spec.model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .args(["-c", &spec.ctx_size.to_string()])
-            .args(["-ngl", &spec.n_gpu_layers.to_string()])
             .arg("--jinja")
             .args(["--alias", &model_alias(&spec.model)]);
+        // A negative value leaves -ngl unset so llama.cpp fits the model to free VRAM
+        // itself (--fit), offloading MoE experts / layers to the CPU as needed.
+        if spec.n_gpu_layers >= 0 {
+            cmd.args(["-ngl", &spec.n_gpu_layers.to_string()]);
+        }
         cmd.args(spec.extra_args.split_whitespace());
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())

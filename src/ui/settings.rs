@@ -106,7 +106,7 @@ fn ServerSection() -> Element {
                     input { class: "input", r#type: "number", value: "{cfg.ctx_size}",
                         onchange: move |e| { if let Ok(v) = e.value().parse() { config.write().ctx_size = v; saved.set(false); } } }
                 }
-                label { "GPU layers (-ngl)"
+                label { "GPU layers (-ngl, -1 = auto-fit to VRAM)"
                     input { class: "input", r#type: "number", value: "{cfg.n_gpu_layers}",
                         onchange: move |e| { if let Ok(v) = e.value().parse() { config.write().n_gpu_layers = v; saved.set(false); } } }
                 }

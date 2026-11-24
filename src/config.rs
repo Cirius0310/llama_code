@@ -43,7 +43,7 @@ pub struct Config {
     pub model_path: Option<PathBuf>,
     /// Context size passed as `-c`.
     pub ctx_size: u32,
-    /// GPU layers passed as `-ngl`.
+    /// GPU layers passed as `-ngl`; negative = let llama.cpp fit the model to VRAM.
     pub n_gpu_layers: i32,
     /// Extra raw arguments appended to the llama-server command line.
     pub extra_args: String,
@@ -62,7 +62,7 @@ impl Default for Config {
         Self {
             model_path: None,
             ctx_size: 32768,
-            n_gpu_layers: 99,
+            n_gpu_layers: -1,
             extra_args: String::new(),
             temperature: None,
             permission_mode: PermissionMode::Ask,

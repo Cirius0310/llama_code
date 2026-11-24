@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use futures::StreamExt;
+use std::io::Write as _;
+
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -59,21 +61,237 @@ pub async fn download_variant(
     first.ok_or_else(|| anyhow::anyhow!("variant has no files"))
 }
 
-/// Download `url` to `dest`, resuming from `dest.part` if present.
+/// Size of each ranged request in a parallel download.
+const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
+/// Parallel connections per file (Hugging Face's CDN limits per-connection speed).
+const CONNECTIONS: usize = 8;
+
+/// Download `url` to `dest`, resuming from `dest.part` if present. Large files are
+/// fetched as 64 MiB ranges over several connections.
 pub async fn download_file(
+    url: &str,
+    dest: &Path,
+    expected: u64,
+    cancel: &CancellationToken,
+    on_progress: impl FnMut(u64),
+) -> Result<()> {
+    if let Ok(meta) = tokio::fs::metadata(dest).await
+        && (expected == 0 || meta.len() == expected)
+    {
+        let mut on_progress = on_progress;
+        on_progress(meta.len());
+        return Ok(());
+    }
+    if expected >= 2 * CHUNK_SIZE && supports_ranges(url).await {
+        download_parallel(
+            url,
+            dest,
+            expected,
+            cancel,
+            on_progress,
+            CHUNK_SIZE,
+            CONNECTIONS,
+        )
+        .await
+    } else {
+        download_single(url, dest, expected, cancel, on_progress).await
+    }
+}
+
+async fn supports_ranges(url: &str) -> bool {
+    match hf::authed_get(url)
+        .header("Range", "bytes=0-0")
+        .send()
+        .await
+    {
+        Ok(r) => r.status().as_u16() == 206,
+        Err(_) => false,
+    }
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+fn chunks_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".part.chunks");
+    dest.with_file_name(name)
+}
+
+/// Chunked download over `workers` connections. Finished chunk indices are appended
+/// to `<file>.part.chunks`, so an interrupted download resumes where it stopped
+/// (a `.part` left by a single-stream download counts as a finished prefix).
+async fn download_parallel(
+    url: &str,
+    dest: &Path,
+    expected: u64,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(u64),
+    chunk: u64,
+    workers: usize,
+) -> Result<()> {
+    use std::collections::{HashSet, VecDeque};
+    use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let part = part_path(dest);
+    let state = chunks_path(dest);
+    let n_chunks = expected.div_ceil(chunk) as usize;
+    let chunk_len = move |i: usize| chunk.min(expected - i as u64 * chunk);
+
+    let mut done: HashSet<usize> = HashSet::new();
+    match std::fs::read_to_string(&state) {
+        Ok(text) => done.extend(
+            text.lines()
+                .filter_map(|l| l.trim().parse::<usize>().ok())
+                .filter(|&i| i < n_chunks),
+        ),
+        Err(_) => {
+            // Sequential .part from an older single-connection download.
+            let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            done.extend((0..n_chunks).filter(|&i| (i as u64 + 1) * chunk <= have.min(expected)));
+            if have == expected {
+                done.insert(n_chunks - 1);
+            }
+            let list: String = done.iter().map(|i| format!("{i}\n")).collect();
+            std::fs::write(&state, list)?;
+        }
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&part)?;
+    file.set_len(expected)?;
+    let file = Arc::new(file);
+    let state_file = Arc::new(std::sync::Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&state)?,
+    ));
+    let downloaded = Arc::new(AtomicU64::new(done.iter().map(|&i| chunk_len(i)).sum()));
+    let queue: Arc<std::sync::Mutex<VecDeque<usize>>> = Arc::new(std::sync::Mutex::new(
+        (0..n_chunks).filter(|i| !done.contains(i)).collect(),
+    ));
+    let stop = cancel.child_token();
+
+    let mut tasks = Vec::new();
+    for _ in 0..workers.min(queue.lock().unwrap().len().max(1)) {
+        let (url, file, state_file, downloaded, queue, stop) = (
+            url.to_string(),
+            file.clone(),
+            state_file.clone(),
+            downloaded.clone(),
+            queue.clone(),
+            stop.clone(),
+        );
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let Some(i) = queue.lock().unwrap().pop_front() else { return Ok(()) };
+                let start = i as u64 * chunk;
+                let end = start + chunk_len(i) - 1;
+                let mut attempt = 0;
+                loop {
+                    let mut got = 0u64;
+                    let res: Result<()> = async {
+                        let resp = tokio::select! {
+                            r = hf::authed_get(&url).header("Range", format!("bytes={start}-{end}")).send() => r?,
+                            _ = stop.cancelled() => bail!("cancelled"),
+                        };
+                        if resp.status().as_u16() != 206 {
+                            bail!("HTTP {} for range {start}-{end}", resp.status());
+                        }
+                        let mut stream = resp.bytes_stream();
+                        loop {
+                            let next = tokio::select! {
+                                n = stream.next() => n,
+                                _ = stop.cancelled() => bail!("cancelled"),
+                            };
+                            let Some(bytes) = next else { break };
+                            let bytes = bytes?;
+                            if got + bytes.len() as u64 > end - start + 1 {
+                                bail!("server sent more data than requested");
+                            }
+                            file.write_all_at(&bytes, start + got)?;
+                            got += bytes.len() as u64;
+                            downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        }
+                        if got != end - start + 1 {
+                            bail!("range {start}-{end} ended early ({got} bytes)");
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    match res {
+                        Ok(()) => {
+                            writeln!(state_file.lock().unwrap(), "{i}")?;
+                            break;
+                        }
+                        Err(e) => {
+                            downloaded.fetch_sub(got, Ordering::Relaxed);
+                            attempt += 1;
+                            if stop.is_cancelled() || attempt >= 4 {
+                                stop.cancel();
+                                return Err(e);
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut join = futures::future::join_all(tasks);
+    let results = loop {
+        tokio::select! {
+            r = &mut join => break r,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                on_progress(downloaded.load(Ordering::Relaxed));
+            }
+        }
+    };
+    let mut first_err = None;
+    for r in results {
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                first_err.get_or_insert(e);
+            }
+            Err(e) => {
+                first_err.get_or_insert(anyhow::anyhow!("download task failed: {e}"));
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        if cancel.is_cancelled() {
+            bail!("cancelled");
+        }
+        return Err(e.context("download interrupted (will resume on retry)"));
+    }
+    file.sync_all()?;
+    drop(file);
+    tokio::fs::rename(&part, dest).await?;
+    let _ = tokio::fs::remove_file(&state).await;
+    on_progress(expected);
+    Ok(())
+}
+
+/// Single-connection download with Range resume.
+async fn download_single(
     url: &str,
     dest: &Path,
     expected: u64,
     cancel: &CancellationToken,
     mut on_progress: impl FnMut(u64),
 ) -> Result<()> {
-    if let Ok(meta) = tokio::fs::metadata(dest).await
-        && (expected == 0 || meta.len() == expected)
-    {
-        on_progress(meta.len());
-        return Ok(());
-    }
-    let part = dest.with_extension("gguf.part");
+    let part = part_path(dest);
     let mut have = tokio::fs::metadata(&part)
         .await
         .map(|m| m.len())
@@ -246,6 +464,122 @@ mod tests {
         assert!(!is_loadable_gguf(Path::new("a/m-00002-of-00003.gguf")));
         assert!(!is_loadable_gguf(Path::new("a/mmproj-F16.gguf")));
         assert!(!is_loadable_gguf(Path::new("a/m.gguf.part")));
+    }
+
+    /// Minimal HTTP server with Range support serving `data`.
+    async fn range_server(data: std::sync::Arc<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let data = data.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let range = req.lines().find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(String::from)
+                    });
+                    let (status, body) = match range {
+                        Some(r) => {
+                            let (a, b) = r.trim().split_once('-').unwrap();
+                            let a: usize = a.parse().unwrap();
+                            let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                            ("206 Partial Content", data[a..=b].to_vec())
+                        }
+                        None => ("200 OK", data.to_vec()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://{addr}/model.gguf")
+    }
+
+    fn sample(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn parallel_download_is_byte_exact() {
+        let data = std::sync::Arc::new(sample(1_000_003));
+        let url = range_server(data.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        let mut last = 0;
+        download_parallel(
+            &url,
+            &dest,
+            data.len() as u64,
+            &CancellationToken::new(),
+            |n| last = n,
+            65_536,
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        assert_eq!(last, data.len() as u64);
+        assert!(!part_path(&dest).exists() && !chunks_path(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn parallel_download_resumes_from_prefix_and_state() {
+        let data = std::sync::Arc::new(sample(700_000));
+        let url = range_server(data.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        // A .part from a single-connection download: first 300_000 bytes valid.
+        let dest = dir.path().join("a.gguf");
+        std::fs::write(part_path(&dest), &data[..300_000]).unwrap();
+        download_parallel(
+            &url,
+            &dest,
+            data.len() as u64,
+            &CancellationToken::new(),
+            |_| {},
+            65_536,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+
+        // A chunk-state file: chunks 0 and 2 are done (their bytes already in .part).
+        let dest = dir.path().join("b.gguf");
+        let mut partial = vec![0u8; data.len()];
+        partial[..65_536].copy_from_slice(&data[..65_536]);
+        partial[131_072..196_608].copy_from_slice(&data[131_072..196_608]);
+        std::fs::write(part_path(&dest), &partial).unwrap();
+        std::fs::write(chunks_path(&dest), "0\n2\n").unwrap();
+        let mut first = None;
+        download_parallel(
+            &url,
+            &dest,
+            data.len() as u64,
+            &CancellationToken::new(),
+            |n| {
+                first.get_or_insert(n);
+            },
+            65_536,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        assert!(
+            first.unwrap() >= 131_072,
+            "progress starts from completed chunks"
+        );
     }
 
     #[test]
