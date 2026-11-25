@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::config::write_atomic;
+
 /// Name used for the installed binary, icon, desktop file and window class.
 pub const APP_ID: &str = "llama-code";
 
@@ -47,14 +49,12 @@ impl Targets {
         let hicolor = self.data_dir.join("icons/hicolor");
         let mut v: Vec<(PathBuf, &'static [u8])> = ICON_PNGS
             .iter()
-            .map(|(s, bytes)| {
-                (
-                    hicolor.join(format!("{s}x{s}/apps/{APP_ID}.png")),
-                    *bytes,
-                )
-            })
+            .map(|(s, bytes)| (hicolor.join(format!("{s}x{s}/apps/{APP_ID}.png")), *bytes))
             .collect();
-        v.push((hicolor.join(format!("scalable/apps/{APP_ID}.svg")), ICON_SVG));
+        v.push((
+            hicolor.join(format!("scalable/apps/{APP_ID}.svg")),
+            ICON_SVG,
+        ));
         v
     }
 }
@@ -76,15 +76,6 @@ StartupWMClass={APP_ID}
 ",
         binary.display()
     )
-}
-
-/// Write `bytes` to `path` via a temporary file, so a running binary can be replaced.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension("tmp-install");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
 }
 
 /// Copy `exe` and write the icon and launcher. Returns the files written.
@@ -130,7 +121,10 @@ fn refresh_caches(t: &Targets) {
     let apps = t.data_dir.join("applications");
     let icons = t.data_dir.join("icons/hicolor");
     quiet("update-desktop-database", &[&apps.to_string_lossy()]);
-    quiet("gtk-update-icon-cache", &["-f", "-t", &icons.to_string_lossy()]);
+    quiet(
+        "gtk-update-icon-cache",
+        &["-f", "-t", &icons.to_string_lossy()],
+    );
     quiet("kbuildsycoca6", &["--noincremental"]);
     quiet("kbuildsycoca5", &["--noincremental"]);
 }
@@ -144,8 +138,8 @@ pub fn install() -> Result<()> {
     for p in &written {
         println!("  {}", p.display());
     }
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d == t.bin_dir));
+    let on_path =
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == t.bin_dir));
     if !on_path {
         println!(
             "Note: {} is not on your PATH; the menu launcher works anyway.",

@@ -45,40 +45,46 @@ fn mode_hint(m: PermissionMode) -> &'static str {
 
 /// JS that forwards pasted or dropped image files to Rust as data URLs.
 const IMAGE_INPUT_JS: &str = r#"
-const send = (file) => {
-    if (!file || !file.type || !file.type.startsWith('image/')) return false;
-    const r = new FileReader();
-    r.onload = () => dioxus.send(r.result);
-    r.readAsDataURL(file);
-    return true;
-};
-const handleFiles = (files, e) => {
-    let any = false;
-    for (const f of files) { if (send(f)) any = true; }
-    if (any) e.preventDefault();
-};
-document.addEventListener('paste', (e) => {
-    if (!e.target.closest || !e.target.closest('.composer')) return;
-    handleFiles(e.clipboardData ? e.clipboardData.files : [], e);
-}, true);
-document.addEventListener('dragover', (e) => {
-    if (e.target.closest && e.target.closest('.composer-wrap')) { e.preventDefault(); document.querySelector('.composer')?.classList.add('dropping'); }
-}, true);
-document.addEventListener('dragleave', () => document.querySelector('.composer')?.classList.remove('dropping'), true);
-document.addEventListener('drop', (e) => {
-    document.querySelector('.composer')?.classList.remove('dropping');
-    if (!e.target.closest || !e.target.closest('.composer-wrap')) return;
-    handleFiles(e.dataTransfer ? e.dataTransfer.files : [], e);
-}, true);
-// Grow the input with its content, wrapped lines included (up to the CSS max-height).
-const fit = () => {
-    const t = document.getElementById('cmp-input');
-    if (!t) return;
-    t.style.height = 'auto';
-    t.style.height = t.scrollHeight + 'px';
-};
-document.addEventListener('input', (e) => { if (e.target.id === 'cmp-input') fit(); }, true);
-new ResizeObserver(fit).observe(document.body);
+// The composer is mounted again after visiting other pages: install the page
+// listeners once, and point them at the newest composer's channel.
+window.__lcSendImage = (url) => dioxus.send(url);
+if (!window.__lcComposerInstalled) {
+  window.__lcComposerInstalled = true;
+  const send = (file) => {
+      if (!file || !file.type || !file.type.startsWith('image/')) return false;
+      const r = new FileReader();
+      r.onload = () => window.__lcSendImage(r.result);
+      r.readAsDataURL(file);
+      return true;
+  };
+  const handleFiles = (files, e) => {
+      let any = false;
+      for (const f of files) { if (send(f)) any = true; }
+      if (any) e.preventDefault();
+  };
+  document.addEventListener('paste', (e) => {
+      if (!e.target.closest || !e.target.closest('.composer')) return;
+      handleFiles(e.clipboardData ? e.clipboardData.files : [], e);
+  }, true);
+  document.addEventListener('dragover', (e) => {
+      if (e.target.closest && e.target.closest('.composer-wrap')) { e.preventDefault(); document.querySelector('.composer')?.classList.add('dropping'); }
+  }, true);
+  document.addEventListener('dragleave', () => document.querySelector('.composer')?.classList.remove('dropping'), true);
+  document.addEventListener('drop', (e) => {
+      document.querySelector('.composer')?.classList.remove('dropping');
+      if (!e.target.closest || !e.target.closest('.composer-wrap')) return;
+      handleFiles(e.dataTransfer ? e.dataTransfer.files : [], e);
+  }, true);
+  // Grow the input with its content, wrapped lines included (up to the CSS max-height).
+  const fit = () => {
+      const t = document.getElementById('cmp-input');
+      if (!t) return;
+      t.style.height = 'auto';
+      t.style.height = t.scrollHeight + 'px';
+  };
+  document.addEventListener('input', (e) => { if (e.target.id === 'cmp-input') fit(); }, true);
+  new ResizeObserver(fit).observe(document.body);
+}
 await new Promise(() => {});
 "#;
 
@@ -91,7 +97,7 @@ pub fn Composer() -> Element {
     let core = use_core();
     let mut text = use_signal(String::new);
     let mut images = use_signal(Vec::<String>::new);
-    let running = app.run.read().running;
+    let running = (app.running)();
     let queue = app.queue.read().clone();
     let core_a = core.clone();
     let core_b = core.clone();
@@ -310,9 +316,13 @@ pub fn effort_label(level: &str) -> String {
 fn ModelMenu() -> Element {
     let app = use_app();
     let rev = app.models_rev;
-    let models = use_memo(move || {
+    let models = use_resource(move || {
         let _ = rev.read();
-        download::local_models()
+        async move {
+            tokio::task::spawn_blocking(download::local_models)
+                .await
+                .unwrap_or_default()
+        }
     });
     let current = app.config.read().model_path.clone();
     let cur2 = current.clone();
@@ -348,7 +358,7 @@ fn ModelMenu() -> Element {
         .unwrap_or_else(|| "Choose a model".into());
     let mut view = app.view;
     let mut menu = app.menu;
-    let list: Vec<download::LocalModel> = models.read().clone();
+    let list: Vec<download::LocalModel> = models.read().clone().unwrap_or_default();
     let list_keys = list.clone();
     rsx! {
         Popover { id: "model-menu", placement: "above-right",
@@ -457,12 +467,24 @@ fn ModeMenu() -> Element {
 #[component]
 fn ContextRing() -> Element {
     let app = use_app();
-    let usage = app.session.read().last_usage;
+    // Only what the ring shows, so other session changes don't re-render it.
+    let ring = use_memo(move || {
+        let s = app.session.read();
+        (
+            s.last_usage,
+            s.compactions.len(),
+            s.compactions
+                .last()
+                .map(|c| c.tokens_before.saturating_sub(c.tokens_after)),
+            s.context.clone(),
+        )
+    });
+    let (usage, compactions, freed, info) = ring();
     let n_ctx = match &*app.server.read() {
         ServerStatus::Ready { n_ctx: Some(n), .. } => *n,
         _ => app.config.read().ctx_size as u64,
     };
-    let running = app.run.read().running;
+    let running = (app.running)();
     let used = usage
         .map(|u| u.prompt_tokens + u.completion_tokens)
         .unwrap_or(0);
@@ -477,16 +499,6 @@ fn ContextRing() -> Element {
     };
     let title = format!("Context: {used} / {n_ctx} tokens ({:.0}%)", frac * 100.0);
     let core = use_core();
-    let (compactions, freed, info) = {
-        let s = app.session.read();
-        (
-            s.compactions.len(),
-            s.compactions
-                .last()
-                .map(|c| c.tokens_before.saturating_sub(c.tokens_after)),
-            s.context.clone(),
-        )
-    };
     let k = |n: u64| {
         if n >= 1000 {
             format!("{:.1}k", n as f64 / 1000.0)

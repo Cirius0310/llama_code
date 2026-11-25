@@ -1,14 +1,34 @@
 //! Hugging Face Hub API: search GGUF repos and list their quantizations.
 
 use std::collections::BTreeMap;
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
 const HUB: &str = "https://huggingface.co";
 
+/// How long a looked-up token is reused before checking again (so logging in
+/// with `huggingface-cli` while the app runs still takes effect).
+const TOKEN_TTL: Duration = Duration::from_secs(60);
+
 /// HF token from `HF_TOKEN` or the huggingface-cli cache, used for gated repos.
+/// Cached: parallel downloads ask for it on every chunk request.
 pub fn token() -> Option<String> {
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((at, t)) = cache.as_ref()
+        && at.elapsed() < TOKEN_TTL
+    {
+        return t.clone();
+    }
+    let t = read_token();
+    *cache = Some((Instant::now(), t.clone()));
+    t
+}
+
+fn read_token() -> Option<String> {
     if let Ok(t) = std::env::var("HF_TOKEN")
         && !t.trim().is_empty()
     {
@@ -21,11 +41,20 @@ pub fn token() -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// Shared HTTP client (one connection pool). The timeouts make a stalled
+/// connection fail, so downloads retry or resume instead of hanging forever.
 pub fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent(concat!("llama_code/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("http client")
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("llama_code/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30))
+                .build()
+                .expect("http client")
+        })
+        .clone()
 }
 
 fn authed(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -165,7 +194,9 @@ async fn list_gguf_files(repo: &str) -> Result<Vec<RemoteFile>> {
 
 /// Group shard files (`name-00001-of-00003.gguf`) and skip vision projectors.
 pub fn group_variants(repo: &str, files: Vec<RemoteFile>) -> Vec<Variant> {
-    let shard = regex::Regex::new(r"(?i)-(\d{5})-of-(\d{5})\.gguf$").unwrap();
+    static SHARD: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)-(\d{5})-of-(\d{5})\.gguf$").unwrap());
+    let shard = &*SHARD;
     let mut groups: BTreeMap<String, Vec<RemoteFile>> = BTreeMap::new();
     for f in files {
         let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_lowercase();

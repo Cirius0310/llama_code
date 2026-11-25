@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::data_dir;
+use crate::llama::server::for_each_line;
 
 pub const REPO_URL: &str = "https://github.com/ggml-org/llama.cpp";
 pub const BRANCH: &str = "master";
@@ -38,6 +39,15 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// The backend without details like the CUDA architecture.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Backend::Cuda { .. } => "CUDA",
+            Backend::Vulkan => "Vulkan",
+            Backend::Cpu => "CPU",
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Backend::Cuda { arch, .. } => match arch {
@@ -163,16 +173,16 @@ async fn run_logged(
     let l1 = log.clone();
     let l2 = log.clone();
     let t1 = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        for_each_line(BufReader::new(stdout), |line| {
             let _ = l1.send(line);
-        }
+        })
+        .await;
     });
     let t2 = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        for_each_line(BufReader::new(stderr), |line| {
             let _ = l2.send(line);
-        }
+        })
+        .await;
     });
     let status = tokio::select! {
         s = child.wait() => s?,
@@ -259,7 +269,8 @@ pub async fn build_latest(
     let bdir = build_dir();
     let marker = bdir.join(".llama_code_backend");
     let label = backend.label();
-    if bdir.exists() && std::fs::read_to_string(&marker).ok().as_deref() != Some(label.as_str()) {
+    if bdir.exists() && backend_changed(std::fs::read_to_string(&marker).ok().as_deref(), &backend)
+    {
         let _ = log.send("Backend changed, clearing build directory".into());
         std::fs::remove_dir_all(&bdir)?;
     }
@@ -348,6 +359,16 @@ pub async fn build_latest(
     Ok(sha)
 }
 
+/// Whether the build dir (whose marker holds the label of the backend it was
+/// configured for) must be cleared for `backend`. Only the kind counts: a failed
+/// `nvidia-smi` call (no CUDA arch) must not wipe a CUDA build, and CMake picks
+/// up a changed `-DCMAKE_CUDA_ARCHITECTURES` on reconfigure.
+fn backend_changed(marker: Option<&str>, backend: &Backend) -> bool {
+    let Some(marker) = marker else { return true };
+    let kind = marker.split(" (").next().unwrap_or("").trim();
+    kind != backend.kind()
+}
+
 /// Keep only the current build and the one before it (as a fallback).
 fn prune_builds(current: &str, previous: Option<&str>) {
     let Ok(entries) = std::fs::read_dir(builds_dir()) else {
@@ -370,4 +391,25 @@ fn prune_builds(current: &str, previous: Option<&str>) {
 /// Short form of a commit SHA for display.
 pub fn short(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_change_ignores_cuda_arch() {
+        let cuda = |arch: Option<&str>| Backend::Cuda {
+            nvcc: PathBuf::from("/usr/bin/nvcc"),
+            arch: arch.map(String::from),
+        };
+        assert!(!backend_changed(Some("CUDA (sm_86)"), &cuda(None)));
+        assert!(!backend_changed(Some("CUDA"), &cuda(Some("86"))));
+        assert!(!backend_changed(Some("CUDA (sm_86)"), &cuda(Some("86"))));
+        assert!(!backend_changed(Some("CUDA (sm_86)"), &cuda(Some("89"))));
+        assert!(backend_changed(Some("CUDA (sm_86)"), &Backend::Vulkan));
+        assert!(backend_changed(Some("CPU"), &cuda(Some("86"))));
+        assert!(!backend_changed(Some("Vulkan"), &Backend::Vulkan));
+        assert!(backend_changed(None, &Backend::Cpu));
+    }
 }

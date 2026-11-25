@@ -133,7 +133,7 @@ pub async fn read(args: &Value, ctx: &ToolContext) -> ToolOutput {
             "offset {offset} is past the end of the file ({total} lines)"
         ));
     }
-    let shown_end = (offset - 1 + limit).min(total);
+    let shown_end = (offset - 1).saturating_add(limit).min(total);
     if shown_end < total {
         out.push_str(&format!(
             "\n[showing lines {offset}-{shown_end} of {total}; use offset/limit to read more]\n"
@@ -184,8 +184,9 @@ pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
         .unwrap_or(false);
     let path = ctx.resolve(p);
     let shown = ctx.display_path(&path);
-    let old = match tokio::fs::read_to_string(&path).await {
-        Ok(t) => t,
+    // Work on bytes so non-UTF-8 bytes elsewhere in the file survive the edit unchanged.
+    let old = match tokio::fs::read(&path).await {
+        Ok(b) => b,
         Err(e) => return ToolOutput::err(format!("Cannot read {shown}: {e}")),
     };
     if old_s.is_empty() {
@@ -194,7 +195,8 @@ pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
     if old_s == new_s {
         return ToolOutput::err("old_string and new_string are identical");
     }
-    let count = old.matches(old_s).count();
+    let (old_s, new_s) = match_line_endings(&old, old_s, new_s);
+    let count = find_all(&old, old_s.as_bytes()).len();
     if count == 0 {
         return ToolOutput::err(format!(
             "old_string not found in {shown}. Read the file again and copy the exact text (without line-number prefixes)."
@@ -205,11 +207,7 @@ pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
             "old_string occurs {count} times in {shown}. Add surrounding context to make it unique, or set replace_all."
         ));
     }
-    let new = if replace_all {
-        old.replace(old_s, new_s)
-    } else {
-        old.replacen(old_s, new_s, 1)
-    };
+    let new = replace_bytes(&old, old_s.as_bytes(), new_s.as_bytes(), replace_all);
     if let Err(e) = tokio::fs::write(&path, &new).await {
         return ToolOutput::err(format!("Cannot write {shown}: {e}"));
     }
@@ -219,9 +217,64 @@ pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
         if n == 1 { "" } else { "s" }
     ))
     .with_display(Display::Diff {
-        diff: unified_diff(&shown, &old, &new),
+        diff: unified_diff(
+            &shown,
+            &String::from_utf8_lossy(&old),
+            &String::from_utf8_lossy(&new),
+        ),
         path: shown,
     })
+}
+
+/// Read strips `\r`, so a multi-line `old_string` copied from its output has bare `\n`. When it
+/// doesn't match as given and the file uses CRLF, retry with CRLF in both strings.
+fn match_line_endings<'a>(
+    file: &[u8],
+    old_s: &'a str,
+    new_s: &'a str,
+) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
+    use std::borrow::Cow;
+    let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+    if old_s.contains('\n')
+        && find_all(file, old_s.as_bytes()).is_empty()
+        && file.windows(2).any(|w| w == b"\r\n")
+    {
+        return (Cow::Owned(crlf(old_s)), Cow::Owned(crlf(new_s)));
+    }
+    (Cow::Borrowed(old_s), Cow::Borrowed(new_s))
+}
+
+/// Start offsets of the non-overlapping occurrences of `needle` in `hay`.
+fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            out.push(i);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn replace_bytes(hay: &[u8], from: &[u8], to: &[u8], all: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut last = 0;
+    for start in find_all(hay, from) {
+        out.extend_from_slice(&hay[last..start]);
+        out.extend_from_slice(to);
+        last = start + from.len();
+        if !all {
+            break;
+        }
+    }
+    out.extend_from_slice(&hay[last..]);
+    out
 }
 
 pub async fn ls(args: &Value, ctx: &ToolContext) -> ToolOutput {
@@ -295,6 +348,36 @@ mod tests {
         // The image is not stored with the result (it lives on the message).
         let back: ToolOutput = serde_json::from_str(&serde_json::to_string(&out).unwrap()).unwrap();
         assert!(back.images.is_empty());
+    }
+
+    #[tokio::test]
+    async fn edit_matches_crlf_files_and_keeps_bad_bytes() {
+        let (dir, ctx) = ctx();
+        let f = dir.path().join("win.txt");
+        let mut body = b"alpha\r\nbeta\r\ngamma\r\n\xff\r\n".to_vec();
+        std::fs::write(&f, &body).unwrap();
+        // Copied from Read output, which has no `\r`.
+        let out = edit(
+            &json!({"file_path":"win.txt","old_string":"alpha\nbeta","new_string":"one\ntwo"}),
+            &ctx,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        body = b"one\r\ntwo\r\ngamma\r\n\xff\r\n".to_vec();
+        assert_eq!(std::fs::read(&f).unwrap(), body, "CRLF kept, invalid byte untouched");
+    }
+
+    #[tokio::test]
+    async fn read_with_huge_limit_does_not_overflow() {
+        let (dir, ctx) = ctx();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let out = read(
+            &json!({"file_path":"a.txt","offset":2,"limit":u64::MAX}),
+            &ctx,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("2\ttwo"), "{}", out.content);
     }
 
     #[tokio::test]

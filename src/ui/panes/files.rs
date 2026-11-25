@@ -77,6 +77,26 @@ pub fn filter_files(project: &Path, query: &str) -> Vec<PathBuf> {
 }
 
 /// Text files containing `needle` (case-insensitive) and how many lines match.
+/// Largest file shown in the viewer or searched.
+const MAX_PREVIEW: u64 = 2_000_000;
+
+/// A file's text for the viewer, or why it isn't shown. Checks the size before
+/// reading, so clicking a model or a video doesn't load gigabytes.
+fn read_preview(file: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(file).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Not a regular file".into());
+    }
+    if meta.len() > MAX_PREVIEW {
+        return Err("File is too large to preview".into());
+    }
+    let b = std::fs::read(file).map_err(|e| e.to_string())?;
+    if b.iter().take(8192).any(|&c| c == 0) {
+        return Err("Binary file".into());
+    }
+    Ok(String::from_utf8_lossy(&b).to_string())
+}
+
 pub fn search_contents(project: &Path, needle: &str) -> Vec<(PathBuf, usize)> {
     let needle = needle.to_lowercase();
     if needle.is_empty() {
@@ -84,10 +104,13 @@ pub fn search_contents(project: &Path, needle: &str) -> Vec<(PathBuf, usize)> {
     }
     let mut out = Vec::new();
     for p in project_files(project) {
+        if std::fs::metadata(&p).map_or(true, |m| m.len() > MAX_PREVIEW) {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(&p) else {
             continue;
         };
-        if bytes.len() > 2_000_000 || bytes.iter().take(8192).any(|&b| b == 0) {
+        if bytes.iter().take(8192).any(|&b| b == 0) {
             continue;
         }
         let n = String::from_utf8_lossy(&bytes)
@@ -216,12 +239,14 @@ fn FileView(file: PathBuf, project: PathBuf) -> Element {
         .unwrap_or(&file)
         .display()
         .to_string();
-    let content = match std::fs::read(&file) {
-        Ok(b) if b.len() > 2_000_000 => Err("File is too large to preview".to_string()),
-        Ok(b) if b.iter().take(8192).any(|&c| c == 0) => Err("Binary file".to_string()),
-        Ok(b) => Ok(String::from_utf8_lossy(&b).to_string()),
-        Err(e) => Err(e.to_string()),
-    };
+    // Read again only when the file (or its modification time) changes, not on
+    // every render.
+    let stamp = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    let shown = file.clone();
+    let content = use_memo(use_reactive!(|(shown, stamp)| {
+        let _ = stamp;
+        read_preview(&shown)
+    }))();
     let headings = match (&content, md) {
         (Ok(t), true) => outline(t),
         _ => Vec::new(),
@@ -306,6 +331,11 @@ fn FileBrowser(project: PathBuf, selected: Option<PathBuf>, on_open: EventHandle
             let q = q.trim().to_string();
             if q.is_empty() {
                 return None;
+            }
+            // Content search reads the whole project: wait for typing to pause
+            // (a newer query drops this future before the scan starts).
+            if q.starts_with('?') {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
             tokio::task::spawn_blocking(move || match q.strip_prefix('?') {
                 Some(text) => search_contents(&p, text.trim()),

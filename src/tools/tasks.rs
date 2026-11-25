@@ -101,6 +101,28 @@ impl Task {
         }
     }
 
+    /// The last `max` bytes or so of the output, for live views that only show the
+    /// end (copying all of a long output on every refresh is slow).
+    pub fn output_tail(&self, max: usize) -> String {
+        let s = self.state.lock().unwrap();
+        let start = s.output.len().saturating_sub(max);
+        // Start on a line boundary when one is near.
+        let start = match s.output[start..].iter().position(|&b| b == b'\n') {
+            Some(i) if start > 0 && i < 1024 => start + i + 1,
+            _ => start,
+        };
+        let text = String::from_utf8_lossy(&s.output[start..]);
+        let text = match text.find(super::bash::CWD_MARKER) {
+            Some(i) => &text[..i],
+            None => &text,
+        };
+        if start > 0 || s.dropped > 0 {
+            format!("[… earlier output not shown …]\n{text}")
+        } else {
+            text.to_string()
+        }
+    }
+
     pub fn raw_output(&self) -> Vec<u8> {
         self.state.lock().unwrap().output.clone()
     }
@@ -227,6 +249,29 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     }
 });
 
+/// Finished foreground commands kept per owner (each holds up to `MAX_KEPT`).
+const KEEP_FINISHED: usize = 50;
+
+/// Forget the oldest finished foreground commands of `owner` beyond
+/// `KEEP_FINISHED`. Background tasks stay until the user clears them.
+fn prune_finished(tasks: &mut Vec<Arc<Task>>, owner: &str) {
+    let finished = tasks
+        .iter()
+        .filter(|t| t.owner == owner && !t.background && t.status() != TaskStatus::Running)
+        .count();
+    let mut excess = finished.saturating_sub(KEEP_FINISHED);
+    tasks.retain(|t| {
+        let drop = excess > 0
+            && t.owner == owner
+            && !t.background
+            && t.status() != TaskStatus::Running;
+        if drop {
+            excess -= 1;
+        }
+        !drop
+    });
+}
+
 pub fn registry() -> &'static Registry {
     &REGISTRY
 }
@@ -254,7 +299,11 @@ impl Registry {
             }),
             done: watch::channel(false).0,
         });
-        self.tasks.lock().unwrap().push(task.clone());
+        {
+            let mut tasks = self.tasks.lock().unwrap();
+            tasks.push(task.clone());
+            prune_finished(&mut tasks, owner);
+        }
         self.bump();
         task
     }
@@ -396,5 +445,41 @@ mod tests {
         st.finish(TaskStatus::Stopped, None);
         assert!(!registry().wake_pending(owner));
         assert!(notification(&registry().take_finished(owner)[0]).contains("stopped by the user"));
+    }
+
+    #[test]
+    fn old_finished_commands_are_forgotten() {
+        let reg = registry();
+        let owner = "prune-test";
+        let bg = reg.start(owner, "bg", "sleep", true);
+        bg.finish(TaskStatus::Done, Some(0));
+        for i in 0..(KEEP_FINISHED + 10) {
+            let t = reg.start(owner, "fg", &format!("echo {i}"), false);
+            t.finish(TaskStatus::Done, Some(0));
+        }
+        let running = reg.start(owner, "fg", "running", false);
+        let list = reg.list(owner);
+        let fg_done = list
+            .iter()
+            .filter(|t| !t.background && t.status != TaskStatus::Running)
+            .count();
+        assert_eq!(fg_done, KEEP_FINISHED);
+        assert!(list.iter().any(|t| t.id == bg.id), "background tasks are kept");
+        assert!(list.iter().any(|t| t.id == running.id));
+        assert!(!list.iter().any(|t| t.command == "echo 0"), "oldest went first");
+        running.finish(TaskStatus::Done, Some(0));
+    }
+
+    #[test]
+    fn output_tail_keeps_the_end() {
+        let t = registry().start("tail-test", "t", "x", false);
+        for i in 0..5000 {
+            t.append(format!("line {i}\n").as_bytes());
+        }
+        let tail = t.output_tail(1000);
+        assert!(tail.starts_with("[… earlier output not shown …]\nline "), "{}", &tail[..60]);
+        assert!(tail.ends_with("line 4999\n"));
+        assert!(tail.len() < 1100);
+        t.finish(TaskStatus::Done, Some(0));
     }
 }

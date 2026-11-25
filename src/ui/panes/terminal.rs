@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use dioxus::prelude::*;
+use dioxus::core::spawn_forever;
 use serde_json::json;
 
 use super::PaneHeader;
@@ -73,9 +74,14 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
     let _rev = app.tasks_rev.read();
     let project = app.session.read().project.clone();
 
-    let state = term.read().clone();
-    let active = state.active.min(state.tabs.len().saturating_sub(1));
-    let Some(tab) = state.tabs.get(active).cloned() else {
+    // Copy only the tab on screen (and the tab ids), not every tab's history.
+    let (active, tab, tab_ids) = {
+        let state = term.read();
+        let active = state.active.min(state.tabs.len().saturating_sub(1));
+        let ids: Vec<u64> = state.tabs.iter().map(|t| t.id).collect();
+        (active, state.tabs.get(active).cloned(), ids)
+    };
+    let Some(tab) = tab else {
         return rsx! {};
     };
     let tab_id = tab.id;
@@ -91,16 +97,15 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
         }
     };
     let cwd = cwd_of(tab_id);
-    let tab_names: Vec<(u64, String)> = state
-        .tabs
+    let tab_names: Vec<(u64, String)> = tab_ids
         .iter()
-        .map(|t| (t.id, base_name(&cwd_of(t.id))))
+        .map(|&id| (id, base_name(&cwd_of(id))))
         .collect();
     let busy = tab.running;
     let live = registry()
         .latest(&term_owner(tab_id))
         .filter(|t| t.status() == TaskStatus::Running)
-        .map(|t| t.output());
+        .map(|t| t.output_tail(64 * 1024));
 
     let stop = move || {
         if let Some(t) = registry().latest(&term_owner(tab_id)) {
@@ -144,7 +149,7 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
                 }
                 t.running = true;
             }
-            spawn(async move {
+            spawn_forever(async move {
                 let res = tokio::spawn(async move {
                     bash::run(&json!({"command": cmd, "timeout_ms": 600000}), &ctx).await
                 })

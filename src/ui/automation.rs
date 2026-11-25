@@ -4,6 +4,7 @@
 //! integration tests query the UI:
 //!   POST /eval    body = JavaScript (runs in the webview; `return` a JSON value)
 //!   POST /window  body = state | restore | unmaximize
+//!   POST /renders body = "" | reset   (render counts of instrumented views)
 //! It is never started unless that variable is set.
 
 use dioxus::desktop::use_window;
@@ -12,6 +13,34 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LLAMA_CODE_AUTOMATION_PORT").is_some())
+}
+
+static RENDERS: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
+
+/// Count a render of `view` (only when the automation bridge is on), so tests can
+/// check that streaming doesn't re-render the whole transcript.
+pub fn count_render(view: &'static str) {
+    if enabled() {
+        let mut r = RENDERS.lock().unwrap();
+        *r.get_or_insert_with(HashMap::new).entry(view).or_default() += 1;
+    }
+}
+
+fn renders(body: &str) -> Value {
+    let mut r = RENDERS.lock().unwrap();
+    let out = json!({ "ok": r.clone().unwrap_or_default() });
+    if body.trim() == "reset" {
+        *r = None;
+    }
+    out
+}
 
 enum Request {
     Eval(String),
@@ -97,6 +126,10 @@ async fn serve(port: u16, tx: mpsc::UnboundedSender<Job>) {
             let req = match path.as_str() {
                 "/eval" => Request::Eval(body),
                 "/window" => Request::Window(body),
+                "/renders" => {
+                    let _ = respond(&mut sock, 200, &renders(&body)).await;
+                    return;
+                }
                 _ => {
                     let _ = respond(&mut sock, 404, &json!({"error": "not found"})).await;
                     return;

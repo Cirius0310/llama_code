@@ -41,7 +41,7 @@ pub fn Sidebar() -> Element {
     let app = use_app();
     let mut view = app.view;
     let current_view = *view.read();
-    let running = app.run.read().running;
+    let running = (app.running)();
     let mut searching = use_signal(|| false);
     let mut query = use_signal(String::new);
     let mut collapsed = use_signal(HashSet::<PathBuf>::new);
@@ -134,8 +134,8 @@ pub fn Sidebar() -> Element {
 #[component]
 fn SessionRow(s: SessionSummary, renaming: Signal<Option<(String, String)>>) -> Element {
     let app = use_app();
-    let current_id = app.session.read().id.clone();
-    let running = app.run.read().running;
+    let current_id = (app.session_id)();
+    let running = (app.running)();
     let active = s.id == current_id && *app.view.read() == View::Chat;
     let menu_id = format!("s-{}", s.id);
     let menu_open = app.menu.read().as_deref() == Some(menu_id.as_str());

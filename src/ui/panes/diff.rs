@@ -92,7 +92,24 @@ pub async fn git_changes(project: &Path) -> Option<Vec<FileDiff>> {
         .await
         .unwrap_or_default();
     for rel in untracked.lines().filter(|l| !l.is_empty()).take(200) {
-        let content = std::fs::read_to_string(project.join(rel)).unwrap_or_default();
+        let path = project.join(rel);
+        // Big or binary new files would only flood the pane (and the UI).
+        let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= 1_000_000);
+        let content = small
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+            .filter(|b| !b.iter().take(8192).any(|&c| c == 0))
+            .map(|b| String::from_utf8_lossy(&b).to_string());
+        let Some(content) = content else {
+            files.push(FileDiff {
+                path: rel.to_string(),
+                diff: String::new(),
+                added: 0,
+                removed: 0,
+                status: "A",
+            });
+            continue;
+        };
         let diff = crate::tools::fs::unified_diff(rel, "", &content);
         let (a, d) = stats(&parse_unified(&diff));
         files.push(FileDiff {
@@ -111,7 +128,8 @@ pub fn DiffPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
     let app = use_app();
     let dark = app.config.read().theme != "light";
     let mut rev = use_signal(|| 0u64);
-    let session_edits: Vec<FileDiff> = {
+    // Edits the agent made in this session (shown when the project isn't a git repo).
+    let session_edits = use_memo(move || {
         let s = app.session.read();
         let mut v = Vec::new();
         for m in &s.messages {
@@ -131,12 +149,15 @@ pub fn DiffPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
             }
         }
         v
-    };
+    });
+    // What the git query depends on, so other session updates don't re-run it.
+    let msg_count = use_memo(move || app.session.read().messages.len());
+    let project = use_memo(move || app.session.read().project.clone());
     let data = use_resource(move || {
         let _ = rev.read();
         // Re-run when the conversation changes (new edits) or the project switches.
-        let _ = app.session.read().messages.len();
-        let p = app.session.read().project.clone();
+        let _ = msg_count();
+        let p = project();
         async move {
             tokio::spawn(async move {
                 let branch = git_branch(&p).await;
@@ -150,7 +171,7 @@ pub fn DiffPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
     let focus = app.diff_focus.read().clone();
     let (branch, files, is_git) = match data.read().clone() {
         Some((b, Some(f))) => (b, f, true),
-        Some((_, None)) => (None, session_edits, false),
+        Some((_, None)) => (None, session_edits(), false),
         None => (None, Vec::new(), true),
     };
     let loading = data.read().is_none();

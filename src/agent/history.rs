@@ -68,7 +68,9 @@ fn snippet(text: &str, at: usize, len: usize) -> String {
 }
 
 fn search(messages: &[ChatMessage], query: &str) -> ToolOutput {
-    let q = query.to_lowercase();
+    // Literal match first, then the query as a regex. Both match the original text, so the
+    // offsets are valid there (lowercasing can change byte lengths, e.g. `ẞ` → `ß`).
+    let literal = regex::Regex::new(&format!("(?i){}", regex::escape(query))).ok();
     let re = regex::RegexBuilder::new(query)
         .case_insensitive(true)
         .build()
@@ -76,18 +78,11 @@ fn search(messages: &[ChatMessage], query: &str) -> ToolOutput {
     let mut hits = Vec::new();
     for (i, m) in messages.iter().enumerate() {
         let (text, label) = text_of(messages, m);
-        // Lowercasing can change byte lengths; only search it when it doesn't.
-        let lower = text.to_lowercase();
-        let found = if lower.len() == text.len() && !q.is_empty() {
-            lower.find(&q).map(|at| (at, q.len()))
-        } else {
-            None
-        }
-        .or_else(|| {
-            re.as_ref()
-                .and_then(|r| r.find(&text))
-                .map(|f| (f.start(), f.len()))
-        });
+        let found = [&literal, &re]
+            .into_iter()
+            .flatten()
+            .find_map(|r| r.find(&text))
+            .map(|f| (f.start(), f.len()));
         if let Some((at, len)) = found {
             hits.push(format!(
                 "message {i} ({label}): {}",
@@ -128,7 +123,7 @@ fn read(messages: &[ChatMessage], index: usize, offset: usize, limit: usize) -> 
             "offset {offset} is past the end ({total} characters)"
         ));
     }
-    let end = (offset + limit).min(total);
+    let end = offset.saturating_add(limit).min(total);
     let page: String = chars[offset.min(total)..end].iter().collect();
     let mut out =
         format!("Message {index} ({label}), characters {offset}-{end} of {total}:\n{page}");
@@ -212,6 +207,24 @@ mod tests {
                 .content
                 .contains("No messages")
         );
+    }
+
+    #[test]
+    fn search_survives_case_changes_that_change_byte_length() {
+        // `ẞ` (3 bytes) lowercases to `ß` (2), `Ⱥ` (2) to `ⱥ` (3): same total length, but the
+        // match offset in the lowercased text falls inside the second `ẞ` of the original.
+        let m = vec![ChatMessage::user("ẞ Ⱥ ẞẞNeedle here ȺȺ")];
+        let out = run(&m, &json!({"query": "needle"}));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("ẞẞNeedle here"), "{}", out.content);
+    }
+
+    #[test]
+    fn huge_offset_and_limit_do_not_overflow() {
+        let m = convo();
+        let out = read(&m, 2, 5, usize::MAX);
+        assert!(!out.is_error);
+        assert!(out.content.contains("PELICAN"));
     }
 
     #[test]

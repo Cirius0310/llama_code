@@ -808,6 +808,22 @@ fn terminal_pane_runs_commands() {
     h.key("ctrl+a");
     h.key("BackSpace");
 
+    // A command keeps going when another pane is shown meanwhile, and the tab
+    // isn't left busy afterwards.
+    h.click(".term-input");
+    h.type_text("sleep 2; echo after-pane-switch");
+    h.key("Return");
+    h.wait_js("running before switch", "!!document.querySelector('.term-running')", 10);
+    h.click(".tb-btn[title='Session details']");
+    h.wait_js("info pane shown", "!!document.querySelector('.info-pane')", 10);
+    sleep(Duration::from_secs(3));
+    h.click(".tb-btn[title=Terminal]");
+    h.wait_js(
+        "output after switching back",
+        "[...document.querySelectorAll('.term-out')].some(e => e.textContent.includes('after-pane-switch')) && !document.querySelector('.term-running') && !document.querySelector('.term-input-row.hidden')",
+        10,
+    );
+
     // The prompt reads like a shell's.
     assert!(h.js_bool(
         "document.querySelector('.term-input-row .t-path')?.textContent.endsWith('/project/subdir')"
@@ -2508,5 +2524,78 @@ fn model_writes_session_titles_unless_turned_off() {
     assert!(h.js_bool(&format!("{side_titles}.includes({})", serde_json::to_string(&generated).unwrap())), "the earlier title stays");
 
     let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn streaming_renders_only_the_live_reply_and_survives_other_pages() {
+    let Some(mut h) = Harness::start(
+        "stream-renders",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    // A conversation with some history (markdown and highlighted code to re-render).
+    let mut msgs = Vec::new();
+    for i in 0..15 {
+        msgs.push(serde_json::json!({"role": "user", "content": format!("Question {i}")}));
+        msgs.push(serde_json::json!({"role": "assistant", "content":
+            format!("Answer {i}:\n\n```rust\nfn f{i}() -> u32 {{\n    {i}\n}}\n```\n\nDone.")}));
+    }
+    h.open_saved_session("hist", "History session", Value::Array(msgs));
+    h.send_prompt(
+        "Write a numbered list of 60 animals, one per line, each with a short sentence \
+         about where it lives. No tools.",
+    );
+    // The reply's text is streaming (a 16th markdown block below the 15 old answers).
+    h.wait_js(
+        "answer streaming",
+        "document.querySelectorAll('.transcript .md').length > 15 && !!document.querySelector('.cmp-icon.stop')",
+        400,
+    );
+    h.post("/renders", "reset").unwrap();
+    sleep(Duration::from_secs(3));
+    let renders = h.post("/renders", "").unwrap();
+    eprintln!("renders during 3 s of streaming: {renders}");
+    let count = |k: &str| renders.get(k).and_then(Value::as_u64).unwrap_or(0);
+    h.screenshot("streaming");
+    assert!(
+        count("streaming") >= 5,
+        "the live reply should update while streaming: {renders}"
+    );
+    assert!(
+        count("chat") <= 3,
+        "the transcript must not re-render per token: {renders}"
+    );
+
+    // Leaving the chat mid-run doesn't stop the run, and the session can be opened
+    // again while it's running.
+    h.click_text(".side-item", "Models");
+    h.wait_js(
+        "models page",
+        "document.querySelector('.page-inner h1')?.textContent === 'Models'",
+        10,
+    );
+    sleep(Duration::from_secs(2));
+    // The only session in the sidebar (its title may already be the model's).
+    h.click(".side-session");
+    h.wait_js("back in the chat", "!!document.querySelector('.transcript')", 10);
+    h.wait_idle(600);
+    h.wait_js(
+        "reply finished and shown",
+        "[...document.querySelectorAll('.transcript .md')].pop()?.querySelectorAll('li').length >= 50",
+        10,
+    );
+    h.screenshot("done");
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(h.sessions.join("hist.json")).unwrap()).unwrap();
+    let last = saved["messages"].as_array().unwrap().last().cloned().unwrap();
+    assert_eq!(last["role"], "assistant", "the reply was saved");
+    assert!(last["content"].as_str().unwrap_or("").contains("60"));
     h.kill_app_and_check_server_exits();
 }

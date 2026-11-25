@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::config::Config;
@@ -94,6 +94,32 @@ fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
     l.push_back(line);
 }
 
+/// Call `f` with every line of `r` (lossily decoded) until EOF. Invalid UTF-8 or a
+/// read error doesn't stop the loop early: the pipe must be drained to the end, or
+/// the writer blocks or dies from SIGPIPE.
+pub async fn for_each_line(mut r: impl AsyncBufRead + Unpin, mut f: impl FnMut(String)) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                f(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Split user-supplied extra arguments like a shell would (quotes group words).
+pub fn split_args(extra: &str) -> Result<Vec<String>> {
+    shlex::split(extra).with_context(|| format!("invalid quoting in extra arguments: {extra}"))
+}
+
 impl Server {
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
@@ -137,7 +163,7 @@ impl Server {
                 cmd.args(["--image-max-tokens", &n.to_string()]);
             }
         }
-        cmd.args(spec.extra_args.split_whitespace());
+        cmd.args(split_args(&spec.extra_args)?);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -171,10 +197,7 @@ impl Server {
         {
             let logs = logs.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    push_log(&logs, line);
-                }
+                for_each_line(BufReader::new(stream), |line| push_log(&logs, line)).await;
             });
         }
 
@@ -317,13 +340,46 @@ pub fn model_alias(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::image_min_tokens;
+    use super::{for_each_line, image_min_tokens, split_args};
+
+    #[test]
+    fn extra_args_keep_quoted_words_together() {
+        assert_eq!(
+            split_args(r#"-ub 128 --chat-template-kwargs '{"enable_thinking": false}'"#).unwrap(),
+            vec![
+                "-ub",
+                "128",
+                "--chat-template-kwargs",
+                r#"{"enable_thinking": false}"#
+            ]
+        );
+        assert_eq!(split_args("  ").unwrap(), Vec::<String>::new());
+        assert!(split_args("--foo 'unterminated").is_err());
+    }
+
+    #[tokio::test]
+    async fn log_reader_survives_invalid_utf8() {
+        let input: &[u8] = b"first\nbad \xff\xfe bytes\r\nlast without newline";
+        let mut lines = Vec::new();
+        for_each_line(input, |l| lines.push(l)).await;
+        assert_eq!(
+            lines,
+            vec![
+                "first",
+                "bad \u{fffd}\u{fffd} bytes",
+                "last without newline"
+            ]
+        );
+    }
 
     #[test]
     fn qwen_vision_gets_more_image_tokens() {
         assert_eq!(image_min_tokens(Some("qwen35"), ""), Some(1024));
         assert_eq!(image_min_tokens(Some("qwen2vl"), "-ub 128"), Some(1024));
-        assert_eq!(image_min_tokens(Some("qwen35"), "--image-min-tokens 512"), None);
+        assert_eq!(
+            image_min_tokens(Some("qwen35"), "--image-min-tokens 512"),
+            None
+        );
         assert_eq!(image_min_tokens(Some("gemma3"), ""), None);
         assert_eq!(image_min_tokens(None, ""), None);
     }

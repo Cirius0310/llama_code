@@ -26,10 +26,25 @@ pub fn ModelsView() -> Element {
 fn LocalModels() -> Element {
     let app = use_app();
     let rev = app.models_rev;
-    let models = use_memo(move || {
+    // Scanning model folders touches the disk: do it off the UI thread, with
+    // whether each model has a vision projector.
+    let scan = use_resource(move || {
         let _ = rev.read();
-        download::local_models()
+        async move {
+            tokio::task::spawn_blocking(|| {
+                download::local_models()
+                    .into_iter()
+                    .map(|m| {
+                        let vision = download::find_mmproj(&m.path).is_some();
+                        (m, vision)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default()
+        }
     });
+    let models = scan.read().clone().unwrap_or_default();
     let current = app.config.read().model_path.clone();
     let mut confirm = use_signal(|| None::<String>);
     let mut models_rev = app.models_rev;
@@ -39,11 +54,11 @@ fn LocalModels() -> Element {
                 h2 { "On this computer" }
                 button { class: "btn small", onclick: move |_| *models_rev.write() += 1, "Rescan" }
             }
-            if models.read().is_empty() {
+            if scan.read().is_some() && models.is_empty() {
                 p { class: "muted", "No models yet — download one below." }
             }
             div { class: "rows",
-                for m in models.read().iter().cloned() {
+                for (m, has_vision) in models.into_iter() {
                     {
                         let active = current.as_ref() == Some(&m.path);
                         let path = m.path.clone();
@@ -51,7 +66,6 @@ fn LocalModels() -> Element {
                         let key = m.path.to_string_lossy().to_string();
                         let key2 = key.clone();
                         let deletable = m.source == "llama_code";
-                        let has_vision = download::find_mmproj(&m.path).is_some();
                         let repo = hf::repo_for_model(&m.path);
                         let confirming = confirm.read().as_deref() == Some(key.as_str());
                         rsx! {
@@ -157,7 +171,7 @@ fn HfBrowser() -> Element {
     let mut variants = use_signal(Vec::<Variant>::new);
     let mut loading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let vram = core.vram_mib.map(|m| m * 1024 * 1024);
+    let vram = core.vram_mib.get().copied().flatten().map(|m| m * 1024 * 1024);
 
     let mut do_search = move |q: String| {
         if q.trim().is_empty() {

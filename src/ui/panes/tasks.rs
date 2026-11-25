@@ -34,11 +34,14 @@ pub fn StopTask(id: String) -> Element {
     }
 }
 
+/// How much of a task's output the panel shows (the end of it).
+const LIVE_TAIL: usize = 64 * 1024;
+
 #[component]
 pub fn TasksPanel() -> Element {
     let mut app = use_app();
     let _rev = app.tasks_rev.read();
-    let owner = app.session.read().id.clone();
+    let owner = (app.session_id)();
     let tasks = registry().list(&owner);
     let mut show_running = use_signal(|| true);
     let mut show_finished = use_signal(|| true);
@@ -112,7 +115,7 @@ fn TaskCard(task: TaskView) -> Element {
     let dark = app.config.read().theme != "light";
     let running = task.status == TaskStatus::Running;
     let output = if open() {
-        registry().get(&id).map(|t| t.output()).unwrap_or_default()
+        registry().get(&id).map(|t| t.output_tail(LIVE_TAIL)).unwrap_or_default()
     } else {
         String::new()
     };

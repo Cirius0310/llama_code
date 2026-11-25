@@ -1,9 +1,12 @@
 //! Resumable GGUF downloads and local model discovery.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 use futures::StreamExt;
+use regex::Regex;
 use std::io::Write as _;
 
 use tokio::io::AsyncWriteExt;
@@ -121,6 +124,43 @@ fn chunks_path(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
+/// Chunks of a parallel download that are already done.
+///
+/// `state` is the `.part.chunks` file (finished chunk indices, one per line) and
+/// `part_len` the size of `.part` (`None` if missing). The parallel path sizes
+/// `.part` to `expected` up front, so a state file next to a missing or wrongly
+/// sized `.part` is stale and ignored; a `.part` without state is the
+/// sequential prefix of a single-connection download.
+fn completed_chunks(
+    state: Option<&str>,
+    part_len: Option<u64>,
+    expected: u64,
+    chunk: u64,
+) -> HashSet<usize> {
+    let n_chunks = expected.div_ceil(chunk) as usize;
+    let have = part_len.unwrap_or(0);
+    if let Some(text) = state
+        && have == expected
+    {
+        return text
+            .lines()
+            .filter_map(|l| l.trim().parse::<usize>().ok())
+            .filter(|&i| i < n_chunks)
+            .collect();
+    }
+    if have > expected {
+        // Not a prefix of this file (e.g. the remote file changed): start over.
+        return HashSet::new();
+    }
+    let mut done: HashSet<usize> = (0..n_chunks)
+        .filter(|&i| (i as u64 + 1) * chunk <= have)
+        .collect();
+    if have == expected && n_chunks > 0 {
+        done.insert(n_chunks - 1);
+    }
+    done
+}
+
 /// Chunked download over `workers` connections. Finished chunk indices are appended
 /// to `<file>.part.chunks`, so an interrupted download resumes where it stopped
 /// (a `.part` left by a single-stream download counts as a finished prefix).
@@ -133,7 +173,7 @@ async fn download_parallel(
     chunk: u64,
     workers: usize,
 ) -> Result<()> {
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::VecDeque;
     use std::os::unix::fs::FileExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,24 +183,12 @@ async fn download_parallel(
     let n_chunks = expected.div_ceil(chunk) as usize;
     let chunk_len = move |i: usize| chunk.min(expected - i as u64 * chunk);
 
-    let mut done: HashSet<usize> = HashSet::new();
-    match std::fs::read_to_string(&state) {
-        Ok(text) => done.extend(
-            text.lines()
-                .filter_map(|l| l.trim().parse::<usize>().ok())
-                .filter(|&i| i < n_chunks),
-        ),
-        Err(_) => {
-            // Sequential .part from an older single-connection download.
-            let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-            done.extend((0..n_chunks).filter(|&i| (i as u64 + 1) * chunk <= have.min(expected)));
-            if have == expected {
-                done.insert(n_chunks - 1);
-            }
-            let list: String = done.iter().map(|i| format!("{i}\n")).collect();
-            std::fs::write(&state, list)?;
-        }
-    }
+    let state_text = std::fs::read_to_string(&state).ok();
+    let part_len = std::fs::metadata(&part).ok().map(|m| m.len());
+    let done = completed_chunks(state_text.as_deref(), part_len, expected, chunk);
+    // Rewrite the state so it matches what we trust (drops stale entries).
+    let list: String = done.iter().map(|i| format!("{i}\n")).collect();
+    std::fs::write(&state, list)?;
 
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -292,24 +320,47 @@ async fn download_single(
     mut on_progress: impl FnMut(u64),
 ) -> Result<()> {
     let part = part_path(dest);
+    // A `.part` from a parallel download is full-size with holes where chunks are
+    // missing, so it is no prefix to resume from (and must never be renamed into
+    // the model as is): start over.
+    if tokio::fs::metadata(chunks_path(dest)).await.is_ok() {
+        let _ = tokio::fs::remove_file(&part).await;
+        let _ = tokio::fs::remove_file(chunks_path(dest)).await;
+    }
     let mut have = tokio::fs::metadata(&part)
         .await
         .map(|m| m.len())
         .unwrap_or(0);
+    if expected > 0 && have > expected {
+        // Longer than the file: not a prefix of it.
+        tokio::fs::remove_file(&part).await?;
+        have = 0;
+    }
 
-    let mut req = hf::authed_get(url);
-    if have > 0 {
-        req = req.header("Range", format!("bytes={have}-"));
+    let mut resp;
+    loop {
+        let mut req = hf::authed_get(url);
+        if have > 0 {
+            req = req.header("Range", format!("bytes={have}-"));
+        }
+        resp = tokio::select! {
+            r = req.send() => r?,
+            _ = cancel.cancelled() => bail!("cancelled"),
+        };
+        if resp.status().as_u16() != 416 || have == 0 {
+            break;
+        }
+        // Range not satisfiable: the server has no bytes past `have`.
+        if have == expected {
+            tokio::fs::rename(&part, dest).await?;
+            on_progress(have);
+            return Ok(());
+        }
+        // Our `.part` doesn't fit the remote file: download it again from the start.
+        tokio::fs::remove_file(&part).await?;
+        have = 0;
     }
-    let resp = tokio::select! {
-        r = req.send() => r?,
-        _ = cancel.cancelled() => bail!("cancelled"),
-    };
     let status = resp.status();
-    if status.as_u16() == 416 && have == expected {
-        tokio::fs::rename(&part, dest).await?;
-        return Ok(());
-    }
     if !status.is_success() {
         bail!("download failed: HTTP {status} for {url}");
     }
@@ -374,10 +425,53 @@ pub async fn download_mmproj(
     download_variant(&v, cancel, on_progress).await
 }
 
+static SHARD_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{5}-of-\d{5}$").unwrap());
+static FIRST_SHARD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-(\d{5})-of-\d{5}\.gguf$").unwrap());
+static SHARD_COUNT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-00001-of-(\d{5})\.gguf$").unwrap());
+/// A trailing quantization / precision tag (`-Q4_K_M`, `-UD-Q4_K_XL`, `.F16`, ...).
+static QUANT_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(^|[-._])(ud[-_])?(i?q\d[a-z0-9_]*|bf16|f16|f32|fp16|fp32)$").unwrap()
+});
+static MMPROJ_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^mmproj([-._]|$)|[-._]mmproj").unwrap());
+
+/// Model name a GGUF file belongs to, without shard, quantization and `mmproj`
+/// tags, lowercased: `mmproj-Qwen3.5-9B-F16.gguf` and `Qwen3.5-9B-UD-Q4_K_XL.gguf`
+/// both give `qwen3.5-9b`. Empty for generic names like `mmproj-F16.gguf`.
+fn base_name(path: &Path) -> String {
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let stem = stem.strip_suffix(".gguf").unwrap_or(&stem);
+    let mut s = SHARD_SUFFIX.replace(stem, "").to_string();
+    s = MMPROJ_TAG.replace_all(&s, "").to_string();
+    loop {
+        let next = QUANT_SUFFIX.replace(&s, "").to_string();
+        if next == s {
+            return s;
+        }
+        s = next;
+    }
+}
+
+/// Whether projector base name `proj` names the model with base name `model`
+/// (equal, or a prefix ending at a word boundary: `gemma-3-27b-it` fits
+/// `gemma-3-27b-it-qat`, but `qwen3-8b` doesn't fit `qwen3-80b`).
+fn same_model(proj: &str, model: &str) -> bool {
+    !proj.is_empty()
+        && (model == proj
+            || model
+                .strip_prefix(proj)
+                .is_some_and(|rest| rest.starts_with(['-', '.', '_'])))
+}
+
 /// Vision projector next to a model file (same folder), if any.
 pub fn find_mmproj(model: &Path) -> Option<PathBuf> {
     let dir = model.parent()?;
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+    let found: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .map(|e| e.path())
@@ -389,6 +483,26 @@ pub fn find_mmproj(model: &Path) -> Option<PathBuf> {
             n.ends_with(".gguf") && n.contains("mmproj")
         })
         .collect();
+    pick_mmproj(model, found)
+}
+
+/// Choose the projector for `model` among the projectors in its folder. A single
+/// one is used as is; with several, only those named after the model qualify, or
+/// generic ones (`mmproj-F16.gguf`) when every projector there is generic (one
+/// model's projector in several precisions).
+fn pick_mmproj(model: &Path, mut found: Vec<PathBuf>) -> Option<PathBuf> {
+    if found.len() > 1 {
+        let model_base = base_name(model);
+        let bases: Vec<String> = found.iter().map(|p| base_name(p)).collect();
+        if bases.iter().any(|b| !b.is_empty()) {
+            found = found
+                .into_iter()
+                .zip(&bases)
+                .filter(|(_, b)| same_model(b, &model_base))
+                .map(|(p, _)| p)
+                .collect();
+        }
+    }
     // Prefer full precision, then 8-bit.
     let rank = |p: &PathBuf| {
         let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
@@ -423,8 +537,7 @@ fn is_loadable_gguf(path: &Path) -> bool {
         return false;
     }
     // Only the first shard of split models is loadable.
-    let shard = regex::Regex::new(r"-(\d{5})-of-\d{5}\.gguf$").unwrap();
-    match shard.captures(&name) {
+    match FIRST_SHARD.captures(&name) {
         Some(c) => &c[1] == "00001",
         None => true,
     }
@@ -432,8 +545,7 @@ fn is_loadable_gguf(path: &Path) -> bool {
 
 fn shard_total_size(first: &Path) -> u64 {
     let name = first.file_name().unwrap().to_string_lossy().to_string();
-    let re = regex::Regex::new(r"-00001-of-(\d{5})\.gguf$").unwrap();
-    let Some(c) = re.captures(&name) else {
+    let Some(c) = SHARD_COUNT.captures(&name) else {
         return std::fs::metadata(first).map(|m| m.len()).unwrap_or(0);
     };
     let n: u32 = c[1].parse().unwrap_or(1);
@@ -539,8 +651,13 @@ mod tests {
                         Some(r) => {
                             let (a, b) = r.trim().split_once('-').unwrap();
                             let a: usize = a.parse().unwrap();
-                            let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
-                            ("206 Partial Content", data[a..=b].to_vec())
+                            let b: usize = b.parse::<usize>().unwrap_or(usize::MAX);
+                            let b = b.min(data.len() - 1);
+                            if a >= data.len() {
+                                ("416 Range Not Satisfiable", Vec::new())
+                            } else {
+                                ("206 Partial Content", data[a..=b].to_vec())
+                            }
                         }
                         None => ("200 OK", data.to_vec()),
                     };
@@ -631,6 +748,165 @@ mod tests {
             first.unwrap() >= 131_072,
             "progress starts from completed chunks"
         );
+    }
+
+    #[test]
+    fn completed_chunks_trusts_state_only_with_full_size_part() {
+        let set = |v: &[usize]| v.iter().copied().collect::<HashSet<usize>>();
+        // 10 bytes in chunks of 4: chunks 0, 1, 2 (2 bytes).
+        assert_eq!(
+            completed_chunks(Some("0\n2\n"), Some(10), 10, 4),
+            set(&[0, 2])
+        );
+        // Out-of-range entries are dropped.
+        assert_eq!(completed_chunks(Some("1\n7\n"), Some(10), 10, 4), set(&[1]));
+        // Stale state: `.part` missing or short. A short `.part` is a prefix.
+        assert_eq!(completed_chunks(Some("0\n1\n2\n"), None, 10, 4), set(&[]));
+        assert_eq!(
+            completed_chunks(Some("0\n1\n2\n"), Some(5), 10, 4),
+            set(&[0])
+        );
+        // No state: sequential prefix of a single-connection download.
+        assert_eq!(completed_chunks(None, Some(9), 10, 4), set(&[0, 1]));
+        assert_eq!(completed_chunks(None, Some(10), 10, 4), set(&[0, 1, 2]));
+        // Longer than the file: nothing to keep.
+        assert_eq!(completed_chunks(None, Some(12), 10, 4), set(&[]));
+        assert_eq!(completed_chunks(Some("0\n"), Some(12), 10, 4), set(&[]));
+    }
+
+    #[tokio::test]
+    async fn single_download_discards_parallel_part() {
+        let data = std::sync::Arc::new(sample(50_000));
+        let url = range_server(data.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        // A full-size `.part` with holes left by an interrupted parallel download:
+        // resuming at its length would get a 416 and must not rename it into place.
+        std::fs::write(part_path(&dest), vec![0u8; data.len()]).unwrap();
+        std::fs::write(chunks_path(&dest), "0\n").unwrap();
+        download_single(
+            &url,
+            &dest,
+            data.len() as u64,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        assert!(!part_path(&dest).exists() && !chunks_path(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn single_download_restarts_oversized_part() {
+        let data = std::sync::Arc::new(sample(20_000));
+        let url = range_server(data.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        std::fs::write(part_path(&dest), vec![7u8; 30_000]).unwrap();
+        download_single(
+            &url,
+            &dest,
+            data.len() as u64,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+    }
+
+    #[tokio::test]
+    async fn single_download_finishes_complete_part_on_416() {
+        let data = std::sync::Arc::new(sample(20_000));
+        let url = range_server(data.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        std::fs::write(part_path(&dest), &*data).unwrap();
+        download_single(
+            &url,
+            &dest,
+            data.len() as u64,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        assert!(!part_path(&dest).exists());
+    }
+
+    #[test]
+    fn model_base_names() {
+        let b = |n: &str| base_name(Path::new(n));
+        assert_eq!(b("Qwen3.5-9B-Q8_0.gguf"), "qwen3.5-9b");
+        assert_eq!(b("Qwen3.5-9B-UD-Q4_K_XL.gguf"), "qwen3.5-9b");
+        assert_eq!(b("mmproj-Qwen3.5-9B-F16.gguf"), "qwen3.5-9b");
+        assert_eq!(b("Qwen3.5-9B-mmproj-bf16.gguf"), "qwen3.5-9b");
+        assert_eq!(b("big-IQ4_XS-00001-of-00003.gguf"), "big");
+        assert_eq!(b("mmproj-F16.gguf"), "");
+        assert!(same_model("gemma-3-27b-it", "gemma-3-27b-it-qat"));
+        assert!(!same_model("qwen3-8b", "qwen3-80b"));
+        assert!(!same_model("", "qwen3-8b"));
+    }
+
+    #[test]
+    fn mmproj_matches_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let touch = |sub: &str, names: &[&str]| {
+            let d = dir.path().join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            for n in names {
+                std::fs::write(d.join(n), b"").unwrap();
+            }
+            d
+        };
+        let name =
+            |p: Option<PathBuf>| p.map(|p| p.file_name().unwrap().to_string_lossy().to_string());
+
+        // One projector: used whatever its name.
+        let d = touch("one", &["Model-Q4_K_M.gguf", "mmproj-F16.gguf"]);
+        assert_eq!(
+            name(find_mmproj(&d.join("Model-Q4_K_M.gguf"))).as_deref(),
+            Some("mmproj-F16.gguf")
+        );
+
+        // One model's projector in several precisions: best precision.
+        let d = touch(
+            "prec",
+            &[
+                "M-Q8_0.gguf",
+                "mmproj-BF16.gguf",
+                "mmproj-F16.gguf",
+                "mmproj-F32.gguf",
+            ],
+        );
+        assert_eq!(
+            name(find_mmproj(&d.join("M-Q8_0.gguf"))).as_deref(),
+            Some("mmproj-F16.gguf")
+        );
+
+        // A shared folder: the projector named after the model, or none.
+        let d = touch(
+            "shared",
+            &[
+                "Qwen3.5-9B-Q8_0.gguf",
+                "gemma-3-27b-it-qat-Q4_0.gguf",
+                "Other-7B-Q4_K_M.gguf",
+                "mmproj-Qwen3.5-9B-Q8_0.gguf",
+                "mmproj-Qwen3.5-9B-F16.gguf",
+                "mmproj-gemma-3-27b-it-F16.gguf",
+            ],
+        );
+        assert_eq!(
+            name(find_mmproj(&d.join("Qwen3.5-9B-Q8_0.gguf"))).as_deref(),
+            Some("mmproj-Qwen3.5-9B-F16.gguf")
+        );
+        assert_eq!(
+            name(find_mmproj(&d.join("gemma-3-27b-it-qat-Q4_0.gguf"))).as_deref(),
+            Some("mmproj-gemma-3-27b-it-F16.gguf")
+        );
+        assert_eq!(find_mmproj(&d.join("Other-7B-Q4_K_M.gguf")), None);
     }
 
     #[test]

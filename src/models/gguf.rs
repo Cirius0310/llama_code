@@ -104,7 +104,13 @@ fn read_value(r: &mut impl Read, ty: u32) -> Result<MetaValue> {
             let n = read_u64(r)?;
             match scalar_size(elem) {
                 Some(sz) => {
-                    std::io::copy(&mut r.take(n * sz), &mut std::io::sink())?;
+                    let Some(len) = n.checked_mul(sz) else {
+                        bail!("GGUF array too large ({n} elements)");
+                    };
+                    let skipped = std::io::copy(&mut r.take(len), &mut std::io::sink())?;
+                    if skipped < len {
+                        bail!("GGUF file ends inside an array");
+                    }
                 }
                 None if elem == 8 => {
                     for _ in 0..n {
@@ -255,6 +261,22 @@ pub fn effort_levels(template: &str) -> (Vec<String>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_array_is_an_error_not_an_overflow() {
+        // Array of u64 (type 10) with 2^62 elements: n * 8 overflows u64.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&10u32.to_le_bytes());
+        buf.extend_from_slice(&(1u64 << 62).to_le_bytes());
+        let err = read_value(&mut buf.as_slice(), 9).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        // A short array body is reported, not silently accepted.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 5]);
+        assert!(read_value(&mut buf.as_slice(), 9).is_err());
+    }
 
     fn kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
         buf.extend((key.len() as u64).to_le_bytes());

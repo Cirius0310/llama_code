@@ -105,8 +105,41 @@ pub fn highlight_lines(code: &str, hint: &str, dark: bool) -> Vec<String> {
 }
 
 /// Highlight a whole snippet as a single HTML string.
+///
+/// Results are cached: markdown is re-rendered while a reply streams and when
+/// views remount, and highlighting is by far the slowest part of that.
 pub fn highlight(code: &str, hint: &str, dark: bool) -> String {
-    highlight_lines(code, hint, dark).join("\n")
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Mutex;
+
+    /// Cached HTML by hash of (code, hint, dark), and its total size.
+    static CACHE: Mutex<Option<(HashMap<u64, String>, usize)>> = Mutex::new(None);
+    const MAX_BYTES: usize = 16 << 20;
+
+    let key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (code, hint, dark).hash(&mut h);
+        h.finish()
+    };
+    if let Some(hit) = CACHE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|(m, _)| m.get(&key).cloned())
+    {
+        return hit;
+    }
+    let html = highlight_lines(code, hint, dark).join("\n");
+    let mut guard = CACHE.lock().unwrap();
+    let (map, bytes) = guard.get_or_insert_with(Default::default);
+    if *bytes + html.len() > MAX_BYTES {
+        map.clear();
+        *bytes = 0;
+    }
+    *bytes += html.len();
+    map.insert(key, html.clone());
+    html
 }
 
 #[cfg(test)]

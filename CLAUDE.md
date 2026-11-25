@@ -22,7 +22,7 @@ with an NVIDIA GPU.
 - `src/ui/`: `mod.rs` (launch, root `App`), `state.rs` (signals), `actions.rs` (sending, runs,
   wake-ups, rewind/edit), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
   unit-tested), `transcript.rs`, `composer.rs`, `panes/` (info, diff, terminal, files, tasks),
-  `automation.rs` (test bridge). Styles: `assets/style.css` (palette in CSS variables at the top).
+  `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`). Styles: `assets/style.css` (palette in CSS variables at the top).
   Icons: `ui/icons.rs` (Lucide paths).
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
   `src/cli.rs` (`llama_code run|build|download|install|...`).
@@ -65,6 +65,12 @@ reinstall the release build so the KDE menu launcher runs the new version.
   `LLAMA_CODE_DATA_DIR`, `LLAMA_CODE_CONFIG_DIR`, `LLAMA_CODE_SESSIONS_DIR`.
 
 ## Dioxus / webview gotchas
+
+- `spawn` belongs to the component whose handler called it and dies when that component
+  unmounts (e.g. opening the Models page unmounts the chat). Long work started from UI
+  actions (runs, downloads, builds, terminal commands) uses `spawn_forever`.
+- Keep per-token updates out of broad signals: streamed text goes to `AppState::stream`
+  (read only by `Streaming`); views that just need "is a run active" read the `running` memo.
 
 - Text inputs are uncontrolled: update a signal in `oninput`, set the DOM value with
   `widgets::set_input_value`. Binding `value:` to a signal drops keystrokes when typing fast.

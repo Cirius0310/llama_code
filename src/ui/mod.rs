@@ -76,7 +76,7 @@ fn App() -> Element {
             mode: Arc::new(Mutex::new(initial.permission_mode)),
             tool_ctx: Default::default(),
             term_ctx: Default::default(),
-            vram_mib: build::gpu_vram_mib(),
+            vram_mib: Default::default(),
         })
     });
     let mut app = use_context_provider(|| {
@@ -95,11 +95,16 @@ fn App() -> Element {
         let nav = restored
             .as_ref()
             .map_or((Vec::new(), 0), |s| (vec![s.id.clone()], 0));
+        let session = Signal::new(restored.unwrap_or_else(|| Session::new(project)));
+        let run = Signal::new(state::RunState::default());
         AppState {
             config: Signal::new(initial.clone()),
             sessions: Signal::new(Session::list()),
-            session: Signal::new(restored.unwrap_or_else(|| Session::new(project))),
-            run: Signal::new(Default::default()),
+            session,
+            run,
+            stream: Signal::new(Default::default()),
+            running: Memo::new(move || run.read().running),
+            session_id: Memo::new(move || session.read().id.clone()),
             server: Signal::new(ServerStatus::Stopped),
             build: Signal::new(BuildState {
                 installed: build::installed_sha(),
@@ -130,6 +135,14 @@ fn App() -> Element {
         }
     });
     let core_wake = core.clone();
+    {
+        let core = core.clone();
+        use_hook(move || {
+            tokio::task::spawn_blocking(move || {
+                let _ = core.vram_mib.set(build::gpu_vram_mib());
+            });
+        });
+    }
     use_hook(move || {
         if app.config.read().check_updates_on_launch {
             actions::check_updates(app);
@@ -192,8 +205,8 @@ fn App() -> Element {
         let core = core_wake;
         use_effect(move || {
             let _ = app.tasks_rev.read();
-            let _ = app.session.read().id.len();
-            if !app.run.read().running {
+            let _ = (app.session_id)();
+            if !(app.running)() {
                 actions::wake(app, core.clone());
             }
         });
@@ -246,21 +259,36 @@ fn App() -> Element {
 fn Banner() -> Element {
     let app = use_app();
     let mut b = app.build;
-    let s = b.read().clone();
-    let last = s.log.last().cloned().unwrap_or_default();
+    // Settings that couldn't be read at startup (the file was moved aside).
+    let mut config_error = use_signal(crate::config::load_error);
+    if let Some(e) = config_error() {
+        return rsx! {
+            div { class: "strip error",
+                span { class: "strip-text", "{e}" }
+                button { class: "btn small ghost", onclick: move |_| config_error.set(None), "Dismiss" }
+            }
+        };
+    }
+    // Everything but the log (cloning thousands of log lines on each new line
+    // of a build is slow); the log tail only when it's shown.
+    let (s, last, log_tail) = {
+        let r = b.read();
+        let tail = if r.show_log {
+            let n = r.log.len();
+            r.log[n.saturating_sub(200)..].join("\n")
+        } else {
+            String::new()
+        };
+        (
+            r.clone_without_log(),
+            r.log.last().cloned().unwrap_or_default(),
+            tail,
+        )
+    };
     let toggle_log = move |_| {
         let v = !b.read().show_log;
         b.write().show_log = v;
     };
-    let log_tail: String = s
-        .log
-        .iter()
-        .rev()
-        .take(200)
-        .rev()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
     let content = if s.building {
         rsx! {
             div { class: "strip",
@@ -304,7 +332,7 @@ fn Banner() -> Element {
     };
     rsx! {
         {content}
-        if s.show_log && !s.log.is_empty() {
+        if s.show_log && !log_tail.is_empty() {
             div { class: "strip-log", pre { "{log_tail}" } }
         }
     }

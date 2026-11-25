@@ -248,17 +248,23 @@ impl Accumulator {
 }
 
 /// Split an SSE byte buffer into complete `data:` payloads, leaving any partial line in `buf`.
-pub fn drain_sse_lines(buf: &mut String) -> Vec<String> {
+/// Works on bytes so a multi-byte UTF-8 character split across network chunks is only decoded
+/// once its line is complete; the consumed prefix is removed in one pass.
+pub fn drain_sse_lines(buf: &mut Vec<u8>) -> Vec<String> {
     let mut out = Vec::new();
-    while let Some(pos) = buf.find('\n') {
-        let line: String = buf.drain(..=pos).collect();
-        let line = line.trim_end_matches(['\n', '\r']);
+    let mut start = 0;
+    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel;
+        let line = String::from_utf8_lossy(&buf[start..end]);
+        let line = line.trim_end_matches('\r');
         if let Some(data) = line.strip_prefix("data:") {
             out.push(data.trim_start().to_string());
         } else if line.starts_with("error:") {
             out.push(line.to_string());
         }
+        start = end + 1;
     }
+    buf.drain(..start);
     out
 }
 
@@ -305,7 +311,7 @@ pub async fn stream_chat(
     base_url: &str,
     req: ChatRequest<'_>,
     cancel: &CancellationToken,
-    mut on_event: impl FnMut(StreamEvent),
+    on_event: impl FnMut(StreamEvent),
 ) -> Result<(ChatMessage, Option<Usage>, Option<String>)> {
     let body = request_body(&req);
 
@@ -328,8 +334,22 @@ pub async fn stream_chat(
         bail!("llama-server returned {status}: {msg}");
     }
 
-    let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    read_sse(resp.bytes_stream(), cancel, on_event).await
+}
+
+/// Read an SSE body into the assistant message. A body that ends without `[DONE]` or a
+/// `finish_reason` is an error: the reply (and any tool-call arguments) may be cut off.
+async fn read_sse<S, B, E>(
+    mut stream: S,
+    cancel: &CancellationToken,
+    mut on_event: impl FnMut(StreamEvent),
+) -> Result<(ChatMessage, Option<Usage>, Option<String>)>
+where
+    S: futures::Stream<Item = std::result::Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let mut buf: Vec<u8> = Vec::new();
     let mut acc = Accumulator::default();
     let mut done = false;
     while !done {
@@ -339,7 +359,7 @@ pub async fn stream_chat(
         };
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|e| anyhow!("stream error: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&chunk));
+        buf.extend_from_slice(chunk.as_ref());
         for data in drain_sse_lines(&mut buf) {
             if data == "[DONE]" {
                 done = true;
@@ -357,6 +377,9 @@ pub async fn stream_chat(
             }
         }
     }
+    if !done && acc.finish_reason.is_none() {
+        bail!("llama-server closed the stream before the reply finished");
+    }
     Ok(acc.into_message())
 }
 
@@ -366,12 +389,47 @@ mod tests {
 
     #[test]
     fn sse_lines_handle_partial_chunks() {
-        let mut buf = String::from("data: {\"a\":1}\n\ndata: {\"b\"");
+        let mut buf = b"data: {\"a\":1}\n\ndata: {\"b\"".to_vec();
         let lines = drain_sse_lines(&mut buf);
         assert_eq!(lines, vec!["{\"a\":1}".to_string()]);
-        assert_eq!(buf, "data: {\"b\"");
-        buf.push_str(":2}\n");
+        assert_eq!(buf, b"data: {\"b\"");
+        buf.extend_from_slice(b":2}\r\n");
         assert_eq!(drain_sse_lines(&mut buf), vec!["{\"b\":2}".to_string()]);
+        assert!(buf.is_empty());
+    }
+
+    fn chunks(parts: Vec<Vec<u8>>) -> impl futures::Stream<Item = Result<Vec<u8>, String>> + Unpin {
+        futures::stream::iter(parts.into_iter().map(Ok))
+    }
+
+    #[tokio::test]
+    async fn multibyte_char_split_across_chunks_survives() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"olá ✓\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let bytes = body.as_bytes();
+        // Split inside the 3-byte check mark.
+        let cut = body.find('✓').unwrap() + 1;
+        let parts = vec![bytes[..cut].to_vec(), bytes[cut..].to_vec()];
+        let cancel = CancellationToken::new();
+        let (msg, _, finish) = read_sse(chunks(parts), &cancel, |_| {}).await.unwrap();
+        assert_eq!(msg.content.as_deref(), Some("olá ✓"));
+        assert_eq!(finish.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn stream_that_ends_early_is_an_error() {
+        let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\": \\\"rm -rf bu\"}}]}}]}\n\n";
+        let cancel = CancellationToken::new();
+        let err = read_sse(chunks(vec![body.as_bytes().to_vec()]), &cancel, |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("before the reply finished"), "{err}");
+
+        // A finish_reason without [DONE] is still a complete reply.
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let (msg, _, _) = read_sse(chunks(vec![body.as_bytes().to_vec()]), &cancel, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(msg.content.as_deref(), Some("hi"));
     }
 
     #[test]

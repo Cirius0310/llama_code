@@ -269,6 +269,7 @@ pub async fn compact_messages(
         &job.messages[start..c.at],
         job.previous.map(|p| p.summary.as_str()),
         job.n_ctx,
+        job.ratio,
         job.focus,
         effort_kwargs(job.summary_effort),
         cancel,
@@ -389,6 +390,10 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let mut overflow_retried = false;
     // The "context is full" warning is shown once per run.
     let mut warned_full = false;
+    // Untrimmed estimate when compaction last failed. It isn't tried again until the
+    // conversation has grown by a tenth of the window, so a failing summary doesn't
+    // cost a model call before every step.
+    let mut compact_failed_at: Option<u64> = None;
 
     'outer: for iteration in 0..run.max_iterations {
         // Background commands that ended since the last request.
@@ -401,12 +406,13 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             // Cheapest first: drop old tool outputs if that is enough.
             if try_clear(&mut run, overhead, ratio, n_ctx, true) {
                 let _ = events.send(AgentEvent::Cleared(run.clear_before));
-            } else {
-                shrink(&mut run, &events, est, overhead, ratio, n_ctx, &mut warned_full, false, &cancel).await;
+            } else if retry_compaction(compact_failed_at, est, n_ctx) {
+                let ok = shrink(&mut run, &events, est, overhead, ratio, n_ctx, &mut warned_full, false, &cancel).await;
                 if cancel.is_cancelled() {
                     cancelled = true;
                     break;
                 }
+                compact_failed_at = (!ok).then_some(est);
             }
             est = untrimmed_estimate(&run, overhead, ratio);
         }
@@ -452,7 +458,10 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                 // the ratio, compact now and retry this step once.
                 overflow_retried = true;
                 ratio = ratio.max(n_ctx / sent_chars.max(1) as f64).min(0.65);
-                shrink(&mut run, &events, n_ctx as u64, overhead, ratio, n_ctx, &mut warned_full, true, &cancel).await;
+                let ok = shrink(&mut run, &events, n_ctx as u64, overhead, ratio, n_ctx, &mut warned_full, true, &cancel).await;
+                if !ok {
+                    compact_failed_at = Some(untrimmed_estimate(&run, overhead, ratio));
+                }
                 continue;
             }
             Err(e) => {
@@ -607,8 +616,14 @@ async fn execute(run: &AgentRun, name: &str, raw_args: &str, args: &Value) -> To
     tools::execute(name, raw_args, &run.ctx).await
 }
 
+/// Should a proactive compaction run, given the estimate when it last failed?
+fn retry_compaction(failed_at: Option<u64>, est: u64, n_ctx: f64) -> bool {
+    failed_at.is_none_or(|f| est as f64 >= f as f64 + 0.1 * n_ctx)
+}
+
 /// Summarize older turns during a run, reporting progress through `events`. If
 /// nothing older can be summarized, old tool outputs are cleared as a last resort.
+/// Returns whether the context was made smaller.
 #[allow(clippy::too_many_arguments)]
 async fn shrink(
     run: &mut AgentRun,
@@ -620,7 +635,7 @@ async fn shrink(
     warned: &mut bool,
     force: bool,
     cancel: &tokio_util::sync::CancellationToken,
-) {
+) -> bool {
     let _ = events.send(AgentEvent::Compacting);
     let todos = run.ctx.todos.lock().unwrap().clone();
     let res = compact_messages(
@@ -649,24 +664,30 @@ async fn shrink(
         Ok(Some(c)) => {
             run.compactions.push(c.clone());
             let _ = events.send(AgentEvent::Compacted(c));
+            true
         }
         Ok(None) => {
             if try_clear(run, overhead, ratio, n_ctx, false) {
                 let _ = events.send(AgentEvent::Cleared(run.clear_before));
-            } else if tokens_before as f64 > 0.95 * n_ctx && !*warned {
+                return true;
+            }
+            if tokens_before as f64 > 0.95 * n_ctx && !*warned {
                 // Only worth a word when the next request may really not fit.
                 *warned = true;
                 let _ = events.send(AgentEvent::Error(
                     "The context is nearly full and there is nothing older to summarize. Consider starting a new session.".into(),
                 ));
             }
+            false
         }
-        Err(e) if !cancel.is_cancelled() => {
-            let _ = events.send(AgentEvent::Error(format!(
-                "Could not compact the conversation: {e}"
-            )));
+        Err(e) => {
+            if !cancel.is_cancelled() {
+                let _ = events.send(AgentEvent::Error(format!(
+                    "Could not compact the conversation: {e}"
+                )));
+            }
+            false
         }
-        Err(_) => {}
     }
 }
 
@@ -866,6 +887,44 @@ mod tests {
         assert_eq!(res.compactions.len(), 1);
         assert_eq!(res.compactions[0].at, 2);
         assert_eq!(res.messages.len(), 4, "full history is kept for display");
+    }
+
+    #[tokio::test]
+    async fn failed_compaction_is_not_retried_every_step() {
+        let (url, seen) = mock_server(|req, _| {
+            if is_summary_request(req) {
+                Reply::Text("bad", 900) // rejected: too short, no sections
+            } else if req["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .count()
+                < 3
+            {
+                Reply::Call("LS", "{}")
+            } else {
+                Reply::Text("Done.", 500)
+            }
+        })
+        .await;
+        let (run, _d) = agent(url, long_history(), 4000);
+        let (res, notes) = run_collect(run).await;
+        let reqs = seen.lock().unwrap().clone();
+        let summaries = reqs.iter().filter(|r| is_summary_request(r)).count();
+        assert_eq!(summaries, 2, "one summarize call (two attempts), not one per step");
+        assert_eq!(reqs.len() - summaries, 4, "three tool steps and the final reply");
+        assert_eq!(notes.iter().filter(|n| *n == "compacting").count(), 1, "{notes:?}");
+        assert_eq!(res.messages.last().unwrap().content.as_deref(), Some("Done."));
+        let summary_req = reqs.iter().find(|r| is_summary_request(r)).unwrap();
+        assert!(summary_req["max_tokens"].as_u64().is_some_and(|t| t <= 8_192));
+    }
+
+    #[test]
+    fn compaction_retries_after_growth() {
+        assert!(retry_compaction(None, 100, 1000.0));
+        assert!(!retry_compaction(Some(900), 950, 1000.0));
+        assert!(retry_compaction(Some(900), 1000, 1000.0));
     }
 
     #[tokio::test]

@@ -21,6 +21,25 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Whether a link target is safe to make clickable: web, mail and relative links
+/// only (not `javascript:` and other schemes, which would run in the app).
+fn safe_link(dest: &str) -> bool {
+    // Browsers ignore whitespace and control characters inside the scheme.
+    let d: String = dest
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let scheme = d
+        .split_once(':')
+        .map(|(s, _)| s)
+        .filter(|s| !s.contains(['/', '?', '#']));
+    match scheme {
+        None => true,
+        Some(s) => matches!(s, "http" | "https" | "mailto"),
+    }
+}
+
 /// Render markdown to HTML. Raw HTML is escaped; fenced code is highlighted.
 pub fn to_html(md: &str, dark: bool) -> String {
     to_html_in(md, dark, None)
@@ -34,6 +53,8 @@ pub fn to_html_in(md: &str, dark: bool, project: Option<&Path>) -> String {
     let mut code: Option<(String, String)> = None;
     // Image that won't be shown: (address, alt text so far).
     let mut skipped: Option<(String, String)> = None;
+    // Inside a link whose target isn't safe: its text is kept, the link isn't.
+    let mut unsafe_link = false;
     for ev in Parser::new_ext(md, options()) {
         if let Some((_, alt)) = skipped.as_mut() {
             match ev {
@@ -56,6 +77,10 @@ pub fn to_html_in(md: &str, dark: bool, project: Option<&Path>) -> String {
             continue;
         }
         match ev {
+            Event::Start(Tag::Link { ref dest_url, .. }) if !safe_link(dest_url) => {
+                unsafe_link = true;
+            }
+            Event::End(TagEnd::Link) if unsafe_link => unsafe_link = false,
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
@@ -131,6 +156,19 @@ mod tests {
         assert!(h.contains("<strong>b</strong>"));
         assert!(h.contains("code-block"));
         assert!(h.contains("<span"));
+    }
+
+    #[test]
+    fn unsafe_links_are_not_clickable() {
+        let h = super::to_html(
+            "[a](javascript:alert(1)) [b](<JaVa Script:x>) [c](https://example.com) [d](src/main.rs) [e](data:text/html,x)",
+            true,
+        );
+        assert_eq!(h.matches("<a ").count(), 2, "{h}");
+        assert!(!h.contains("data:text"), "{h}");
+        assert!(h.contains(r#"<a href="https://example.com">c</a>"#), "{h}");
+        assert!(h.contains(r#"<a href="src/main.rs">d</a>"#), "{h}");
+        assert!(h.contains('a') && h.contains('b') && h.contains('e'));
     }
 
     #[test]

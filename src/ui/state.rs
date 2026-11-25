@@ -26,7 +26,8 @@ pub struct Core {
     pub tool_ctx: Mutex<HashMap<String, ToolContext>>,
     /// Shell contexts for the Terminal pane, per tab.
     pub term_ctx: Mutex<HashMap<u64, ToolContext>>,
-    pub vram_mib: Option<u64>,
+    /// GPU memory, detected in the background at startup (nvidia-smi is slow).
+    pub vram_mib: std::sync::OnceLock<Option<u64>>,
 }
 
 impl Core {
@@ -114,9 +115,6 @@ pub struct RunState {
     pub started: Option<Instant>,
     /// When the current phase (thinking, writing, preparing a tool…) began.
     pub phase: Option<Instant>,
-    pub content: String,
-    pub reasoning: String,
-    pub streaming_tool: Option<String>,
     pub running_tools: HashSet<String>,
     pub tool_started: HashMap<String, Instant>,
     pub pending: Option<PendingPermission>,
@@ -131,6 +129,16 @@ impl RunState {
     }
 }
 
+/// The reply being generated right now. Kept apart from `RunState` so streamed
+/// text only re-renders the live part of the transcript, not the whole view.
+#[derive(Default, Clone, PartialEq)]
+pub struct StreamState {
+    pub content: String,
+    pub reasoning: String,
+    /// Tool call the model is writing the arguments of.
+    pub tool: Option<String>,
+}
+
 #[derive(Default, Clone, PartialEq)]
 pub struct BuildState {
     pub installed: Option<String>,
@@ -141,6 +149,22 @@ pub struct BuildState {
     pub error: Option<String>,
     pub dismissed: bool,
     pub show_log: bool,
+}
+
+impl BuildState {
+    /// A copy with an empty log (the log can be thousands of lines).
+    pub fn clone_without_log(&self) -> BuildState {
+        BuildState {
+            installed: self.installed.clone(),
+            remote: self.remote.clone(),
+            checking: self.checking,
+            building: self.building,
+            log: Vec::new(),
+            error: self.error.clone(),
+            dismissed: self.dismissed,
+            show_log: self.show_log,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -220,6 +244,12 @@ pub struct AppState {
     pub sessions: Signal<Vec<SessionSummary>>,
     pub session: Signal<Session>,
     pub run: Signal<RunState>,
+    /// Text of the reply being generated (updated a few times a second).
+    pub stream: Signal<StreamState>,
+    /// `run.running`, for views that only need to know whether a run is active.
+    pub running: Memo<bool>,
+    /// Id of the open session, for views that don't depend on its contents.
+    pub session_id: Memo<String>,
     pub server: Signal<ServerStatus>,
     pub build: Signal<BuildState>,
     pub view: Signal<View>,

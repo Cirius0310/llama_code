@@ -154,7 +154,9 @@ impl Session {
     fn write(&self) -> Result<()> {
         std::fs::create_dir_all(sessions_dir())?;
         let tmp = Self::path(&self.id).with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        // Compact JSON: sessions with images are large, and pretty-printing them
+        // costs time on every save.
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
         std::fs::rename(tmp, Self::path(&self.id))?;
         Ok(())
     }
@@ -169,23 +171,57 @@ impl Session {
     }
 
     pub fn list() -> Vec<SessionSummary> {
+        /// The fields the sidebar needs; serde skips the rest of the file
+        /// (messages, images, tool output) without building it.
+        #[derive(Deserialize)]
+        struct Head {
+            id: String,
+            title: String,
+            project: PathBuf,
+            updated: DateTime<Local>,
+            #[serde(default)]
+            pinned: bool,
+        }
+        /// Summaries by file, valid while its modification time and size match.
+        type Cache = HashMap<PathBuf, (std::time::SystemTime, u64, SessionSummary)>;
+        static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+
         let Ok(rd) = std::fs::read_dir(sessions_dir()) else {
             return Vec::new();
         };
-        let mut out: Vec<SessionSummary> = rd
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| {
-                let s: Session = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
-                Some(SessionSummary {
-                    id: s.id,
-                    title: s.title,
-                    project: s.project,
-                    updated: s.updated,
-                    pinned: s.pinned,
-                })
-            })
-            .collect();
+        let mut guard = CACHE.lock().unwrap();
+        let old = guard.take().unwrap_or_default();
+        let mut cache = Cache::new();
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            let (mtime, len) = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
+            let summary = match old.get(&path) {
+                Some((t, l, s)) if *t == mtime && *l == len => s.clone(),
+                _ => {
+                    let Some(h) = std::fs::read(&path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Head>(&b).ok())
+                    else {
+                        continue;
+                    };
+                    SessionSummary {
+                        id: h.id,
+                        title: h.title,
+                        project: h.project,
+                        updated: h.updated,
+                        pinned: h.pinned,
+                    }
+                }
+            };
+            cache.insert(path, (mtime, len, summary.clone()));
+            out.push(summary);
+        }
+        *guard = Some(cache);
         out.sort_by_key(|s| std::cmp::Reverse(s.updated));
         out
     }
@@ -235,5 +271,32 @@ mod tests {
         let mut tried = s;
         tried.title_attempts = crate::agent::title::MAX_ATTEMPTS;
         assert!(!tried.wants_generated_title());
+    }
+
+    #[test]
+    fn list_reads_summaries_and_notices_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        // Only this test sets the sessions directory.
+        unsafe { std::env::set_var("LLAMA_CODE_SESSIONS_DIR", dir.path()) };
+        let mut a = Session::new(PathBuf::from("/tmp/p"));
+        a.messages.push(ChatMessage::user("first question"));
+        a.save().unwrap();
+        let mut b = Session::new(PathBuf::from("/tmp/q"));
+        b.messages.push(ChatMessage::user("second"));
+        b.pinned = true;
+        b.save().unwrap();
+        std::fs::write(dir.path().join("broken.json"), "{not json").unwrap();
+        let l = Session::list();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].id, b.id, "newest first");
+        assert!(l[0].pinned);
+        assert_eq!(l[1].title, "first question");
+        // A rename is seen on the next listing (the file changed).
+        a.title = "Renamed".into();
+        a.save_meta().unwrap();
+        let l = Session::list();
+        assert!(l.iter().any(|s| s.id == a.id && s.title == "Renamed"), "{l:?}");
+        Session::delete(&b.id).unwrap();
+        assert_eq!(Session::list().len(), 1);
     }
 }

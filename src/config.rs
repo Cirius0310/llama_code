@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::permissions::PermissionMode;
@@ -184,25 +187,93 @@ impl Default for Config {
     }
 }
 
+/// Why the config file could not be read at startup, if it couldn't.
+static LOAD_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// The error from the last config file that failed to parse (it was moved to
+/// `config.toml.bad` and defaults were used instead).
+pub fn load_error() -> Option<String> {
+    LOAD_ERROR.lock().unwrap().clone()
+}
+
+/// Write `bytes` to `path` via a temporary file in the same directory and a rename,
+/// so readers never see a half-written file and a running binary can be replaced.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = parent.join(name);
+    let res = (|| -> Result<()> {
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+        f.write_all(bytes)
+            .and_then(|_| f.sync_all())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Path a config file that failed to parse is moved to.
+fn bad_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bad");
+    path.with_file_name(name)
+}
+
 impl Config {
     pub fn load() -> Self {
-        let path = config_path();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                eprintln!("warning: could not parse {}: {e}", path.display());
-                Config::default()
-            }),
-            Err(_) => Config::default(),
+        let (cfg, err) = Self::load_from(&config_path());
+        if let Some(e) = err {
+            eprintln!("warning: {e}");
+            *LOAD_ERROR.lock().unwrap() = Some(e);
+        }
+        cfg
+    }
+
+    /// Read the config at `path`. A file that doesn't parse is moved aside to
+    /// `<name>.bad` (so saving the defaults can't overwrite it) and the error returned.
+    pub fn load_from(path: &Path) -> (Self, Option<String>) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return (Config::default(), None);
+        };
+        match toml::from_str(&text) {
+            Ok(cfg) => (cfg, None),
+            Err(e) => {
+                let bad = bad_path(path);
+                let moved = match std::fs::rename(path, &bad) {
+                    Ok(()) => format!("it was moved to {}", bad.display()),
+                    Err(re) => format!("moving it to {} failed: {re}", bad.display()),
+                };
+                let msg = format!(
+                    "Could not read settings from {}; using defaults ({moved}).\n{e}",
+                    path.display()
+                );
+                (Config::default(), Some(msg))
+            }
         }
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, toml::to_string_pretty(self)?)?;
-        Ok(())
+        self.save_to(&config_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        write_atomic(path, toml::to_string_pretty(self)?.as_bytes())
     }
 
     /// Settings of the selected model (defaults if it has none yet).
@@ -281,5 +352,38 @@ mod tests {
         c.model_path = Some(PathBuf::from("/m/other.gguf"));
         assert_eq!(c.effective_ctx(), 65536);
         assert_eq!(c.model_settings().sampling, Sampling::default());
+    }
+
+    #[test]
+    fn bad_config_is_moved_aside_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let broken = "ctx_size = \"not a number\"\n[[[\n";
+        std::fs::write(&path, broken).unwrap();
+        let (cfg, err) = Config::load_from(&path);
+        assert_eq!(cfg, Config::default());
+        let err = err.expect("parse error reported");
+        assert!(err.contains("config.toml.bad"), "{err}");
+        let bad = dir.path().join("config.toml.bad");
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), broken);
+        assert!(!path.exists());
+        // Saving the defaults afterwards leaves the broken file alone.
+        cfg.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), broken);
+        let (again, err) = Config::load_from(&path);
+        assert_eq!((again, err), (Config::default(), None));
+        // No temp files left behind.
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn missing_config_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, err) = Config::load_from(&dir.path().join("config.toml"));
+        assert_eq!((cfg, err), (Config::default(), None));
     }
 }

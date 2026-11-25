@@ -188,7 +188,7 @@ pub async fn grep(args: &Value, ctx: &ToolContext) -> ToolOutput {
                     let mut last_printed: Option<usize> = None;
                     for &h in &hits {
                         let start = h.saturating_sub(context);
-                        let end = (h + context).min(lines.len() - 1);
+                        let end = h.saturating_add(context).min(lines.len() - 1);
                         if let Some(lp) = last_printed
                             && start > lp + 1
                         {
@@ -270,5 +270,18 @@ mod tests {
         assert_eq!(out.content, "src/main.rs:2:    println!(\"hello\");");
         let out = grep(&json!({"pattern":"HELLO","case_insensitive":true,"output_mode":"count","glob":"main.rs"}), &ctx).await;
         assert_eq!(out.content, "src/main.rs:1");
+    }
+
+    #[tokio::test]
+    async fn grep_huge_context_does_not_overflow() {
+        let (_d, ctx) = setup();
+        let out = grep(
+            &json!({"pattern":"println","output_mode":"content","context":u64::MAX,"glob":"main.rs"}),
+            &ctx,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("src/main.rs:2:"), "{}", out.content);
+        assert!(out.content.contains("src/main.rs-3-}"), "{}", out.content);
     }
 }

@@ -1,5 +1,7 @@
 //! Conversation view: user bubbles, assistant text, grouped tool calls.
 
+use std::time::Instant;
+
 use chrono::{DateTime, Local};
 
 use dioxus::prelude::*;
@@ -90,16 +92,16 @@ pub fn reasoning_preview(text: &str) -> String {
 #[component]
 pub fn ChatView() -> Element {
     let app = use_app();
-    let session_id = use_memo(move || app.session.read().id.clone());
+    let session_id = app.session_id;
     use_effect(move || {
         let _ = session_id();
         document::eval(SCROLL_JS);
     });
-    let _tick = app.tick.read();
+    super::automation::count_render("chat");
     let dark = app.config.read().theme != "light";
     let session = app.session.read();
     let run = app.run.read();
-    let list = blocks::build(
+    let list = blocks::build_keyed(
         &session.messages,
         &session.tool_results,
         &session.compactions,
@@ -110,18 +112,13 @@ pub fn ChatView() -> Element {
         },
     );
     let n = list.len();
-    // Elapsed time of the step currently running (for the spinner line).
-    let active_elapsed = run
+    // When the step running right now started (for the spinner line's timer).
+    let active_since = run
         .tool_started
         .iter()
         .filter(|(id, _)| run.running_tools.contains(*id))
-        .map(|(_, t)| t.elapsed().as_secs())
-        .max();
-    let phase_elapsed = run
-        .phase
-        .or(run.started)
-        .map(|t| t.elapsed().as_secs())
-        .unwrap_or(0);
+        .map(|(_, t)| *t)
+        .min();
     let todos = session.todos.clone();
     let show_todos =
         !todos.is_empty() && (run.running || todos.iter().any(|t| t.status != "completed"));
@@ -137,35 +134,26 @@ pub fn ChatView() -> Element {
                     if empty {
                         EmptyState { project: project.clone() }
                     }
-                    for (i, b) in list.into_iter().enumerate() {
+                    for (i, (key, b)) in list.into_iter().enumerate() {
                         match b {
-                            Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{i}", idx, text, images, time, busy: run.running } },
-                            Block::Reply { text, time } => rsx! { ReplyActions { key: "{i}", text, time } },
-                            Block::Notice { task_id, summary, time } => rsx! { TaskNoticeRow { key: "{i}", task_id, summary, time } },
-                            Block::Text(t) => rsx! { div { key: "{i}", class: "md", dangerous_inner_html: to_html_in(&t, dark, Some(&project_path)) } },
-                            Block::Thinking(t) => rsx! { Thinking { key: "{i}", text: t, live: false } },
-                            Block::Compacted(c) => rsx! { CompactedDivider { key: "{i}", compaction: c, dark } },
+                            Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{key}", idx, text, images, time, busy: run.running } },
+                            Block::Reply { text, time } => rsx! { ReplyActions { key: "{key}", text, time } },
+                            Block::Notice { task_id, summary, time } => rsx! { TaskNoticeRow { key: "{key}", task_id, summary, time } },
+                            Block::Text(t) => rsx! { Markdown { key: "{key}", text: t, dark, project: project_path.clone() } },
+                            Block::Thinking(t) => rsx! { Thinking { key: "{key}", text: t, live: false } },
+                            Block::Compacted(c) => rsx! { CompactedDivider { key: "{key}", compaction: c, dark } },
                             Block::Tools(steps) => rsx! {
                                 ToolGroup {
-                                    key: "{i}",
+                                    key: "{key}",
                                     steps,
-                                    elapsed: if i + 1 == n { active_elapsed } else { None },
+                                    since: if i + 1 == n { active_since } else { None },
                                     dark,
                                 }
                             },
                         }
                     }
                     if run.running {
-                        Streaming {
-                            content: run.content.clone(),
-                            reasoning: run.reasoning.clone(),
-                            tool: run.streaming_tool.clone(),
-                            status: run.status.clone(),
-                            busy_tool: !run.running_tools.is_empty() || has_pending,
-                            elapsed: phase_elapsed,
-                            dark,
-                            project: project_path.clone(),
-                        }
+                        Streaming { dark, project: project_path.clone() }
                     }
                     if let Some(err) = run.error.clone() {
                         div { class: "error-line", Icon { name: "close", size: 15 } span { "{err}" } }
@@ -183,6 +171,21 @@ pub fn ChatView() -> Element {
             }
         }
     }
+}
+
+/// A finished piece of assistant text. Re-renders only when the text changes.
+#[component]
+fn Markdown(text: String, dark: bool, project: std::path::PathBuf) -> Element {
+    let html = to_html_in(&text, dark, Some(&project));
+    rsx! { div { class: "md", dangerous_inner_html: "{html}" } }
+}
+
+/// Seconds since `since`, updated once a second while a run is active.
+#[component]
+fn Elapsed(since: Instant) -> Element {
+    let app = use_app();
+    let _tick = app.tick.read();
+    rsx! { span { class: "tg-time", "{elapsed_label(since.elapsed().as_secs())}" } }
 }
 
 #[component]
@@ -413,7 +416,7 @@ fn Thinking(text: String, live: bool) -> Element {
 }
 
 #[component]
-fn ToolGroup(steps: Vec<Step>, elapsed: Option<u64>, dark: bool) -> Element {
+fn ToolGroup(steps: Vec<Step>, since: Option<Instant>, dark: bool) -> Element {
     let mut app = use_app();
     // Dev aid: LLAMA_CODE_EXPAND_TOOLS opens every group (for screenshots).
     let mut open = use_signal(|| std::env::var("LLAMA_CODE_EXPAND_TOOLS").is_ok());
@@ -460,7 +463,7 @@ fn ToolGroup(steps: Vec<Step>, elapsed: Option<u64>, dark: bool) -> Element {
                         if name { span { key: "{i}", class: "tg-name", "{t}" } } else { span { key: "{i}", "{t}" } }
                     }
                 }
-                if let Some(e) = elapsed.filter(|_| is_active) { span { class: "tg-time", "{elapsed_label(e)}" } }
+                if let Some(t) = since.filter(|_| is_active) { Elapsed { since: t } }
                 if failed > 0 && !is_active { span { class: "tg-failed", "· {failed} failed" } }
                 Icon { name: if open() { "chevron-down" } else { "chevron-right" }, size: 14 }
                 if let Some(im) = thumb.filter(|_| !open() && !is_active) {
@@ -653,11 +656,11 @@ fn background_task_id(output: &str) -> Option<String> {
 fn LiveOutput() -> Element {
     let app = use_app();
     let _rev = app.tasks_rev.read();
-    let owner = app.session.read().id.clone();
+    let owner = (app.session_id)();
     let text = crate::tools::tasks::registry()
         .latest(&owner)
         .filter(|t| t.status() == crate::tools::tasks::TaskStatus::Running && !t.background)
-        .map(|t| t.output())
+        .map(|t| t.output_tail(16 * 1024))
         .unwrap_or_default();
     // Show the end of long output.
     let tail: String = {
@@ -706,26 +709,27 @@ pub fn CopyButton(text: String) -> Element {
     }
 }
 
+/// The reply being generated: live reasoning, text and what the agent is doing.
+/// Reads the stream itself, so new text re-renders only this part.
 #[component]
-fn Streaming(
-    content: String,
-    reasoning: String,
-    tool: Option<String>,
-    status: Option<String>,
-    busy_tool: bool,
-    elapsed: u64,
-    dark: bool,
-    project: std::path::PathBuf,
-) -> Element {
-    let html = to_html_in(&content, dark, Some(&project));
+fn Streaming(dark: bool, project: std::path::PathBuf) -> Element {
+    let app = use_app();
+    super::automation::count_render("streaming");
+    let stream = app.stream.read();
+    let run = app.run.read();
+    let content = &stream.content;
+    let reasoning = &stream.reasoning;
+    let busy_tool = !run.running_tools.is_empty() || run.pending.is_some();
+    let since = run.phase.or(run.started);
+    let html = to_html_in(content, dark, Some(&project));
     let thinking_now = !reasoning.is_empty()
         && content.is_empty()
-        && tool.is_none()
-        && status.is_none()
+        && stream.tool.is_none()
+        && run.status.is_none()
         && !busy_tool;
-    let line = if let Some(s) = status {
+    let line = if let Some(s) = run.status.clone() {
         Some(s)
-    } else if let Some(t) = tool {
+    } else if let Some(t) = &stream.tool {
         Some(format!("Preparing {t}"))
     } else if content.is_empty() && !busy_tool && !thinking_now {
         Some("Working".to_string())
@@ -734,7 +738,7 @@ fn Streaming(
     };
     rsx! {
         if !reasoning.is_empty() {
-            LiveThinking { text: reasoning, active: thinking_now, elapsed }
+            LiveThinking { text: reasoning.clone(), active: thinking_now, since }
         }
         if !content.is_empty() {
             div { class: "md", dangerous_inner_html: "{html}" }
@@ -743,7 +747,7 @@ fn Streaming(
             div { class: "muted-line active",
                 Spinner {}
                 span { class: "tg-text", "{l}" }
-                span { class: "tg-time", "{elapsed_label(elapsed)}" }
+                if let Some(t) = since { Elapsed { since: t } }
             }
         }
     }
@@ -752,7 +756,7 @@ fn Streaming(
 /// Reasoning of the message being generated: while the model is thinking it
 /// shows a spinner and, collapsed, the latest line of its reasoning.
 #[component]
-fn LiveThinking(text: String, active: bool, elapsed: u64) -> Element {
+fn LiveThinking(text: String, active: bool, since: Option<Instant>) -> Element {
     let mut open = use_signal(|| false);
     let preview = if active && !open() {
         reasoning_preview(&text)
@@ -764,7 +768,7 @@ fn LiveThinking(text: String, active: bool, elapsed: u64) -> Element {
             button { class: "muted-line", onclick: move |_| open.set(!open()),
                 if active { Spinner {} }
                 span { if active { "Thinking" } else { "Thought" } }
-                if active { span { class: "tg-time", "{elapsed_label(elapsed)}" } }
+                if let Some(t) = since.filter(|_| active) { Elapsed { since: t } }
                 Icon { name: if open() { "chevron-down" } else { "chevron-right" }, size: 14 }
             }
             if open() {

@@ -232,22 +232,41 @@ pub struct RunView<'a> {
     pub pending: Option<&'a str>,
 }
 
+#[cfg(test)]
 pub fn build(
     messages: &[ChatMessage],
     results: &HashMap<String, ToolOutput>,
     compactions: &[Compaction],
     run: &RunView,
 ) -> Vec<Block> {
-    let mut blocks: Vec<Block> = Vec::new();
-    let images: Vec<ViewImage> = conversation_images(messages, None);
-    let images_of = |i: usize| -> Vec<ViewImage> {
-        let prefix = format!("m{i}:");
-        images
-            .iter()
-            .filter(|v| v.key.starts_with(&prefix))
-            .cloned()
-            .collect()
-    };
+    build_keyed(messages, results, compactions, run)
+        .into_iter()
+        .map(|(_, b)| b)
+        .collect()
+}
+
+/// Like `build`, with a stable key per block (from message indices and tool call
+/// ids, not list positions), so a view's local state (an open group, an edit in
+/// progress) stays with its block when blocks are inserted before it.
+pub fn build_keyed(
+    messages: &[ChatMessage],
+    results: &HashMap<String, ToolOutput>,
+    compactions: &[Compaction],
+    run: &RunView,
+) -> Vec<(String, Block)> {
+    let mut blocks: Vec<(String, Block)> = Vec::new();
+    // Images per message index ("m3:0" belongs to message 3).
+    let mut images: HashMap<usize, Vec<ViewImage>> = HashMap::new();
+    for v in conversation_images(messages, None) {
+        let msg = v.key[1..]
+            .split(':')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok());
+        if let Some(i) = msg {
+            images.entry(i).or_default().push(v);
+        }
+    }
+    let images_of = |i: usize| -> Vec<ViewImage> { images.get(&i).cloned().unwrap_or_default() };
     // Tool message index per call id (tool images live on those messages).
     let tool_msg: HashMap<&str, usize> = messages
         .iter()
@@ -265,23 +284,29 @@ pub fn build(
                     messages[p].role == "assistant" && messages[p].tool_calls.is_none()
                 }));
         if ends_turn && let Some((text, time)) = turn.take() {
-            blocks.push(Block::Reply { text, time });
+            blocks.push((format!("r{i}"), Block::Reply { text, time }));
         }
-        for c in compactions.iter().filter(|c| c.at == i) {
-            blocks.push(Block::Compacted(c.clone()));
+        for (j, c) in compactions.iter().enumerate().filter(|(_, c)| c.at == i) {
+            blocks.push((format!("c{j}"), Block::Compacted(c.clone())));
         }
         match m.role.as_str() {
-            "user" if m.notice_task().is_some() => blocks.push(Block::Notice {
-                task_id: m.notice_task().unwrap_or_default().to_string(),
-                summary: notice_summary(m.content.as_deref().unwrap_or("")),
-                time: m.time,
-            }),
-            "user" => blocks.push(Block::User {
-                idx: i,
-                text: m.content.clone().unwrap_or_default(),
-                images: images_of(i),
-                time: m.time,
-            }),
+            "user" if m.notice_task().is_some() => blocks.push((
+                format!("n{i}"),
+                Block::Notice {
+                    task_id: m.notice_task().unwrap_or_default().to_string(),
+                    summary: notice_summary(m.content.as_deref().unwrap_or("")),
+                    time: m.time,
+                },
+            )),
+            "user" => blocks.push((
+                format!("u{i}"),
+                Block::User {
+                    idx: i,
+                    text: m.content.clone().unwrap_or_default(),
+                    images: images_of(i),
+                    time: m.time,
+                },
+            )),
             "assistant" => {
                 let has_text = m.content.as_ref().is_some_and(|t| !t.trim().is_empty());
                 let has_calls = m.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
@@ -298,12 +323,12 @@ pub fn build(
                     (None, None) => {}
                 }
                 if let Some(r) = reasoning.filter(|_| thought.is_none()) {
-                    blocks.push(Block::Thinking(r));
+                    blocks.push((format!("th{i}"), Block::Thinking(r)));
                 }
                 if let Some(t) = m.content.as_ref().filter(|t| !t.trim().is_empty()) {
-                    blocks.push(Block::Text(t.clone()));
+                    blocks.push((format!("t{i}"), Block::Text(t.clone())));
                 }
-                for call in m.tool_calls.iter().flatten() {
+                for (k, call) in m.tool_calls.iter().flatten().enumerate() {
                     let result = results.get(&call.id).cloned();
                     let state = match &result {
                         Some(r) if r.content.contains("interrupted by the user") => {
@@ -328,8 +353,8 @@ pub fn build(
                         thought: thought.take(),
                     };
                     match blocks.last_mut() {
-                        Some(Block::Tools(steps)) => steps.push(step),
-                        _ => blocks.push(Block::Tools(vec![step])),
+                        Some((_, Block::Tools(steps))) => steps.push(step),
+                        _ => blocks.push((format!("g{i}:{k}"), Block::Tools(vec![step]))),
                     }
                 }
             }
@@ -339,10 +364,14 @@ pub fn build(
     if !run.running
         && let Some((text, time)) = turn
     {
-        blocks.push(Block::Reply { text, time });
+        blocks.push(("r-end".into(), Block::Reply { text, time }));
     }
-    for c in compactions.iter().filter(|c| c.at >= messages.len()) {
-        blocks.push(Block::Compacted(c.clone()));
+    for (j, c) in compactions
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.at >= messages.len())
+    {
+        blocks.push((format!("c{j}"), Block::Compacted(c.clone())));
     }
     blocks
 }
@@ -556,6 +585,27 @@ mod tests {
             matches!(&with_divider[2], Block::Compacted(c) if c.at == 4),
             "divider before message 4"
         );
+        // Keys follow the messages, not list positions: inserting the divider
+        // must not change the keys of the blocks around it.
+        let idle = RunView {
+            running: false,
+            running_tools: &HashSet::new(),
+            pending: None,
+        };
+        let keys = |c: &[Compaction]| -> Vec<String> {
+            build_keyed(&msgs, &results, c, &idle)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        let plain = keys(&[]);
+        let mut divided = keys(std::slice::from_ref(&comp));
+        divided.retain(|k| !k.starts_with('c'));
+        assert_eq!(plain, divided);
+        let mut unique = plain.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), plain.len(), "keys are unique: {plain:?}");
         let blocks = build(
             &msgs,
             &results,

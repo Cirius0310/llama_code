@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dioxus::prelude::*;
+use dioxus::core::spawn_forever;
 use tokio_util::sync::CancellationToken;
 
 use super::state::{
@@ -109,10 +110,10 @@ pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
 /// A background task of the open session ended while the agent was idle: tell
 /// the model and let it carry on (as Claude Code does).
 pub fn wake(app: AppState, core: Arc<Core>) {
-    if app.run.read().running {
+    if app.run.peek().running {
         return;
     }
-    let id = app.session.read().id.clone();
+    let id = app.session.peek().id.clone();
     if !crate::tools::tasks::registry().wake_pending(&id) {
         return;
     }
@@ -126,10 +127,72 @@ pub fn wake(app: AppState, core: Arc<Core>) {
     start_run(app, core);
 }
 
+/// How often streamed text is pushed to the view.
+const STREAM_FLUSH: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Streamed text received since the last flush to `AppState::stream`.
+#[derive(Default)]
+struct DeltaBuf {
+    content: String,
+    reasoning: String,
+    last_flush: Option<std::time::Instant>,
+}
+
+impl DeltaBuf {
+    fn is_empty(&self) -> bool {
+        self.content.is_empty() && self.reasoning.is_empty()
+    }
+
+    /// Whether enough time passed since the last flush to show new text now.
+    fn due(&self) -> bool {
+        self.last_flush.is_none_or(|t| t.elapsed() >= STREAM_FLUSH)
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        let at = self
+            .last_flush
+            .map_or_else(std::time::Instant::now, |t| t + STREAM_FLUSH);
+        tokio::time::Instant::from_std(at)
+    }
+
+    /// Append the buffered text to the live reply (one signal write).
+    fn flush(&mut self, app: AppState) {
+        if self.is_empty() {
+            return;
+        }
+        let (mut stream, mut run) = (app.stream, app.run);
+        let started = {
+            let mut s = stream.write();
+            let started = (s.content.is_empty() && !self.content.is_empty())
+                || (s.reasoning.is_empty() && !self.reasoning.is_empty());
+            s.reasoning.push_str(&self.reasoning);
+            s.content.push_str(&self.content);
+            started
+        };
+        if started {
+            run.write().new_phase();
+        }
+        self.content.clear();
+        self.reasoning.clear();
+        self.last_flush = Some(std::time::Instant::now());
+    }
+}
+
+/// Send the next queued message, if any.
+fn send_queued(app: AppState, core: Arc<Core>) {
+    let mut queue = app.queue;
+    if app.run.peek().running || queue.peek().is_empty() {
+        return;
+    }
+    let next = queue.write().remove(0);
+    submit(app, core, next);
+}
+
 /// Run the agent on the open session as it stands.
 fn start_run(app: AppState, core: Arc<Core>) {
     let mut session = app.session;
     let mut run = app.run;
+    let mut stream = app.stream;
     let mut server = app.server;
     let mut app = app;
     let cancel = CancellationToken::new();
@@ -141,14 +204,18 @@ fn start_run(app: AppState, core: Arc<Core>) {
         cancel: Some(cancel.clone()),
         ..Default::default()
     };
+    stream.set(Default::default());
 
     let cfg = app.config.read().clone();
-    spawn(async move {
+    // Not tied to the component that started it: leaving the chat view (e.g. for
+    // the Models page) must not drop the run's event loop.
+    spawn_forever(async move {
         let fail = move |msg: String| {
             let mut run = run;
             let mut w = run.write();
             w.running = false;
             w.status = None;
+            w.cancel = None;
             w.error = Some(msg);
         };
         let info = match start_server(app, core.clone(), &cfg).await {
@@ -167,6 +234,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
             let mut w = run.write();
             w.running = false;
             w.status = None;
+            w.cancel = None;
             return;
         }
         {
@@ -205,57 +273,54 @@ fn start_run(app: AppState, core: Arc<Core>) {
         session.write().model = Some(model_name);
         let base_url = agent_run.base_url.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(agent::run(agent_run, tx));
+        let agent_task = tokio::spawn(agent::run(agent_run, tx));
 
-        while let Some(ev) = rx.recv().await {
-            if session.read().id != session_id {
-                // The user switched away; keep the run's results on disk only.
-                if let AgentEvent::Finished(r) = ev {
-                    if let Ok(mut s) = Session::load(&session_id) {
-                        s.messages = r.messages;
-                        s.tool_results = r.tool_results;
-                        s.always_allow = r.always_allow;
-                        s.compactions = r.compactions;
-                        s.clear_before = r.clear_before;
-                        s.token_ratio = r.token_ratio;
-                        let _ = s.save();
+        let mut buf = DeltaBuf::default();
+        let mut finished = false;
+        loop {
+            // Streamed text is shown in batches (STREAM_FLUSH apart), so a fast
+            // model doesn't re-render the view once per token.
+            let ev = if buf.is_empty() {
+                rx.recv().await
+            } else {
+                tokio::select! {
+                    ev = rx.recv() => ev,
+                    _ = tokio::time::sleep_until(buf.deadline()) => {
+                        buf.flush(app);
+                        continue;
                     }
-                    *run.write() = RunState::default();
-                    app.refresh_sessions();
-                    generate_title(app, session_id, base_url);
-                    break;
                 }
-                continue;
-            }
+            };
+            let Some(ev) = ev else { break };
             match ev {
                 AgentEvent::ContentDelta(t) => {
-                    let mut w = run.write();
-                    if w.content.is_empty() {
-                        w.new_phase();
+                    buf.content.push_str(&t);
+                    if buf.due() {
+                        buf.flush(app);
                     }
-                    w.content.push_str(&t);
+                    continue;
                 }
                 AgentEvent::ReasoningDelta(t) => {
-                    let mut w = run.write();
-                    if w.reasoning.is_empty() {
-                        w.new_phase();
+                    buf.reasoning.push_str(&t);
+                    if buf.due() {
+                        buf.flush(app);
                     }
-                    w.reasoning.push_str(&t);
+                    continue;
                 }
+                _ => buf.flush(app),
+            }
+            match ev {
+                AgentEvent::ContentDelta(_) | AgentEvent::ReasoningDelta(_) => {}
                 AgentEvent::ToolCallStreaming(name) => {
-                    let mut w = run.write();
-                    if w.streaming_tool.as_deref() != Some(name.as_str()) {
-                        w.new_phase();
+                    if stream.peek().tool.as_deref() != Some(name.as_str()) {
+                        run.write().new_phase();
+                        stream.write().tool = Some(name);
                     }
-                    w.streaming_tool = Some(name);
                 }
                 AgentEvent::AssistantMessage(m) => {
                     session.write().messages.push(m);
-                    let mut w = run.write();
-                    w.new_phase();
-                    w.content.clear();
-                    w.reasoning.clear();
-                    w.streaming_tool = None;
+                    run.write().new_phase();
+                    stream.set(Default::default());
                 }
                 AgentEvent::ToolStart { id } => {
                     let mut w = run.write();
@@ -293,6 +358,9 @@ fn start_run(app: AppState, core: Arc<Core>) {
                     let mut s = session.write();
                     s.messages.push(message);
                     s.tool_results.insert(id, output);
+                    // Keep the turn so far on disk: a crash or closing the window
+                    // mid-run shouldn't lose it (its file edits are already made).
+                    let _ = s.save();
                 }
                 AgentEvent::Todos(t) => session.write().todos = t,
                 AgentEvent::TaskNotice(m) => session.write().messages.push(m),
@@ -317,7 +385,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
                 }
                 AgentEvent::Context(info) => {
                     // A compaction that turned out not to be worth it ends here.
-                    if run.read().status.as_deref() == Some("Compacting conversation") {
+                    if run.peek().status.as_deref() == Some("Compacting conversation") {
                         run.write().status = None;
                     }
                     session.write().context = Some(info);
@@ -328,6 +396,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
                     w.error = Some(e);
                 }
                 AgentEvent::Finished(r) => {
+                    finished = true;
                     {
                         let mut s = session.write();
                         s.messages = r.messages;
@@ -338,12 +407,10 @@ fn start_run(app: AppState, core: Arc<Core>) {
                         s.token_ratio = r.token_ratio;
                         let _ = s.save();
                     }
+                    stream.set(Default::default());
                     let mut w = run.write();
                     w.running = false;
                     w.pending = None;
-                    w.content.clear();
-                    w.reasoning.clear();
-                    w.streaming_tool = None;
                     w.running_tools.clear();
                     w.cancel = None;
                     w.started = None;
@@ -353,13 +420,36 @@ fn start_run(app: AppState, core: Arc<Core>) {
                     app.refresh_sessions();
                     generate_title(app, session_id.clone(), base_url.clone());
                     // Send the next queued message, unless the user pressed Stop.
-                    if !cancelled && !app.queue.read().is_empty() {
-                        let next = app.queue.write().remove(0);
-                        submit(app, core.clone(), next);
+                    if !cancelled {
+                        send_queued(app, core.clone());
                     }
                     break;
                 }
             }
+        }
+        if !finished {
+            // The agent ended without reporting back (it panicked): keep what it
+            // produced so far and let the user carry on.
+            let why = match agent_task.await {
+                Err(e) if e.is_panic() => {
+                    let p = e.into_panic();
+                    p.downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "unknown error".into())
+                }
+                Err(e) => e.to_string(),
+                Ok(()) => "it ended without a reply".into(),
+            };
+            if session.peek().id == session_id {
+                let _ = session.write().save();
+            }
+            stream.set(Default::default());
+            *run.write() = RunState {
+                error: Some(format!("The agent stopped unexpectedly: {why}")),
+                ..Default::default()
+            };
+            app.refresh_sessions();
         }
     });
 }
@@ -395,7 +485,7 @@ fn generate_title(app: AppState, session_id: String, base_url: String) {
         }
         busy.push(session_id.clone());
     }
-    spawn(async move {
+    spawn_forever(async move {
         let messages = snapshot.messages;
         let res = tokio::spawn(async move {
             agent::title::generate(&base_url, &messages, &CancellationToken::new()).await
@@ -557,10 +647,16 @@ pub fn new_session(app: AppState, project: Option<PathBuf>) {
 }
 
 pub fn open_session(app: AppState, id: &str) {
+    let mut app = app;
+    // The open session: just show it (also while it runs, e.g. coming back from
+    // the Models page).
+    if app.session.peek().id == id {
+        app.view.set(View::Chat);
+        return;
+    }
     if app.run.read().running {
         return;
     }
-    let mut app = app;
     match Session::load(id) {
         Ok(s) => {
             push_nav(app, &s.id);
@@ -595,7 +691,7 @@ pub fn delete_session(app: AppState, id: &str) {
 
 /// Ask the OS for a folder, then use it for the current (empty) or a new session.
 pub fn pick_project(app: AppState) {
-    spawn(async move {
+    spawn_forever(async move {
         let start = app.session.read().project.clone();
         let picked = rfd::AsyncFileDialog::new()
             .set_title("Choose a project folder")
@@ -622,7 +718,7 @@ pub fn check_updates(app: AppState) {
     }
     build.write().checking = true;
     build.write().installed = build::installed_sha();
-    spawn(async move {
+    spawn_forever(async move {
         let res = tokio::spawn(build::remote_head()).await;
         let mut w = build.write();
         w.checking = false;
@@ -649,7 +745,7 @@ pub fn start_build(app: AppState) {
         w.log.clear();
         w.dismissed = false;
     }
-    spawn(async move {
+    spawn_forever(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(build::build_latest(tx, CancellationToken::new()));
         while let Some(line) = rx.recv().await {
@@ -702,7 +798,7 @@ pub fn start_download(app: AppState, variant: Variant) {
     });
     let mut models_rev = app.models_rev;
     let mut config = app.config;
-    spawn(async move {
+    spawn_forever(async move {
         let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             download::download_variant(&variant, cancel, move |p| {
@@ -755,7 +851,7 @@ pub fn select_model(app: AppState, path: PathBuf) {
 
 /// Find the repo's vision projector and download it like a model variant.
 pub fn start_mmproj_download(app: AppState, repo: String) {
-    spawn(async move {
+    spawn_forever(async move {
         let r2 = repo.clone();
         match tokio::spawn(async move { crate::models::hf::list_mmproj(&r2).await }).await {
             Ok(Ok(files)) => match files.into_iter().next() {
@@ -954,7 +1050,7 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
         ..Default::default()
     };
     let cfg = app.config.read().clone();
-    spawn(async move {
+    spawn_forever(async move {
         let result: Result<Option<crate::agent::compact::Compaction>, String> = async {
             let info = start_server(app, core.clone(), &cfg).await?;
             let model_name = model_alias(&info.model);
@@ -1026,6 +1122,10 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
             Ok(None) => w.error = Some("Nothing older to summarize yet — the conversation is already as short as it can be.".into()),
             Err(_) if cancel.is_cancelled() => {}
             Err(e) => w.error = Some(e),
+        }
+        // Messages typed while compacting go out now.
+        if !cancel.is_cancelled() {
+            send_queued(app, core.clone());
         }
     });
 }

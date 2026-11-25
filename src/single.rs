@@ -26,11 +26,9 @@ pub fn socket_path() -> PathBuf {
         .join(format!("llama-code-{:016x}.sock", h.finish()))
 }
 
-/// Ask a running instance listening on `path` to come to the front.
-pub fn activate(path: &std::path::Path) -> bool {
-    let Ok(mut s) = UnixStream::connect(path) else {
-        return false;
-    };
+/// Ask the running instance connected on `s` to come to the front; true if it
+/// confirmed in time.
+fn activate(mut s: UnixStream) -> bool {
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
     if s.write_all(b"activate\n").is_err() {
         return false;
@@ -44,12 +42,24 @@ pub fn acquire() -> std::io::Result<Instance> {
 }
 
 pub fn acquire_at(path: &std::path::Path) -> std::io::Result<Instance> {
-    if activate(path) {
-        return Ok(Instance::Forwarded);
+    use std::io::ErrorKind;
+    match UnixStream::connect(path) {
+        // Someone is listening. A busy primary may answer late or not at all, but
+        // it is running: never take its socket away (a second window would follow).
+        Ok(s) => {
+            if !activate(s) {
+                eprintln!("note: the running Llama Code did not confirm the activation");
+            }
+            Ok(Instance::Forwarded)
+        }
+        // Nobody listens: the socket is stale (the app crashed or was killed).
+        Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+            let _ = std::fs::remove_file(path);
+            UnixListener::bind(path).map(Instance::Primary)
+        }
+        // Anything else (e.g. permissions): leave the file alone.
+        Err(_) => UnixListener::bind(path).map(Instance::Primary),
     }
-    // Nobody answered: the socket is stale (the app crashed or was killed).
-    let _ = std::fs::remove_file(path);
-    UnixListener::bind(path).map(Instance::Primary)
 }
 
 /// Answer one activation request; true if it asked us to show the window.
@@ -89,5 +99,19 @@ mod tests {
             .unwrap();
         assert!(matches!(second, Instance::Forwarded));
         assert!(server.await.unwrap(), "primary saw the activation");
+    }
+
+    #[test]
+    fn slow_primary_keeps_its_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("app.sock");
+        let Instance::Primary(listener) = acquire_at(&p).unwrap() else {
+            panic!("first launch must be primary");
+        };
+        // The primary never answers (busy): the second launch still forwards and
+        // the primary's socket stays in place.
+        assert!(matches!(acquire_at(&p).unwrap(), Instance::Forwarded));
+        assert!(p.exists());
+        drop(listener);
     }
 }

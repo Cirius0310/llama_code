@@ -396,8 +396,26 @@ fn SamplingSection(q: String) -> Element {
 fn LlamaSection(q: String) -> Element {
     let app = use_app();
     let core = use_core();
-    let b = app.build.read().clone();
-    let backend = use_hook(|| build::detect_backend().label());
+    let (b, log_tail) = {
+        let r = app.build.read();
+        let n = r.log.len();
+        let tail = if r.show_log {
+            r.log[n.saturating_sub(300)..].join("\n")
+        } else {
+            String::new()
+        };
+        (r.clone_without_log(), tail)
+    };
+    // Detecting the backend runs nvidia-smi, which can take a second or two.
+    let backend = use_resource(|| async {
+        tokio::task::spawn_blocking(|| build::detect_backend().label())
+            .await
+            .unwrap_or_default()
+    });
+    let backend = backend
+        .read()
+        .clone()
+        .unwrap_or_else(|| "Detecting…".into());
     let mut build_sig = app.build;
     let installed = b
         .installed
@@ -412,15 +430,6 @@ fn LlamaSection(q: String) -> Element {
         .unwrap_or("unknown")
         .to_string();
     let up_to_date = b.installed.is_some() && b.installed == b.remote;
-    let log_tail: String = b
-        .log
-        .iter()
-        .rev()
-        .take(300)
-        .rev()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
     let mut logs = use_signal(Vec::<String>::new);
     let status = match &*app.server.read() {
         ServerStatus::Stopped => "Stopped (starts with the next message)".to_string(),

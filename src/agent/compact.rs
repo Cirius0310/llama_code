@@ -653,22 +653,46 @@ fn strip_thinking(text: &str) -> &str {
     }
 }
 
+/// Sizes for a summary request at `ratio` tokens per character (calibrated on the
+/// server's own counts when known).
+#[derive(Debug, PartialEq)]
+pub struct SummaryLimits {
+    /// Characters of transcript to send.
+    pub transcript_chars: usize,
+    /// Longest acceptable summary, in characters.
+    pub summary_chars: usize,
+    /// Cap on generated tokens (thinking included), so a repetition loop can't
+    /// run until the context is full.
+    pub max_tokens: u32,
+}
+
+pub fn summary_limits(n_ctx: u64, ratio: f64) -> SummaryLimits {
+    let ratio = ratio.clamp(0.05, 1.0);
+    // Leave room for the instructions and the summary itself.
+    let budget_tokens = (n_ctx as f64 * 0.75) as u64 - 2_500.min(n_ctx / 4);
+    SummaryLimits {
+        transcript_chars: ((budget_tokens as f64 / ratio) as usize).max(2_000),
+        summary_chars: ((n_ctx as f64 * 0.15 / ratio) as usize).max(3_000),
+        max_tokens: (n_ctx / 4).clamp(1_024, 8_192) as u32,
+    }
+}
+
 /// Ask the model for a summary of `messages` (optionally building on a previous
 /// one). A summary that is malformed or too long is asked for once more.
+#[allow(clippy::too_many_arguments)]
 pub async fn summarize(
     base_url: &str,
     messages: &[ChatMessage],
     previous: Option<&str>,
     n_ctx: u64,
+    ratio: f64,
     focus: Option<&str>,
     template_kwargs: Option<serde_json::Value>,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    // Leave room for the instructions and a ~2k-token summary.
-    let budget_tokens = (n_ctx as f64 * 0.75) as u64 - 2_500.min(n_ctx / 4);
-    let max_chars = (budget_tokens as f64 * CHARS_PER_TOKEN) as usize;
-    let text = transcript(messages, previous, max_chars.max(2_000));
-    let max_summary = ((n_ctx as f64 * 0.15 * CHARS_PER_TOKEN) as usize).max(3_000);
+    let limits = summary_limits(n_ctx, ratio);
+    let text = transcript(messages, previous, limits.transcript_chars);
+    let max_summary = limits.summary_chars;
     let mut instructions = SUMMARY_INSTRUCTIONS.to_string();
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         instructions.push_str(&format!(
@@ -694,6 +718,7 @@ pub async fn summarize(
                 tools: &[],
                 sampling: &crate::config::Sampling {
                     temperature: Some(0.3),
+                    max_tokens: Some(limits.max_tokens),
                     ..Default::default()
                 },
                 template_kwargs: template_kwargs.clone(),
@@ -964,6 +989,24 @@ mod tests {
         assert!(ctx[8].content.as_deref().unwrap().len() > 500);
         // Nothing more to clear once only the newest remain.
         assert_eq!(next_clear_point(&m, &cleared), None);
+    }
+
+    #[test]
+    fn summary_limits_follow_the_calibrated_ratio() {
+        let n_ctx = 32_768;
+        let budget = (n_ctx as f64 * 0.75) as u64 - 2_500;
+        // Dense text (0.5 tokens per char, e.g. code or CJK) gets half the characters
+        // that the 3.2 chars/token default would send, so the request still fits.
+        let dense = summary_limits(n_ctx, 0.5);
+        assert_eq!(dense.transcript_chars, (budget as f64 / 0.5) as usize);
+        assert!(tokens_at(dense.transcript_chars, 0.5) <= budget);
+        let default = summary_limits(n_ctx, default_ratio());
+        assert!(dense.transcript_chars < default.transcript_chars);
+        assert!(dense.summary_chars < default.summary_chars);
+        // Generation is capped.
+        assert_eq!(dense.max_tokens, 8_192);
+        assert_eq!(summary_limits(8_192, 0.3).max_tokens, 2_048);
+        assert_eq!(summary_limits(2_048, 0.3).max_tokens, 1_024);
     }
 
     #[test]
