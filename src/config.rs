@@ -54,6 +54,8 @@ pub struct Config {
     pub theme: String,
     /// Check llama.cpp master for new commits on launch.
     pub check_updates_on_launch: bool,
+    /// Ask the model for a short session title after the first exchange.
+    pub auto_titles: bool,
     /// Session that was open when the app was last used (reopened on launch).
     pub last_session: Option<String>,
     /// Window size and state from the last run.
@@ -174,6 +176,7 @@ impl Default for Config {
             recent_projects: Vec::new(),
             theme: "dark".into(),
             check_updates_on_launch: true,
+            auto_titles: true,
             last_session: None,
             window: None,
             models: BTreeMap::new(),

@@ -37,6 +37,25 @@ pub struct Session {
     /// Shown in the sidebar's Pinned group.
     #[serde(default)]
     pub pinned: bool,
+    /// Where `title` came from.
+    #[serde(default)]
+    pub title_kind: TitleKind,
+    /// Model calls made so far to write a title.
+    #[serde(default)]
+    pub title_attempts: u8,
+}
+
+/// Where a session's title came from.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleKind {
+    /// The first user message (until the model names the session).
+    #[default]
+    FirstMessage,
+    /// Written by the model.
+    Generated,
+    /// Renamed by the user; never replaced.
+    Manual,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +84,16 @@ impl Session {
             compactions: Vec::new(),
             model: None,
             pinned: false,
+            title_kind: TitleKind::FirstMessage,
+            title_attempts: 0,
         }
+    }
+
+    /// Should the model be asked for a title now?
+    pub fn wants_generated_title(&self) -> bool {
+        self.title_kind == TitleKind::FirstMessage
+            && self.title_attempts < crate::agent::title::MAX_ATTEMPTS
+            && !self.is_empty()
     }
 
     /// A copy of this conversation under a new id, to continue it separately.
@@ -180,5 +208,20 @@ mod tests {
         assert_eq!(f.messages, s.messages);
         assert_eq!(f.project, s.project);
         assert!(!f.pinned);
+    }
+
+    #[test]
+    fn older_sessions_get_first_message_titles() {
+        let json = r#"{"id":"a","title":"Hello!","project":"/tmp/p","created":"2026-11-24T10:00:00+00:00",
+            "updated":"2026-11-24T10:00:00+00:00","messages":[{"role":"user","content":"Hello!"}]}"#;
+        let s: Session = serde_json::from_str(json).unwrap();
+        assert_eq!(s.title_kind, TitleKind::FirstMessage);
+        assert!(s.wants_generated_title());
+        let mut renamed = s.clone();
+        renamed.title_kind = TitleKind::Manual;
+        assert!(!renamed.wants_generated_title(), "a title the user set stays");
+        let mut tried = s;
+        tried.title_attempts = crate::agent::title::MAX_ATTEMPTS;
+        assert!(!tried.wants_generated_title());
     }
 }

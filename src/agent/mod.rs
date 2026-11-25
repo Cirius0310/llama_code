@@ -2,6 +2,7 @@
 
 pub mod compact;
 pub mod permissions;
+pub mod title;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

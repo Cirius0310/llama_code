@@ -15,7 +15,7 @@ use crate::llama::client::ChatMessage;
 use crate::llama::server::{ServerSpec, model_alias};
 use crate::models::download;
 use crate::models::hf::Variant;
-use crate::session::Session;
+use crate::session::{Session, TitleKind};
 
 /// Slash commands understood by the composer.
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -192,6 +192,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
             ctx,
         };
         session.write().model = Some(model_name);
+        let base_url = agent_run.base_url.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(agent::run(agent_run, tx));
 
@@ -208,6 +209,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
                     }
                     *run.write() = RunState::default();
                     app.refresh_sessions();
+                    generate_title(app, session_id, base_url);
                     break;
                 }
                 continue;
@@ -319,6 +321,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
                     let cancelled = r.cancelled;
                     drop(w);
                     app.refresh_sessions();
+                    generate_title(app, session_id.clone(), base_url.clone());
                     // Send the next queued message, unless the user pressed Stop.
                     if !cancelled && !app.queue.read().is_empty() {
                         let next = app.queue.write().remove(0);
@@ -328,6 +331,82 @@ fn start_run(app: AppState, core: Arc<Core>) {
                 }
             }
         }
+    });
+}
+
+/// Sessions with a title request in flight.
+static TITLES_IN_FLIGHT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Ask the model to name the session, in the background (Settings → General →
+/// Generate session titles). Leaves the first-message title on failure, and never
+/// replaces a title the user set.
+fn generate_title(app: AppState, session_id: String, base_url: String) {
+    if !app.config.read().auto_titles {
+        return;
+    }
+    let snapshot = if app.session.read().id == session_id {
+        app.session.read().clone()
+    } else {
+        match Session::load(&session_id) {
+            Ok(s) => s,
+            Err(_) => return,
+        }
+    };
+    // Only greetings so far: try again after the next message.
+    if !snapshot.wants_generated_title()
+        || agent::title::title_input(&snapshot.messages).is_none()
+    {
+        return;
+    }
+    {
+        let mut busy = TITLES_IN_FLIGHT.lock().unwrap();
+        if busy.contains(&session_id) {
+            return;
+        }
+        busy.push(session_id.clone());
+    }
+    spawn(async move {
+        let messages = snapshot.messages;
+        let res = tokio::spawn(async move {
+            agent::title::generate(&base_url, &messages, &CancellationToken::new()).await
+        })
+        .await;
+        TITLES_IN_FLIGHT.lock().unwrap().retain(|i| i != &session_id);
+        let title = match res {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                eprintln!("session title: {e}");
+                None
+            }
+            Err(e) => {
+                eprintln!("session title: {e}");
+                None
+            }
+        };
+        let apply = |s: &mut Session| {
+            if s.title_kind != TitleKind::FirstMessage || s.is_empty() {
+                return false;
+            }
+            s.title_attempts = s.title_attempts.saturating_add(1);
+            if let Some(t) = &title {
+                s.title = t.clone();
+                s.title_kind = TitleKind::Generated;
+            }
+            true
+        };
+        let mut app = app;
+        let mut session = app.session;
+        if session.read().id == session_id {
+            let mut s = session.write();
+            if apply(&mut s) {
+                let _ = s.save_meta();
+            }
+        } else if let Ok(mut s) = Session::load(&session_id)
+            && apply(&mut s)
+        {
+            let _ = s.save_meta();
+        }
+        app.refresh_sessions();
     });
 }
 
@@ -382,6 +461,8 @@ pub fn rewind(app: AppState, idx: usize) {
             // Nothing left: empty sessions aren't kept on disk.
             let _ = crate::session::Session::delete(&s.id);
             s.title = "New session".into();
+            s.title_kind = TitleKind::FirstMessage;
+            s.title_attempts = 0;
         } else {
             let _ = s.save();
         }
@@ -727,10 +808,13 @@ pub fn rename_session(app: AppState, id: &str, title: String) {
     }
     let mut app = app;
     if app.session.read().id == id {
-        app.session.write().title = title;
-        let _ = app.session.read().save_meta();
+        let mut s = app.session.write();
+        s.title = title;
+        s.title_kind = TitleKind::Manual;
+        let _ = s.save_meta();
     } else if let Ok(mut s) = Session::load(id) {
         s.title = title;
+        s.title_kind = TitleKind::Manual;
         let _ = s.save_meta();
     }
     app.refresh_sessions();

@@ -155,6 +155,9 @@ fn GeneralSection(q: String) -> Element {
         Row { title: "Check for llama.cpp updates on launch", desc: "Shows a banner when a newer llama.cpp commit is available.", q: q.clone(),
             Toggle { on: cfg.check_updates_on_launch, onchange: move |v| { config.write().check_updates_on_launch = v; app.save_config(); } }
         }
+        Row { title: "Generate session titles", desc: "Ask the model for a short title after the first exchange. When off, sessions are named after their first message.", q: q.clone(),
+            Toggle { on: cfg.auto_titles, id: "auto-titles-toggle", onchange: move |v| { config.write().auto_titles = v; app.save_config(); } }
+        }
     }
 }
 

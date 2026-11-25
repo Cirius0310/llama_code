@@ -2179,3 +2179,82 @@ fn sidebar_session_menu() {
     open_menu(&h, last.as_str().unwrap());
     h.screenshot("menu-flipped");
 }
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn model_writes_session_titles_unless_turned_off() {
+    let Some(h) = Harness::start(
+        "titles",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let title = "document.querySelector('.tb-title-text')?.textContent.trim() ?? ''";
+    let side_titles = "[...document.querySelectorAll('.side-session-title')].map(e => e.textContent).join('|')";
+    let saved = |h: &Harness| -> Value {
+        let f = std::fs::read_dir(&h.sessions)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .max_by_key(|p| std::fs::metadata(p).unwrap().created().unwrap())
+            .expect("a saved session");
+        serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()
+    };
+
+    // A greeting alone isn't a topic: the first-message title stays for now.
+    h.send_prompt("Hello!");
+    h.wait_idle(300);
+    sleep(Duration::from_secs(4));
+    assert_eq!(h.js(&format!("return {title};")), "Hello!");
+    let s = saved(&h);
+    assert_eq!(s["title_attempts"].as_u64().unwrap_or(0), 0, "no title request for a greeting");
+
+    // Once there's a task, the model names the session (title bar and sidebar).
+    h.send_prompt("Write a Python function that checks whether a number is prime. Reply with just the code and do not use any tools.");
+    h.wait_idle(300);
+    h.wait_js(
+        "generated title",
+        &format!("(() => {{ const t = {title}; return t && t != 'Hello!' && !t.startsWith('Write a Python'); }})()"),
+        90,
+    );
+    let generated = h.js(&format!("return {title};")).as_str().unwrap().to_string();
+    h.screenshot("generated");
+    assert!(h.js_bool(&format!("{side_titles}.includes({})", serde_json::to_string(&generated).unwrap())));
+    let words = generated.split_whitespace().count();
+    assert!((1..=8).contains(&words), "short title: {generated:?}");
+    assert!(!generated.contains(['"', '*', '`', '\n']) && !generated.ends_with('.'), "clean title: {generated:?}");
+    assert!(generated.to_lowercase().contains("prime"), "title names the task: {generated:?}");
+    let s = saved(&h);
+    assert_eq!(s["title"], generated.as_str());
+    assert_eq!(s["title_kind"], "generated");
+
+    // Turned off in Settings: new sessions keep their first message as the title.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("settings", "!!document.querySelector('#auto-titles-toggle')", 10);
+    assert!(h.js_bool("document.querySelector('#auto-titles-toggle').getAttribute('aria-checked') == 'true'"), "on by default");
+    h.click("#auto-titles-toggle");
+    h.wait_js("toggle off", "document.querySelector('#auto-titles-toggle').getAttribute('aria-checked') == 'false'", 5);
+    assert_eq!(h.config()["auto_titles"].as_bool(), Some(false));
+    h.screenshot("toggle-off");
+    h.key("Escape");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+    h.click_text(".side-item", "New");
+    h.wait_js("empty chat", "!!document.querySelector('.empty')", 5);
+    let prompt = "Write a Rust function that reverses a string.";
+    h.send_prompt(prompt);
+    h.wait_idle(300);
+    sleep(Duration::from_secs(8));
+    assert_eq!(h.js(&format!("return {title};")), prompt);
+    let s = saved(&h);
+    assert_eq!(s["title"], prompt);
+    assert_eq!(s["title_attempts"].as_u64().unwrap_or(0), 0);
+    assert!(h.js_bool(&format!("{side_titles}.includes({})", serde_json::to_string(&generated).unwrap())), "the earlier title stays");
+
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
