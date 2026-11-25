@@ -31,9 +31,6 @@ struct Opts {
     env: &'static [(&'static str, &'static str)],
     /// Use the coding model (see `coding_model`) instead of the small test model.
     coding_model: bool,
-    /// Use a scripted stand-in for llama-server (see `fake_model_server`) that
-    /// streams `reply.md` from `Harness::fake_dir`.
-    fake_model: bool,
 }
 
 impl Default for Opts {
@@ -44,7 +41,6 @@ impl Default for Opts {
             check_updates: false,
             env: &[],
             coding_model: false,
-            fake_model: false,
         }
     }
 }
@@ -63,8 +59,6 @@ struct Harness {
     log: PathBuf,
     model: Option<PathBuf>,
     env: &'static [(&'static str, &'static str)],
-    /// Script for the fake model server (with `Opts::fake_model`).
-    fake_dir: Option<PathBuf>,
 }
 
 /// Model the user has configured, if any (tests that need a model skip without it).
@@ -156,11 +150,7 @@ fn remote_sha() -> String {
 
 impl Harness {
     fn start(name: &str, opts: Opts) -> Option<Harness> {
-        let model = if opts.fake_model {
-            let m = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fake-model.gguf");
-            std::fs::write(&m, b"GGUF").unwrap();
-            Some(m)
-        } else if opts.coding_model {
+        let model = if opts.coding_model {
             coding_model()
         } else {
             test_model()
@@ -276,13 +266,7 @@ impl Harness {
             log,
             model: model.clone(),
             env: opts.env,
-            fake_dir: None,
         };
-        if opts.fake_model {
-            let d = h._dir.path().join("fake-model");
-            std::fs::create_dir_all(&d).unwrap();
-            h.fake_dir = Some(d);
-        }
         h.launch_app();
         Some(h)
     }
@@ -304,10 +288,6 @@ impl Harness {
             // A free port, written to a file (no race over a port picked here).
             .env("LLAMA_CODE_AUTOMATION_PORT", "0")
             .env("LLAMA_CODE_AUTOMATION_PORT_FILE", self.port_file());
-        if let Some(d) = &self.fake_dir {
-            c.env("LLAMA_CODE_SERVER_BIN", fake_model_server())
-                .env("FAKE_REPLY_DIR", d);
-        }
         for (k, v) in self.env {
             c.env(k, v);
         }
@@ -800,19 +780,6 @@ fn terminal_pane_runs_commands() {
         "!!document.querySelector('.term-out.err')",
         20,
     );
-
-    // Text typed while a command runs is kept for the prompt (type-ahead).
-    h.type_text("sleep 1.5");
-    h.key("Return");
-    h.wait_js("sleep running", "!!document.querySelector('.term-running')", 10);
-    h.type_text("echo typed-ahead");
-    h.wait_js(
-        "typed-ahead text kept",
-        "!document.querySelector('.term-running') && document.getElementById('term-input').value === 'echo typed-ahead' && document.activeElement?.id === 'term-input'",
-        10,
-    );
-    h.key("ctrl+a");
-    h.key("BackSpace");
 
     // Output shows while a command runs; the stop button interrupts it.
     h.type_text("echo live-line; sleep 60");
@@ -2847,221 +2814,5 @@ fn stop_keeps_the_partial_reply() {
     let last = saved["messages"].as_array().unwrap().last().cloned().unwrap();
     assert_eq!(last["role"], "assistant");
     assert!(last["content"].as_str().unwrap().contains("[Interrupted by the user]"));
-    h.kill_app_and_check_server_exits();
-}
-
-/// A scripted stand-in for llama-server: healthy at once, and every chat request
-/// streams `$FAKE_REPLY_DIR/think.txt` as reasoning, then `reply.md` as the
-/// answer, a word at a time with `delay_ms` (default 5) between words.
-fn fake_model_server() -> &'static str {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fake-model-llama-server");
-    std::fs::write(
-        &path,
-        r#"#!/usr/bin/env python3
-import json, os, re, sys, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-port = int(sys.argv[sys.argv.index('--port') + 1])
-d = os.environ['FAKE_REPLY_DIR']
-def read(name, default=''):
-    try:
-        return open(os.path.join(d, name)).read()
-    except OSError:
-        return default
-class H(BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
-    def log_message(self, *a): pass
-    def json(self, obj):
-        b = json.dumps(obj).encode()
-        self.send_response(200)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(b)))
-        self.end_headers()
-        self.wfile.write(b)
-    def do_GET(self):
-        if self.path.startswith('/props'):
-            return self.json({'default_generation_settings': {'n_ctx': 16384}, 'modalities': {'vision': False}})
-        self.json({'status': 'ok'})
-    def chunk(self, data):
-        self.wfile.write(b'%x\r\n%s\r\n' % (len(data), data))
-        self.wfile.flush()
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
-        if not body.get('stream'):
-            return self.json({'choices': [{'message': {'role': 'assistant', 'content': 'Fake title'}, 'finish_reason': 'stop'}]})
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/event-stream')
-        self.send_header('Transfer-Encoding', 'chunked')
-        self.end_headers()
-        delay = float(read('delay_ms', '5')) / 1000
-        def send(delta, fin=None):
-            d = json.dumps({'choices': [{'delta': delta, 'finish_reason': fin}]})
-            self.chunk(f'data: {d}\n\n'.encode())
-        for key, text in (('reasoning_content', read('think.txt')), ('content', read('reply.md'))):
-            for w in re.findall(r'\S+\s*|\s+', text):
-                send({key: w})
-                time.sleep(delay)
-        send({}, 'stop')
-        self.chunk(b'data: [DONE]\n\n')
-        self.wfile.write(b'0\r\n\r\n')
-ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
-"#,
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Box::leak(path.display().to_string().into_boxed_str())
-}
-
-impl Harness {
-    /// Set what the fake model answers next (see `fake_model_server`).
-    fn fake_reply(&self, think: &str, reply: &str, delay_ms: u64) {
-        let d = self.fake_dir.as_ref().expect("Opts::fake_model");
-        std::fs::write(d.join("think.txt"), think).unwrap();
-        std::fs::write(d.join("reply.md"), reply).unwrap();
-        std::fs::write(d.join("delay_ms"), delay_ms.to_string()).unwrap();
-    }
-}
-
-/// A plain PNG of one color.
-fn solid_png(color: &str, w: u32, h: u32) -> Vec<u8> {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("s.png");
-    let ok = Command::new("convert")
-        .args(["-size", &format!("{w}x{h}"), &format!("xc:{color}")])
-        .arg(&p)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(ok, "ImageMagick convert is needed for this test");
-    std::fs::read(p).unwrap()
-}
-
-#[test]
-#[ignore = "needs Xvfb/openbox/xdotool/ImageMagick; run with --ignored"]
-fn reply_images_keep_their_own_version() {
-    let Some(mut h) = Harness::start(
-        "replyimg",
-        Opts {
-            mode: "bypass",
-            fake_model: true,
-            ..Default::default()
-        },
-    ) else {
-        return;
-    };
-    let shot = h.project.join("shots/01.png");
-    std::fs::create_dir_all(shot.parent().unwrap()).unwrap();
-    std::fs::write(&shot, solid_png("#d04030", 300, 200)).unwrap();
-    h.fake_reply("", "Here is the game:\n\n![Fresh start](shots/01.png)\n", 5);
-    h.send_prompt("Take a screenshot.");
-    h.wait_idle(30);
-    let widths = "return [...document.querySelectorAll('.transcript .md img')].map(i => i.complete ? i.naturalWidth : -1);";
-    h.wait_js(
-        "first reply image",
-        "[...document.querySelectorAll('.transcript .md img')].map(i => i.naturalWidth).join() === '300'",
-        10,
-    );
-
-    // The model writes a new screenshot under the same name and shows it again.
-    std::fs::write(&shot, solid_png("#3060d0", 200, 300)).unwrap();
-    h.send_prompt("Take it again.");
-    h.wait_idle(30);
-    h.wait_js(
-        "both replies show their own image",
-        "[...document.querySelectorAll('.transcript .md img')].map(i => i.naturalWidth).join() === '300,200'",
-        10,
-    );
-    h.screenshot("two-versions");
-    let copies = std::fs::read_dir(h.sessions.join("images")).map_or(0, |d| d.count());
-    assert_eq!(copies, 2, "each version is kept once, next to the sessions");
-    let srcs = h.js("return [...document.querySelectorAll('.transcript .md img')].map(i => i.getAttribute('src'));");
-    let srcs = srcs.as_array().unwrap();
-    assert_ne!(srcs[0], srcs[1], "{srcs:?}");
-
-    // The viewer opens on the image that was clicked.
-    h.click(".transcript .md img");
-    h.wait_js(
-        "viewer shows the first version",
-        "(() => { const i = document.querySelector('.viewer .viewer-img'); return !!i && i.complete && i.naturalWidth === 300; })()",
-        5,
-    );
-    h.key("Escape");
-    h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
-
-    // Still so after a restart (the copies are saved with the session).
-    h.stop_app();
-    h.launch_app();
-    h.wait_js(
-        "images after restart",
-        "[...document.querySelectorAll('.transcript .md img')].map(i => i.naturalWidth).join() === '300,200'",
-        15,
-    );
-    eprintln!("widths after restart: {}", h.js(widths));
-}
-
-#[test]
-#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
-fn live_reply_keeps_finished_blocks_and_spinners_tick() {
-    let Some(mut h) = Harness::start(
-        "liveblocks",
-        Opts {
-            mode: "bypass",
-            fake_model: true,
-            ..Default::default()
-        },
-    ) else {
-        return;
-    };
-    let think = "Let me think about this carefully. ".repeat(12);
-    let mut reply = String::new();
-    for i in 1..=12 {
-        reply.push_str(&format!(
-            "## Part {i}\n\nParagraph {i} has a few sentences of text so that it wraps.\n\n```rust\nfn part_{i}() -> u32 {{\n    {i}\n}}\n```\n\n"
-        ));
-    }
-    reply.push_str("All done.\n");
-    h.fake_reply(&think, &reply, 25);
-    h.send_prompt("Explain in parts.");
-
-    // While the model thinks, the spinner steps (no CSS animations run).
-    h.wait_js("thinking spinner", "!!document.querySelector('.thinking.live .clay-spinner')", 30);
-    let frame = "return document.querySelector('.clay-spinner')?.getAttribute('data-f');";
-    let f1 = h.js(frame);
-    sleep(Duration::from_millis(350));
-    let f2 = h.js(frame);
-    assert!(!f1.is_null() && f1 != f2, "spinner should step: {f1} then {f2}");
-    assert!(
-        h.js_bool("document.getAnimations().length === 0"),
-        "no CSS animations while running"
-    );
-
-    // As the answer streams, blocks already written keep their DOM nodes.
-    let live = "[...document.querySelectorAll('.transcript .md')].pop()";
-    h.wait_js(
-        "answer streaming in blocks",
-        &format!("{live}.querySelectorAll('.md-part').length >= 4"),
-        30,
-    );
-    h.js(&format!("{live}.querySelector('.md-part h2').__kept = 1; return 1;"));
-    let parts = h.js(&format!("return {live}.querySelectorAll('.md-part').length;"));
-    sleep(Duration::from_millis(1500));
-    assert!(
-        h.js_bool(&format!(
-            "{live}.querySelector('.md-part h2').__kept === 1 && {live}.querySelectorAll('.md-part').length > {parts}"
-        )),
-        "the first block must not be re-rendered while later ones stream"
-    );
-    h.screenshot("streaming");
-
-    h.wait_idle(60);
-    // The finished reply is one block of markdown with everything in it.
-    let done = "[...document.querySelectorAll('.transcript .md')].pop()";
-    assert!(h.js_bool(&format!(
-        "{done}.querySelectorAll('h2').length === 12 && {done}.querySelectorAll('pre').length === 12 && !{done}.querySelector('.md-part') && {done}.textContent.includes('All done.')"
-    )));
-    // Code keeps its line breaks, without blank lines added between them.
-    let code = h.js(&format!("return {done}.querySelector('pre code').textContent;"));
-    assert_eq!(code.as_str(), Some("fn part_1() -> u32 {\n    1\n}"));
-    h.screenshot("done");
     h.kill_app_and_check_server_exits();
 }

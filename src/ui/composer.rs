@@ -485,6 +485,7 @@ fn ContextRing() -> Element {
         ServerStatus::Ready { n_ctx: Some(n), .. } => *n,
         _ => app.config.read().ctx_size as u64,
     };
+    let running = (app.running)();
     let used = usage
         .map(|u| u.prompt_tokens + u.completion_tokens)
         .unwrap_or(0);
@@ -543,7 +544,7 @@ fn ContextRing() -> Element {
     rsx! {
         Popover { id: "ctx-menu", placement: "above-right",
             trigger: rsx! {
-                button { class: "ctx-ring", title: "{title}",
+                button { class: if running { "ctx-ring spinning" } else { "ctx-ring" }, title: "{title}",
                     svg { width: "18", height: "18", view_box: "0 0 18 18",
                         circle { cx: "9", cy: "9", r: "{r}", fill: "none", stroke: "var(--ring-track)", stroke_width: "2" }
                         circle { cx: "9", cy: "9", r: "{r}", fill: "none", stroke: "{color}", stroke_width: "2",

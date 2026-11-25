@@ -14,8 +14,8 @@ use crate::ui::icons::Icon;
 use crate::ui::state::{AppState, Core, TermEntry, term_owner, use_app, use_core};
 use crate::ui::widgets::{MenuItem, MenuSeparator, Popover, set_input_value};
 
-/// Focus the prompt (it stays focused, though hidden, while a command runs).
-const FOCUS_INPUT: &str = "setTimeout(() => document.getElementById('term-input')?.focus(), 0)";
+/// Focus the prompt (or, while a command runs, the element that takes Ctrl+C).
+const FOCUS_INPUT: &str = "setTimeout(() => (document.getElementById('term-keys') || document.getElementById('term-input'))?.focus(), 0)";
 /// Focus the prompt once a finished command's output is on screen.
 const FOCUS_PROMPT: &str = "setTimeout(() => document.getElementById('term-input')?.focus(), 30)";
 
@@ -267,10 +267,6 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
                                 move |e: KeyboardEvent| {
                                     let ctrl = e.modifiers().ctrl();
                                     match e.key() {
-                                        // Ctrl+C stops the command running now (the
-                                        // prompt is hidden then but keeps the focus,
-                                        // so text typed ahead isn't lost).
-                                        Key::Character(c) if busy && ctrl && c.eq_ignore_ascii_case("c") => { e.prevent_default(); stop() }
                                         Key::Enter => run_cmd(),
                                         Key::ArrowUp => { e.prevent_default(); recall(true) }
                                         Key::ArrowDown => { e.prevent_default(); recall(false) }
@@ -281,6 +277,17 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
                             },
                         }
                     }
+                }
+            }
+            // Ctrl+C while a command runs (the input is hidden then).
+            if busy {
+                div { class: "term-keys", tabindex: "0", id: "term-keys",
+                    onmounted: move |e| async move { let _ = e.data().set_focus(true).await; },
+                    onkeydown: move |e: KeyboardEvent| {
+                        if e.modifiers().ctrl() && matches!(e.key(), Key::Character(ref c) if c.eq_ignore_ascii_case("c")) {
+                            stop();
+                        }
+                    },
                 }
             }
         }

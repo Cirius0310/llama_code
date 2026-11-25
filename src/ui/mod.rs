@@ -20,8 +20,6 @@ mod transcript;
 mod viewer;
 mod widgets;
 
-pub use localimg::snapshot as snapshot_reply_images;
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,23 +34,6 @@ use icons::Spinner;
 use state::{AppState, BuildState, Core, Pane, ServerStatus, View, use_app};
 
 const CSS: &str = include_str!("../../assets/style.css");
-
-/// Steps every spinner and pulsing dot (`data-f` = 0..11, see style.css) ten times
-/// a second. A CSS animation would make WebKitGTK repaint and redraw the whole
-/// window at the display's refresh rate (120 Hz at 4K) for as long as it runs.
-const TICK_JS: &str = r#"
-(function () {
-  if (window.__lcTick) return;
-  window.__lcTick = true;
-  let f = 0;
-  setInterval(() => {
-    const els = document.querySelectorAll('.clay-spinner, .dot-busy, .step-dot.wait, .spinner, .term-running');
-    if (!els.length) return;
-    f = (f + 1) % 12;
-    for (const e of els) e.setAttribute('data-f', f);
-  }, 100);
-})();
-"#;
 
 /// Activation requests from later launches (see `crate::single`).
 static INSTANCE_LISTENER: Mutex<Option<std::os::unix::net::UnixListener>> = Mutex::new(None);
@@ -182,9 +163,6 @@ fn App() -> Element {
     automation::use_automation();
     localimg::use_local_images();
     use_instance_and_window_state(app);
-    use_hook(|| {
-        document::eval(TICK_JS);
-    });
     // Clicking an image in a reply opens the viewer.
     use_hook(move || {
         spawn(async move {

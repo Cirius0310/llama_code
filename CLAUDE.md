@@ -71,11 +71,6 @@ reinstall the release build so the KDE menu launcher runs the new version.
   actions (runs, downloads, builds, terminal commands) uses `spawn_forever`.
 - Keep per-token updates out of broad signals: streamed text goes to `AppState::stream`
   (read only by `Streaming`); views that just need "is a run active" read the `running` memo.
-  The live reply is split into top-level markdown blocks (`markdown::split_blocks`) so only
-  the last one's DOM changes per update.
-- No CSS animations (`@keyframes`, infinite transitions): WebKitGTK then repaints the whole
-  window at the display rate (4K/120 Hz for the user). Spinners and pulsing dots step via
-  `TICK_JS` in `ui/mod.rs` (`data-f` = 0..11, ten times a second), styled per frame in CSS.
 
 - Text inputs are uncontrolled: update a signal in `oninput`, set the DOM value with
   `widgets::set_input_value`. Binding `value:` to a signal drops keystrokes when typing fast.

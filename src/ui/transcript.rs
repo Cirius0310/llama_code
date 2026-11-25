@@ -139,7 +139,7 @@ pub fn ChatView() -> Element {
                             Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{key}", idx, text, images, time, busy: run.running } },
                             Block::Reply { text, time } => rsx! { ReplyActions { key: "{key}", text, time } },
                             Block::Notice { task_id, summary, time } => rsx! { TaskNoticeRow { key: "{key}", task_id, summary, time } },
-                            Block::Text(t, shots) => rsx! { Markdown { key: "{key}", text: t, shots, dark, project: project_path.clone() } },
+                            Block::Text(t) => rsx! { Markdown { key: "{key}", text: t, dark, project: project_path.clone() } },
                             Block::Thinking(t) => rsx! { Thinking { key: "{key}", text: t, live: false } },
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{key}", compaction: c, dark } },
                             Block::Tools(steps) => rsx! {
@@ -175,21 +175,9 @@ pub fn ChatView() -> Element {
 
 /// A finished piece of assistant text. Re-renders only when the text changes.
 #[component]
-fn Markdown(
-    text: String,
-    shots: super::localimg::Shots,
-    dark: bool,
-    project: std::path::PathBuf,
-) -> Element {
-    let html = to_html_in(&text, dark, Some(&project), Some(&shots));
+fn Markdown(text: String, dark: bool, project: std::path::PathBuf) -> Element {
+    let html = to_html_in(&text, dark, Some(&project));
     rsx! { div { class: "md", dangerous_inner_html: "{html}" } }
-}
-
-/// One top-level block of a reply that is still streaming (see `Streaming`).
-#[component]
-fn MdPart(text: String, dark: bool, project: std::path::PathBuf) -> Element {
-    let html = to_html_in(&text, dark, Some(&project), None);
-    rsx! { div { class: "md-part", dangerous_inner_html: "{html}" } }
 }
 
 /// Seconds since `since`, updated once a second while a run is active.
@@ -733,12 +721,7 @@ fn Streaming(dark: bool, project: std::path::PathBuf) -> Element {
     let reasoning = &stream.reasoning;
     let busy_tool = !run.running_tools.is_empty() || run.pending.is_some();
     let since = run.phase.or(run.started);
-    // Finished blocks keep their DOM; only the last one (still growing) changes,
-    // so WebKit relayouts and repaints just that part on each update.
-    let parts: Vec<String> = super::markdown::split_blocks(content)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let html = to_html_in(content, dark, Some(&project));
     let thinking_now = !reasoning.is_empty()
         && content.is_empty()
         && stream.tool.is_none()
@@ -758,11 +741,7 @@ fn Streaming(dark: bool, project: std::path::PathBuf) -> Element {
             LiveThinking { text: reasoning.clone(), active: thinking_now, since }
         }
         if !content.is_empty() {
-            div { class: "md",
-                for (i, text) in parts.into_iter().enumerate() {
-                    MdPart { key: "{i}", text, dark, project: project.clone() }
-                }
-            }
+            div { class: "md", dangerous_inner_html: "{html}" }
         }
         if let Some(l) = line {
             div { class: "muted-line active",

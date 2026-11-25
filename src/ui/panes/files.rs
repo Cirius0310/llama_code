@@ -310,7 +310,7 @@ fn FileView(file: PathBuf, project: PathBuf) -> Element {
                                 }
                             }
                         }
-                        div { class: "md file-md", dangerous_inner_html: markdown::to_html_in(&text, dark, Some(&base), None) }
+                        div { class: "md file-md", dangerous_inner_html: markdown::to_html_in(&text, dark, Some(&base)) }
                     },
                     Ok(text) => rsx! { CodeBlock { code: text, hint: highlight::hint_for_path(&rel), dark, max_height: 100000 } },
                 }

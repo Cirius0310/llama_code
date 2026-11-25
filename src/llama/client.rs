@@ -45,11 +45,6 @@ pub struct ChatMessage {
     /// background task notification. Not sent to the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// Copies of the local images a reply shows (markdown image address → copy in
-    /// the app's image store), so the reply keeps showing what the model saw even
-    /// after the files are overwritten. Not sent to the model.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub shots: std::collections::BTreeMap<String, String>,
 }
 
 impl ChatMessage {
@@ -60,7 +55,6 @@ impl ChatMessage {
             obj.remove("images");
             obj.remove("time");
             obj.remove("kind");
-            obj.remove("shots");
             if !self.images.is_empty() {
                 let mut parts: Vec<Value> = self
                     .images
@@ -269,7 +263,6 @@ impl Accumulator {
             images: Vec::new(),
             time: Some(chrono::Local::now()),
             kind: None,
-            shots: Default::default(),
         };
         (msg, self.usage, self.finish_reason)
     }
