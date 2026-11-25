@@ -77,6 +77,7 @@ fn App() -> Element {
             tool_ctx: Default::default(),
             term_ctx: Default::default(),
             vram_mib: Default::default(),
+            prompts: Default::default(),
         })
     });
     let mut app = use_context_provider(|| {

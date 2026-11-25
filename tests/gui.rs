@@ -2599,3 +2599,155 @@ fn streaming_renders_only_the_live_reply_and_survives_other_pages() {
     assert!(last["content"].as_str().unwrap_or("").contains("60"));
     h.kill_app_and_check_server_exits();
 }
+
+/// A stand-in llama-server that prints log lines but never becomes healthy, so the
+/// app stays on "Loading model" until it is stopped.
+fn fake_loading_server() -> &'static str {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fake-llama-server");
+    std::fs::write(
+        &path,
+        "#!/bin/bash\ni=0\nwhile true; do i=$((i+1)); echo \"fake-load step $i\" >&2; sleep 0.2; done\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Box::leak(path.display().to_string().into_boxed_str())
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn stop_while_model_loads() {
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_BIN", fake_loading_server())]));
+    let Some(mut h) = Harness::start(
+        "stop-loading",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            env,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    h.send_prompt("Say hi.");
+    h.wait_js(
+        "loading model",
+        "document.querySelector('.transcript')?.textContent.includes('Loading model')",
+        20,
+    );
+    assert_eq!(h.servers().len(), 1, "expected the fake llama-server to run");
+
+    // The server log can be read while the model loads.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("settings dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "llama.cpp");
+    h.click_text(".settings-modal button", "Show log");
+    h.wait_js(
+        "server log shown during load",
+        "document.querySelector('.settings-modal .log')?.textContent.includes('fake-load step')",
+        5,
+    );
+    h.screenshot("log-while-loading");
+    h.key("Escape");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+
+    let t = Instant::now();
+    h.click(".cmp-icon.stop");
+    h.wait_idle(5);
+    let took = t.elapsed();
+    assert!(took < Duration::from_secs(3), "Stop took {took:?} to return to idle");
+    h.screenshot("stopped");
+    assert!(
+        h.js_bool("!document.querySelector('.error-line')"),
+        "Stop during loading must not show an error"
+    );
+    assert!(
+        h.js_bool("!document.querySelector('.transcript')?.textContent.includes('Loading model')"),
+        "loading status must go away"
+    );
+    // The half-loaded server is killed with the run.
+    let t = Instant::now();
+    while !h.servers().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(5), "llama-server still running after Stop");
+        sleep(Duration::from_millis(100));
+    }
+    h.stop_app();
+}
+
+impl Harness {
+    /// Tokens llama-server processed per request, from its log in Settings:
+    /// `(task id, prompt tokens evaluated)`.
+    fn prompt_evals(&self) -> Vec<(u64, u64)> {
+        self.click_text(".side-item", "Settings");
+        self.wait_js("settings dialog", "!!document.querySelector('.settings-modal')", 10);
+        self.click_text(".settings-nav-item", "llama.cpp");
+        self.click_text(".settings-modal button", "Show log");
+        self.wait_js("server log", "!!document.querySelector('.settings-modal .log')", 5);
+        let text = self
+            .js("return document.querySelector('.settings-modal .log').textContent;")
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.key("Escape");
+        self.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+        text.lines()
+            .filter(|l| l.contains("prompt eval time"))
+            .filter_map(|l| {
+                let task = l.split("| task ").nth(1)?.split_whitespace().next()?.parse().ok()?;
+                let n = l.rsplit(" / ").next()?.split_whitespace().next()?.parse().ok()?;
+                Some((task, n))
+            })
+            .collect()
+    }
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn prompt_cache_survives_claude_md_edit() {
+    let Some(h) = Harness::start(
+        "prompt-cache",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let notes = h.project.join("CLAUDE.md");
+    std::fs::write(&notes, "# Notes\nThe project codename is Bluebird.\n").unwrap();
+    // No title requests in between, so every logged request is the agent's.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("settings", "!!document.querySelector('#auto-titles-toggle')", 10);
+    h.click("#auto-titles-toggle");
+    h.wait_js("titles off", "document.querySelector('#auto-titles-toggle').getAttribute('aria-checked') == 'false'", 5);
+    h.key("Escape");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+
+    h.send_prompt("Reply with only the word apple. Do not use any tools.");
+    h.wait_idle(300);
+    let first = h.prompt_evals();
+    assert!(!first.is_empty(), "no prompt eval lines in the server log");
+
+    // Editing CLAUDE.md mid-session must not change the prompt the model has cached.
+    std::fs::write(&notes, "# Notes\nThe project codename is Bluebird.\nDeploy to staging only.\n").unwrap();
+    h.send_prompt("Now reply with only the word pear. Do not use any tools.");
+    h.wait_idle(300);
+    let second: Vec<(u64, u64)> = h
+        .prompt_evals()
+        .into_iter()
+        .filter(|(t, _)| !first.iter().any(|(f, _)| f == t))
+        .collect();
+    let (_, n) = *second.first().expect("a request for the second turn");
+    eprintln!("prompt tokens processed: first turn {}, second turn {n}", first[0].1);
+    h.screenshot("done");
+    assert!(
+        n < 400,
+        "second turn reprocessed {n} prompt tokens (first turn: {}); the cached prefix was lost",
+        first[0].1
+    );
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}

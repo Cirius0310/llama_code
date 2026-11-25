@@ -9,10 +9,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 
 const LOG_LINES: usize = 400;
+
+/// Ring buffer of the server's recent output lines.
+pub type Logs = Arc<Mutex<VecDeque<String>>>;
 
 pub struct Server {
     child: Child,
@@ -20,7 +24,7 @@ pub struct Server {
     pub spec: ServerSpec,
     pub n_ctx: Option<u64>,
     pub vision: bool,
-    pub logs: Arc<Mutex<VecDeque<String>>>,
+    pub logs: Logs,
 }
 
 /// Everything that determines whether a running server can be reused.
@@ -86,7 +90,7 @@ fn free_port() -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
-fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
+fn push_log(logs: &Logs, line: String) {
     let mut l = logs.lock().unwrap();
     if l.len() >= LOG_LINES {
         l.pop_front();
@@ -126,12 +130,17 @@ impl Server {
     }
 
     pub fn log_tail(&self, n: usize) -> Vec<String> {
-        let l = self.logs.lock().unwrap();
-        l.iter().rev().take(n).rev().cloned().collect()
+        log_tail(&self.logs, n)
     }
 
-    /// Start llama-server and wait until the model is loaded.
-    pub async fn start(spec: &ServerSpec, status: impl Fn(String)) -> Result<Server> {
+    /// Start llama-server and wait until the model is loaded. Output goes to `logs`.
+    /// Cancelling `cancel` kills the server and returns an error at once.
+    pub async fn start(
+        spec: &ServerSpec,
+        logs: Logs,
+        cancel: &CancellationToken,
+        status: impl Fn(String),
+    ) -> Result<Server> {
         if !spec.binary.is_file() {
             bail!("llama-server binary not found at {}", spec.binary.display());
         }
@@ -163,7 +172,14 @@ impl Server {
                 cmd.args(["--image-max-tokens", &n.to_string()]);
             }
         }
-        cmd.args(split_args(&spec.extra_args)?);
+        let extra = split_args(&spec.extra_args)?;
+        // Reuse cached chunks after an edit in the middle of the prompt (e.g. old tool
+        // outputs cleared) instead of reprocessing everything after it. llama-server
+        // turns this off by itself where it can't work (multimodal, hybrid models).
+        if !extra.iter().any(|a| a == "--cache-reuse") {
+            cmd.args(["--cache-reuse", "256"]);
+        }
+        cmd.args(extra);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -181,7 +197,6 @@ impl Server {
 
         status(format!("Starting llama-server on port {port}"));
         let mut child = cmd.spawn().context("spawning llama-server")?;
-        let logs = Arc::new(Mutex::new(VecDeque::new()));
         for stream in [
             child
                 .stdout
@@ -214,28 +229,42 @@ impl Server {
         let health = format!("{}/health", server.base_url());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
         status("Loading model ...".into());
-        loop {
-            if let Some(exit) = server.child.try_wait()? {
-                let tail = server.log_tail(25).join("\n");
-                bail!("llama-server exited ({exit}) while loading:\n{tail}");
+        let loaded = async {
+            loop {
+                if let Some(exit) = server.child.try_wait()? {
+                    let tail = server.log_tail(25).join("\n");
+                    bail!("llama-server exited ({exit}) while loading:\n{tail}");
+                }
+                if tokio::time::Instant::now() > deadline {
+                    bail!("timed out waiting for llama-server to load the model");
+                }
+                if let Ok(resp) = client
+                    .get(&health)
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await
+                    && resp.status().is_success()
+                {
+                    return Ok(fetch_props(&client, &server.base_url()).await);
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
             }
-            if tokio::time::Instant::now() > deadline {
-                bail!("timed out waiting for llama-server to load the model");
+        };
+        let props = tokio::select! {
+            r = loaded => r,
+            _ = cancel.cancelled() => Err(anyhow::Error::new(Cancelled)),
+        };
+        match props {
+            Ok((n_ctx, vision)) => {
+                (server.n_ctx, server.vision) = (n_ctx, vision);
+                status("Ready".into());
+                Ok(server)
             }
-            if let Ok(resp) = client
-                .get(&health)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                && resp.status().is_success()
-            {
-                break;
+            Err(e) => {
+                server.stop().await;
+                Err(e)
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        (server.n_ctx, server.vision) = fetch_props(&client, &server.base_url()).await;
-        status("Ready".into());
-        Ok(server)
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -247,10 +276,36 @@ impl Server {
     }
 }
 
+fn log_tail(logs: &Logs, n: usize) -> Vec<String> {
+    let l = logs.lock().unwrap();
+    l.iter().rev().take(n).rev().cloned().collect()
+}
+
+/// The error a start returns when it was cancelled.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+pub fn is_cancelled(e: &anyhow::Error) -> bool {
+    e.is::<Cancelled>()
+}
+
 /// Shared handle that lazily (re)starts the server when the wanted spec changes.
 #[derive(Default)]
 pub struct ServerHandle {
     inner: tokio::sync::Mutex<Option<Server>>,
+    /// Output of the running or loading server. Kept outside `inner`, which is held
+    /// for the whole load, so the log can be read while a model loads.
+    logs: Mutex<Option<Logs>>,
+    /// Cancels the load in progress, if any (used by `stop`).
+    loading: Mutex<Option<CancellationToken>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,8 +318,19 @@ pub struct ServerInfo {
 }
 
 impl ServerHandle {
-    pub async fn ensure(&self, spec: &ServerSpec, status: impl Fn(String)) -> Result<ServerInfo> {
-        let mut guard = self.inner.lock().await;
+    /// Return the running server for `spec`, starting it (and stopping any other)
+    /// if needed. Cancelling `cancel` abandons the wait and kills a server that is
+    /// still loading; the error then satisfies [`is_cancelled`].
+    pub async fn ensure(
+        &self,
+        spec: &ServerSpec,
+        cancel: &CancellationToken,
+        status: impl Fn(String),
+    ) -> Result<ServerInfo> {
+        let mut guard = tokio::select! {
+            g = self.inner.lock() => g,
+            _ = cancel.cancelled() => return Err(anyhow::Error::new(Cancelled)),
+        };
         if let Some(s) = guard.as_mut()
             && s.is_alive()
             && &s.spec == spec
@@ -280,7 +346,13 @@ impl ServerHandle {
             status("Stopping previous llama-server".into());
             old.stop().await;
         }
-        let s = Server::start(spec, status).await?;
+        let logs: Logs = Default::default();
+        *self.logs.lock().unwrap() = Some(logs.clone());
+        let load = cancel.child_token();
+        *self.loading.lock().unwrap() = Some(load.clone());
+        let started = Server::start(spec, logs, &load, status).await;
+        *self.loading.lock().unwrap() = None;
+        let s = started?;
         let info = ServerInfo {
             base_url: s.base_url(),
             n_ctx: s.n_ctx,
@@ -291,15 +363,20 @@ impl ServerHandle {
         Ok(info)
     }
 
+    /// Stop the server, cancelling a load in progress.
     pub async fn stop(&self) {
+        if let Some(c) = self.loading.lock().unwrap().take() {
+            c.cancel();
+        }
         if let Some(s) = self.inner.lock().await.take() {
             s.stop().await;
         }
     }
 
-    pub async fn logs(&self, n: usize) -> Vec<String> {
-        match self.inner.lock().await.as_ref() {
-            Some(s) => s.log_tail(n),
+    /// The last `n` lines of output of the running or loading server.
+    pub fn logs(&self, n: usize) -> Vec<String> {
+        match self.logs.lock().unwrap().as_ref() {
+            Some(l) => log_tail(l, n),
             None => Vec::new(),
         }
     }
@@ -310,6 +387,7 @@ async fn fetch_props(client: &reqwest::Client, base: &str) -> (Option<u64>, bool
     let Some(v): Option<serde_json::Value> = async {
         client
             .get(format!("{base}/props"))
+            .timeout(Duration::from_secs(10))
             .send()
             .await
             .ok()?
@@ -340,7 +418,64 @@ pub fn model_alias(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{for_each_line, image_min_tokens, split_args};
+    use super::*;
+
+    /// A llama-server stand-in that logs forever and never becomes healthy.
+    fn stuck_server(dir: &Path) -> ServerSpec {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("llama-server");
+        std::fs::write(&bin, "#!/bin/sh\nwhile true; do echo loading >&2; sleep 0.1; done\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let model = dir.join("model.gguf");
+        std::fs::write(&model, b"").unwrap();
+        ServerSpec {
+            binary: bin,
+            model,
+            ctx_size: 1024,
+            n_gpu_layers: 0,
+            extra_args: String::new(),
+            mmproj: None,
+            mmproj_on_cpu: false,
+            image_min_tokens: None,
+            image_max_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn loading_can_be_cancelled_and_logs_read_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = stuck_server(dir.path());
+        let handle = Arc::new(ServerHandle::default());
+        let cancel = CancellationToken::new();
+        let task = {
+            let (handle, cancel, spec) = (handle.clone(), cancel.clone(), spec.clone());
+            tokio::spawn(async move { handle.ensure(&spec, &cancel, |_| {}).await })
+        };
+        // The log fills while `ensure` holds the server lock.
+        let t = std::time::Instant::now();
+        while !handle.logs(5).iter().any(|l| l == "loading") {
+            assert!(t.elapsed() < Duration::from_secs(5), "no log lines during load");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+        let r = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("ensure returns soon after cancel")
+            .unwrap();
+        assert!(is_cancelled(&r.unwrap_err()));
+
+        // `stop` cancels a load too, and the handle can start again afterwards.
+        let task = {
+            let (handle, spec) = (handle.clone(), spec.clone());
+            tokio::spawn(async move { handle.ensure(&spec, &CancellationToken::new(), |_| {}).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(Duration::from_secs(2), handle.stop())
+            .await
+            .expect("stop doesn't wait for the load");
+        let r = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert!(is_cancelled(&r.unwrap_err()));
+    }
 
     #[test]
     fn extra_args_keep_quoted_words_together() {

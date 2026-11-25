@@ -28,9 +28,35 @@ pub struct Core {
     pub term_ctx: Mutex<HashMap<u64, ToolContext>>,
     /// GPU memory, detected in the background at startup (nvidia-smi is slow).
     pub vram_mib: std::sync::OnceLock<Option<u64>>,
+    /// System prompt per session, built on its first run and reused after: one that
+    /// changes (a new date, an edited CLAUDE.md) makes llama-server reprocess the
+    /// whole conversation. Rebuilt when the model or project changes.
+    pub prompts: Mutex<HashMap<String, SessionPrompt>>,
+}
+
+pub struct SessionPrompt {
+    model: String,
+    project: PathBuf,
+    text: String,
 }
 
 impl Core {
+    pub fn system_prompt(&self, session_id: &str, project: &std::path::Path, model: &str) -> String {
+        let mut map = self.prompts.lock().unwrap();
+        if let Some(p) = map.get(session_id)
+            && p.model == model
+            && p.project == project
+        {
+            return p.text.clone();
+        }
+        let text = crate::agent::system_prompt(project, model);
+        map.insert(
+            session_id.to_string(),
+            SessionPrompt { model: model.to_string(), project: project.to_path_buf(), text: text.clone() },
+        );
+        text
+    }
+
     pub fn tool_context(&self, session_id: &str, project: &std::path::Path) -> ToolContext {
         let mut map = self.tool_ctx.lock().unwrap();
         let ctx = map
@@ -347,4 +373,35 @@ pub fn use_app() -> AppState {
 
 pub fn use_core() -> Arc<Core> {
     use_context::<Arc<Core>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core() -> Core {
+        Core {
+            server: Default::default(),
+            mode: Arc::new(Mutex::new(PermissionMode::Ask)),
+            tool_ctx: Default::default(),
+            term_ctx: Default::default(),
+            vram_mib: Default::default(),
+            prompts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn system_prompt_is_fixed_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("CLAUDE.md");
+        std::fs::write(&notes, "first notes").unwrap();
+        let core = core();
+        let a = core.system_prompt("s1", dir.path(), "m");
+        assert!(a.contains("first notes"));
+        std::fs::write(&notes, "second notes").unwrap();
+        assert_eq!(core.system_prompt("s1", dir.path(), "m"), a, "edits wait for the next session");
+        // A new session, or another model (a new server: nothing cached), reads it again.
+        assert!(core.system_prompt("s2", dir.path(), "m").contains("second notes"));
+        assert!(core.system_prompt("s1", dir.path(), "other").contains("second notes"));
+    }
 }

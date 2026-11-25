@@ -259,8 +259,6 @@ async fn run_headless(
     let spec = ServerSpec::from_config(binary, &cfg)
         .ok_or_else(|| anyhow!("no model configured; pass --model"))?;
     let handle = ServerHandle::default();
-    let info = handle.ensure(&spec, |s| eprintln!("[server] {s}")).await?;
-
     let mut ctx = ToolContext::new(project.clone());
     ctx.owner = "cli".into();
     let cancel = ctx.cancel.clone();
@@ -268,6 +266,12 @@ async fn run_headless(
         let _ = tokio::signal::ctrl_c().await;
         cancel.cancel();
     });
+    let info = handle
+        .ensure(&spec, &ctx.cancel, |s| eprintln!("[server] {s}"))
+        .await?;
+    // Built once: a prompt that changes between turns makes llama-server reprocess
+    // the whole conversation.
+    let system_prompt = agent::system_prompt(&project, &model_alias(&spec.model));
     let mode = PermissionMode::from_key(mode);
     if !images.is_empty() && !info.vision {
         bail!("this model has no vision projector loaded (download an mmproj file next to it)");
@@ -296,7 +300,7 @@ async fn run_headless(
             token_ratio,
             vision: info.vision,
             base_url: info.base_url.clone(),
-            system_prompt: agent::system_prompt(&project, &model_alias(&spec.model)),
+            system_prompt: system_prompt.clone(),
             messages: std::mem::take(&mut messages),
             tool_results: std::mem::take(&mut tool_results),
             always_allow: std::mem::take(&mut always_allow),

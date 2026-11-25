@@ -218,8 +218,16 @@ fn start_run(app: AppState, core: Arc<Core>) {
             w.cancel = None;
             w.error = Some(msg);
         };
-        let info = match start_server(app, core.clone(), &cfg).await {
+        let info = match start_server(app, core.clone(), &cfg, &cancel).await {
             Ok(i) => i,
+            Err(_) if cancel.is_cancelled() => {
+                // Stopped while the model was loading: back to idle, no error.
+                let mut w = run.write();
+                w.running = false;
+                w.status = None;
+                w.cancel = None;
+                return;
+            }
             Err(e) => {
                 fail(e);
                 return;
@@ -262,7 +270,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
             token_ratio: snapshot.token_ratio,
             vision: info.vision,
             base_url: info.base_url,
-            system_prompt: agent::system_prompt(&snapshot.project, &model_name),
+            system_prompt: core.system_prompt(&snapshot.id, &snapshot.project, &model_name),
             messages: snapshot.messages,
             tool_results: snapshot.tool_results,
             always_allow: snapshot.always_allow,
@@ -996,6 +1004,7 @@ async fn start_server(
     app: AppState,
     core: Arc<Core>,
     cfg: &crate::config::Config,
+    cancel: &CancellationToken,
 ) -> Result<crate::llama::server::ServerInfo, String> {
     let mut run = app.run;
     let mut server = app.server;
@@ -1006,19 +1015,28 @@ async fn start_server(
         return Err("No model selected. Pick or download one on the Models page.".into());
     };
     let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cancel = cancel.clone();
     let ensure = tokio::spawn(async move {
         core.server
-            .ensure(&spec, move |s| {
+            .ensure(&spec, &cancel, move |s| {
                 let _ = stx.send(s);
             })
             .await
     });
     while let Some(s) = srx.recv().await {
         server.set(ServerStatus::Starting(s.clone()));
-        run.write().status = Some(s);
+        let mut run = run.write();
+        // Keep "Stopping…" up once Stop was pressed.
+        if run.cancel.as_ref().is_none_or(|c| !c.is_cancelled()) {
+            run.status = Some(s);
+        }
     }
     match ensure.await {
         Ok(Ok(i)) => Ok(i),
+        Ok(Err(e)) if crate::llama::server::is_cancelled(&e) => {
+            server.set(ServerStatus::Stopped);
+            Err("llama-server was stopped before the model finished loading.".into())
+        }
         Ok(Err(e)) => {
             server.set(ServerStatus::Error(e.to_string()));
             Err(format!("Could not start llama-server: {e}"))
@@ -1052,7 +1070,7 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
     let cfg = app.config.read().clone();
     spawn_forever(async move {
         let result: Result<Option<crate::agent::compact::Compaction>, String> = async {
-            let info = start_server(app, core.clone(), &cfg).await?;
+            let info = start_server(app, core.clone(), &cfg, &cancel).await?;
             let model_name = model_alias(&info.model);
             server.set(ServerStatus::Ready {
                 model: model_name.clone(),
@@ -1069,7 +1087,7 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
             let before = snap
                 .last_usage
                 .map_or(0, |u| u.prompt_tokens + u.completion_tokens);
-            let system = agent::system_prompt(&snap.project, &model_name);
+            let system = core.system_prompt(&snap.id, &snap.project, &model_name);
             let owner = snap.id.clone();
             let todos = snap.todos.clone();
             let c2 = cancel.clone();

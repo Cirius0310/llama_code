@@ -461,12 +461,7 @@ fn LlamaSection(q: String) -> Element {
         if b.show_log && q.is_empty() { div { class: "log", pre { "{log_tail}" } } }
         Row { title: "llama-server", desc: "{status}", q: q.clone(),
             button { class: "btn",
-                onclick: move |_| {
-                    let core = core.clone();
-                    spawn(async move {
-                        if let Ok(l) = tokio::spawn(async move { core.server.logs(200).await }).await { logs.set(l); }
-                    });
-                },
+                onclick: move |_| logs.set(core.server.logs(200)),
                 "Show log"
             }
         }
