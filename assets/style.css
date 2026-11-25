@@ -160,6 +160,10 @@ a.link { color: var(--clay); cursor: pointer; }
 .md { font-size: 16px; line-height: 1.7; color: var(--text); word-wrap: break-word; }
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
+/* a block of a reply that is still streaming: laid out as if it weren't wrapped */
+.md-part { display: contents; }
+.md > .md-part:first-child > :first-child { margin-top: 0; }
+.md > .md-part:last-child > :last-child { margin-bottom: 0; }
 .md p { margin: 0 0 12px; }
 .md h1, .md h2, .md h3, .md h4 { margin: 20px 0 8px; line-height: 1.35; font-weight: 600; }
 .md h1 { font-size: 21px; } .md h2 { font-size: 18.5px; } .md h3 { font-size: 16.5px; }

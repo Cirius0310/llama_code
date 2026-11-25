@@ -139,7 +139,10 @@ pub fn ChatView() -> Element {
                             Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{key}", idx, text, images, time, busy: run.running } },
                             Block::Reply { text, time } => rsx! { ReplyActions { key: "{key}", text, time } },
                             Block::Notice { task_id, summary, time } => rsx! { TaskNoticeRow { key: "{key}", task_id, summary, time } },
-                            Block::Text(t) => rsx! { Markdown { key: "{key}", text: t, dark, project: project_path.clone() } },
+                            Block::Text(t) => {
+                                let images = image_versions(&t, &project_path);
+                                rsx! { Markdown { key: "{key}", text: t, images, dark, project: project_path.clone() } }
+                            }
                             Block::Thinking(t) => rsx! { Thinking { key: "{key}", text: t, live: false } },
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{key}", compaction: c, dark } },
                             Block::Tools(steps) => rsx! {
@@ -175,7 +178,8 @@ pub fn ChatView() -> Element {
 
 /// A finished piece of assistant text. Re-renders only when the text changes.
 #[component]
-fn Markdown(text: String, dark: bool, project: std::path::PathBuf) -> Element {
+fn Markdown(text: String, images: String, dark: bool, project: std::path::PathBuf) -> Element {
+    let _ = images; // only here so a changed image file re-renders the text
     let html = to_html_in(&text, dark, Some(&project));
     rsx! { div { class: "md", dangerous_inner_html: "{html}" } }
 }
@@ -721,7 +725,13 @@ fn Streaming(dark: bool, project: std::path::PathBuf) -> Element {
     let reasoning = &stream.reasoning;
     let busy_tool = !run.running_tools.is_empty() || run.pending.is_some();
     let since = run.phase.or(run.started);
-    let html = to_html_in(content, dark, Some(&project));
+    // Finished blocks keep their DOM; only the last one (still growing) changes,
+    // so WebKit re-lays-out and repaints just that part on each update instead
+    // of the whole reply.
+    let parts: Vec<String> = super::markdown::split_blocks(content)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let thinking_now = !reasoning.is_empty()
         && content.is_empty()
         && stream.tool.is_none()
@@ -741,7 +751,11 @@ fn Streaming(dark: bool, project: std::path::PathBuf) -> Element {
             LiveThinking { text: reasoning.clone(), active: thinking_now, since }
         }
         if !content.is_empty() {
-            div { class: "md", dangerous_inner_html: "{html}" }
+            div { class: "md",
+                for (i, text) in parts.into_iter().enumerate() {
+                    MdPart { key: "{i}", text, dark, project: project.clone() }
+                }
+            }
         }
         if let Some(l) = line {
             div { class: "muted-line active",
@@ -751,6 +765,27 @@ fn Streaming(dark: bool, project: std::path::PathBuf) -> Element {
             }
         }
     }
+}
+
+/// The versioned URLs of the local images `text` shows (see `localimg::url_for`).
+/// Passed to `Markdown` so that the same text re-renders, with new image URLs,
+/// when one of its image files was rewritten.
+fn image_versions(text: &str, project: &std::path::Path) -> String {
+    if !text.contains("![") {
+        return String::new();
+    }
+    super::markdown::image_urls(text, Some(project))
+        .into_iter()
+        .map(|(_, url)| url)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One top-level block of a reply that is still streaming (see `Streaming`).
+#[component]
+fn MdPart(text: String, dark: bool, project: std::path::PathBuf) -> Element {
+    let html = to_html_in(&text, dark, Some(&project));
+    rsx! { div { class: "md-part", dangerous_inner_html: "{html}" } }
 }
 
 /// Reasoning of the message being generated: while the model is thinking it

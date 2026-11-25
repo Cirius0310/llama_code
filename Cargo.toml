@@ -31,8 +31,11 @@ sha2 = "0.10"
 shlex = "2"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
-# Same version tao uses; only to name the app for the window manager.
+# Same versions tao uses: naming the app for the window manager, and frame pacing
+# (src/ui/frameclock.rs).
 glib = "0.18"
+gtk = "0.18"
+gdk = "0.18"
 
 [dev-dependencies]
 tempfile = "3"

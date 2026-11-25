@@ -102,8 +102,31 @@ fn find_in_project(project: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 /// URL the webview loads a local image from.
+///
+/// It carries a version of the file (modification time, size, inode): the webview
+/// caches images by URL, so without it a screenshot rewritten under the same name
+/// kept showing the old picture. A changed file gets a new URL and is loaded again.
 pub fn url_for(path: &Path) -> String {
-    format!("/{ROUTE}{}", encode(&path.to_string_lossy()))
+    use std::os::unix::fs::MetadataExt;
+    let base = format!("/{ROUTE}{}", encode(&path.to_string_lossy()));
+    match std::fs::metadata(path) {
+        Ok(m) => format!(
+            "{base}?v={:x}.{:x}-{:x}-{:x}",
+            m.mtime(),
+            m.mtime_nsec(),
+            m.size(),
+            m.ino()
+        ),
+        Err(_) => base,
+    }
+}
+
+/// Whether two image URLs show the same file (whatever version each one names).
+pub fn same_file(a: &str, b: &str) -> bool {
+    match (path_from_url(a), path_from_url(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
 }
 
 /// The file behind a `/localimg/...` URL.
@@ -174,5 +197,32 @@ mod tests {
         // The folder part may be missing: the file is found in the project.
         assert_eq!(resolve("chart one.png", proj), Some(dir.path().join("out/chart one.png")));
         assert_eq!(resolve("https://example.com/a.png", proj), None);
+    }
+
+    #[test]
+    fn rewritten_file_gets_a_new_url() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shot.png");
+        let write = |bytes: &[u8], secs: u64| {
+            std::fs::write(&p, bytes).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        write(b"first", 1_000);
+        let a = url_for(&p);
+        assert_eq!(url_for(&p), a, "same file, same URL");
+        // Same name, new picture (here the same size, so only the time differs).
+        write(b"secon", 2_000);
+        let b = url_for(&p);
+        assert_ne!(a, b);
+        assert!(a.contains("?v=") && b.starts_with(a.split('?').next().unwrap()), "{a} {b}");
+        // The version doesn't change which file is served.
+        assert_eq!(path_from_url(&a).as_deref(), Some(p.as_path()));
+        assert_eq!(path_from_url(&b).as_deref(), Some(p.as_path()));
+        assert!(same_file(&a, &b));
+        assert!(!same_file(&a, &url_for(&dir.path().join("other.png"))));
+        // A missing file still gets a URL (it 404s).
+        assert_eq!(url_for(&dir.path().join("gone.png")), "/localimg".to_string() + &encode(&dir.path().join("gone.png").to_string_lossy()));
     }
 }

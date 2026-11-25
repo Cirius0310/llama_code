@@ -5,6 +5,7 @@ mod automation;
 mod blocks;
 mod composer;
 mod diffview;
+mod frameclock;
 mod highlight;
 mod localimg;
 mod icons;
@@ -12,11 +13,13 @@ mod markdown;
 mod models;
 mod panes;
 mod permission;
+mod presentation;
 mod settings;
 mod sidebar;
 mod state;
 mod titlebar;
 mod transcript;
+mod vblank;
 mod viewer;
 mod widgets;
 
@@ -44,6 +47,7 @@ pub fn launch(listener: Option<std::os::unix::net::UnixListener>) {
     // On Wayland the app id is the program name; on X11 it becomes the WM_CLASS
     // instance name (the class is GTK's capitalized "Llama-code").
     glib::set_prgname(Some(crate::install::APP_ID));
+    let native_wayland = frameclock::choose_backend();
     *INSTANCE_LISTENER.lock().unwrap() = listener;
     let saved = Config::load().window;
     let (w, h) = saved.map_or((1400.0, 900.0), |s| (s.width, s.height));
@@ -63,6 +67,7 @@ pub fn launch(listener: Option<std::os::unix::net::UnixListener>) {
         // Let the webview receive dropped files (image attachments).
         .with_disable_drag_drop_handler(true)
         .with_background_color((31, 31, 31, 255))
+        .with_disable_dma_buf_on_wayland(!native_wayland)
         .with_data_directory(data_dir().join("webview"));
     dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
 }
@@ -161,6 +166,13 @@ fn App() -> Element {
         }
     });
     automation::use_automation();
+    {
+        let window = dioxus::desktop::use_window();
+        use_hook(move || {
+            use dioxus::desktop::tao::platform::unix::WindowExtUnix;
+            frameclock::install(window.window.gtk_window());
+        });
+    }
     localimg::use_local_images();
     use_instance_and_window_state(app);
     // Clicking an image in a reply opens the viewer.

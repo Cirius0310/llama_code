@@ -342,17 +342,24 @@ impl AppState {
     pub fn view_image_url(&mut self, url: &str) {
         // The webview may report an absolute URL for a relative src.
         let path = url.find("/localimg/").map(|i| &url[i..]).unwrap_or(url);
-        self.view_image_where(|v| v.url == path || v.url == url);
+        // The file may have changed since the reply was drawn (its URL names an
+        // older version): fall back to the same file.
+        if !self.view_image_where(|v| v.url == path || v.url == url) {
+            self.view_image_where(|v| super::localimg::same_file(&v.url, path));
+        }
     }
 
-    fn view_image_where(&mut self, pred: impl Fn(&super::blocks::ViewImage) -> bool) {
+    /// Open the viewer on the first image matching `pred`; false if none does.
+    fn view_image_where(&mut self, pred: impl Fn(&super::blocks::ViewImage) -> bool) -> bool {
         let items = {
             let s = self.session.read();
             super::blocks::conversation_images(&s.messages, Some(&s.project))
         };
         if let Some(i) = items.iter().position(pred) {
             self.viewer.set(Some((items, i)));
+            return true;
         }
+        false
     }
 
     /// Open the background tasks panel, optionally on one task.

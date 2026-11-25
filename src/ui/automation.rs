@@ -5,6 +5,8 @@
 //!   POST /eval    body = JavaScript (runs in the webview; `return` a JSON value)
 //!   POST /window  body = state | restore | unmaximize
 //!   POST /renders body = "" | reset   (render counts of instrumented views)
+//!   POST /present                     (frames the compositor put on screen since last time)
+//!   POST /wheel   body = "secs step [flip]"  (scroll like a smooth wheel, inside the app)
 //! It is never started unless that variable is set. With port 0 a free port is
 //! used and written to `LLAMA_CODE_AUTOMATION_PORT_FILE`.
 
@@ -43,9 +45,22 @@ fn renders(body: &str) -> Value {
     out
 }
 
+/// Frames the compositor reported on screen since the last call, as
+/// [vblank counter, time ns, refresh ns, flags, commit time ns], and how many it
+/// discarded.
+fn present() -> Value {
+    let (frames, discarded) = super::presentation::take();
+    let frames: Vec<Value> = frames
+        .iter()
+        .map(|p| json!([p.seq, p.ns, p.refresh, p.flags, p.committed]))
+        .collect();
+    json!({ "ok": { "presented": frames, "discarded": discarded } })
+}
+
 enum Request {
     Eval(String),
     Window(String),
+    Wheel(String),
 }
 
 type Job = (Request, oneshot::Sender<Value>);
@@ -65,6 +80,16 @@ pub fn use_automation() {
             while let Some((req, reply)) = rx.recv().await {
                 let out = match req {
                     Request::Eval(js) => eval_value(&js).await,
+                    Request::Wheel(args) => {
+                        let mut it = args.split_whitespace().map(|v| v.parse::<f64>().ok());
+                        let secs = it.next().flatten().unwrap_or(5.0);
+                        let step = it.next().flatten().unwrap_or(0.25);
+                        let flip = it.next().flatten().unwrap_or(2.0);
+                        use dioxus::desktop::wry::WebViewExtUnix;
+                        use gtk::prelude::*;
+                        let widget: gtk::Widget = window.webview.webview().upcast();
+                        json!({ "ok": wheel(&widget, secs, step, flip) })
+                    }
                     Request::Window(action) => {
                         let w = &window.window;
                         match action.trim() {
@@ -86,6 +111,60 @@ pub fn use_automation() {
             }
         });
     });
+}
+
+/// Scroll the page for `secs` like a high-resolution wheel or touchpad: smooth
+/// GDK scroll events of `step` wheel clicks every 8 ms, delivered to the webview
+/// inside this process (the path real input takes, without touching the desktop).
+/// The direction reverses every `flip` seconds. Returns at once.
+fn wheel(webview: &gtk::Widget, secs: f64, step: f64, flip: f64) -> bool {
+    use gtk::prelude::*;
+    let Some(win) = webview.window() else {
+        return false;
+    };
+    let alloc = webview.allocation();
+    // Over the transcript (right of the sidebar), in the event window's coordinates.
+    let (mut x, mut y) = (alloc.width() as f64 * 0.6, alloc.height() as f64 * 0.5);
+    if !webview.has_window() {
+        x += alloc.x() as f64;
+        y += alloc.y() as f64;
+    }
+    let device = win.display().default_seat().and_then(|s| s.pointer());
+    let start = std::time::Instant::now();
+    glib::timeout_add_local(std::time::Duration::from_millis(8), move || {
+        let t = start.elapsed().as_secs_f64();
+        if t > secs {
+            return glib::ControlFlow::Break;
+        }
+        let dy = if ((t / flip.max(0.1)) as u64).is_multiple_of(2) { step } else { -step };
+        use glib::translate::ToGlibPtr;
+        // SAFETY: a scroll event built like GDK's own, freed after delivery
+        // (gdk_event_free drops the window reference taken here).
+        unsafe {
+            let ev = gdk::ffi::gdk_event_new(gdk::ffi::GDK_SCROLL);
+            let s = &mut *(ev as *mut gdk::ffi::GdkEventScroll);
+            s.window = glib::gobject_ffi::g_object_ref(win.as_ptr().cast()).cast();
+            s.send_event = 0;
+            s.time = (super::vblank::monotonic_ns() / 1_000_000) as u32;
+            s.x = x;
+            s.y = y;
+            s.x_root = x;
+            s.y_root = y;
+            s.state = 0;
+            s.direction = gdk::ffi::GDK_SCROLL_SMOOTH;
+            s.delta_x = 0.0;
+            s.delta_y = dy;
+            s.is_stop = 0;
+            if let Some(d) = &device {
+                gdk::ffi::gdk_event_set_device(ev, d.to_glib_none().0);
+                gdk::ffi::gdk_event_set_source_device(ev, d.to_glib_none().0);
+            }
+            gtk::ffi::gtk_main_do_event(ev);
+            gdk::ffi::gdk_event_free(ev);
+        }
+        glib::ControlFlow::Continue
+    });
+    true
 }
 
 /// Run `js` (which may `return` a value) and get the result.
@@ -137,8 +216,21 @@ async fn serve(port: u16, tx: mpsc::UnboundedSender<Job>) {
             let req = match path.as_str() {
                 "/eval" => Request::Eval(body),
                 "/window" => Request::Window(body),
+                "/wheel" => Request::Wheel(body),
                 "/renders" => {
                     let _ = respond(&mut sock, 200, &renders(&body)).await;
+                    return;
+                }
+                "/trace" => {
+                    let t: Vec<Value> = super::presentation::take_trace()
+                        .into_iter()
+                        .map(|(ns, k)| json!([ns, (k as char).to_string()]))
+                        .collect();
+                    let _ = respond(&mut sock, 200, &json!({ "ok": t })).await;
+                    return;
+                }
+                "/present" => {
+                    let _ = respond(&mut sock, 200, &present()).await;
                     return;
                 }
                 _ => {

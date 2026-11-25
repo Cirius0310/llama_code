@@ -2816,3 +2816,70 @@ fn stop_keeps_the_partial_reply() {
     assert!(last["content"].as_str().unwrap().contains("[Interrupted by the user]"));
     h.kill_app_and_check_server_exits();
 }
+
+/// A plain PNG of the given size (needs ImageMagick).
+fn png_sized(w: u32, h: u32, color: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.png");
+    let ok = Command::new("convert")
+        .args(["-size", &format!("{w}x{h}"), &format!("xc:{color}")])
+        .arg(&p)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(ok, "ImageMagick convert is needed for this test");
+    std::fs::read(p).unwrap()
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn rewritten_reply_image_is_shown_fresh() {
+    let Some(mut h) = Harness::start("replyimg", Opts::default()) else {
+        return;
+    };
+    // A screenshot the model shows in a reply...
+    std::fs::create_dir_all(h.project.join("shots")).unwrap();
+    let shot = h.project.join("shots/screen.png");
+    std::fs::write(&shot, png_sized(640, 360, "#2a7fd4")).unwrap();
+    let reply = |id: &str| {
+        serde_json::json!([
+            {"role": "user", "content": format!("show the screen ({id})")},
+            {"role": "assistant", "content": "Here it is:\n\n![screen](shots/screen.png)"}
+        ])
+    };
+    let later = serde_json::json!({
+        "id": "img-later", "title": "Later look at the screen", "project": h.project,
+        "created": "2026-11-24T09:00:00+00:00", "updated": "2026-11-24T09:00:00+00:00",
+        "messages": reply("later"),
+    });
+    std::fs::write(h.sessions.join("img-later.json"), later.to_string()).unwrap();
+    h.open_saved_session("img-first", "First look at the screen", reply("first"));
+    let img_width = "(() => { const i = document.querySelector('.transcript .md img'); return i && i.complete ? i.naturalWidth : 0; })()";
+    h.wait_js("first image loaded", &format!("{img_width} === 640"), 10);
+
+    // ...is regenerated under the same file name (a different picture).
+    std::fs::write(&shot, png_sized(320, 180, "#d45a2a")).unwrap();
+    let f = std::fs::File::options().write(true).open(&shot).unwrap();
+    f.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+    drop(f);
+
+    // A reply drawn after that shows the new picture, not the webview's cached one.
+    h.click_text(".side-session", "Later look at the screen");
+    h.wait_js(
+        "other session open",
+        "document.querySelector('.transcript').innerText.includes('show the screen (later)')",
+        10,
+    );
+    h.wait_js("new image shown", &format!("{img_width} === 320"), 10);
+    h.screenshot("fresh");
+
+    // Clicking it opens the viewer on the same, current picture.
+    h.click(".transcript .md img");
+    h.wait_js(
+        "viewer shows the current image",
+        "(() => { const i = document.querySelector('.viewer .viewer-img'); return !!i && i.complete && i.naturalWidth === 320; })()",
+        5,
+    );
+    h.key("Escape");
+    h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
+}

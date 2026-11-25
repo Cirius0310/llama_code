@@ -81,6 +81,25 @@ reinstall the release build so the KDE menu launcher runs the new version.
 - `-apple-system` in the stylesheet matches `document.body.textContent` searches; scope text
   checks in tests to the element you mean (e.g. `.transcript`).
 
+## Rendering and frame rate (Wayland, NVIDIA, 4K at 120 Hz)
+
+- On a Wayland desktop the app draws natively on Wayland with WebKit's GPU buffers
+  (`ui/frameclock.rs::choose_backend`; Dioxus's default of XWayland with GPU buffers off
+  paints every 4K frame on the CPU, ~30 fps). Debian's WebKitGTK disables GPU buffers on
+  NVIDIA (`disable-nvidia-dmabuf.patch`); `WEBKIT_FORCE_DMABUF_RENDERER=1` turns them back
+  on. `LLAMA_CODE_LEGACY_DISPLAY=1` restores the old path. GUI tests run on X11 (old path).
+- 120 Hz needs three pieces: `ui/vblank.rs` exports `drmWaitVBlank` (link flag in `build.rs`)
+  because NVIDIA can't wait for vblanks and WebKit then falls back to a 60 Hz timer;
+  `frameclock.rs` paces GTK's EGL painting with Wayland frame callbacks (GTK 3 does none
+  for GL windows: 60 Hz grid, or 400+ fps of 4K frames during CSS animations without the
+  hold); the vblank clock ticks just after each frame callback.
+- Measure on screen, not in the page: `ui/presentation.rs` binds `wp_presentation`, and
+  the automation bridge's `POST /present` returns when each frame reached the screen.
+  A steady 120 fps is one new frame per vblank (8.34 ms apart). Don't measure with
+  `WAYLAND_DEBUG` on: the logging itself makes frames miss vblanks.
+- `webkit://gpu` (open it in a WebKitGTK window, e.g. via python3-gi) shows the buffer
+  mode (`Supported buffers: Hardware`) and the vblank source.
+
 ## Design
 
 - Match the Claude Code desktop app (the user sends screenshots as the reference): dark palette,

@@ -124,6 +124,41 @@ pub fn to_html_in(md: &str, dark: bool, project: Option<&Path>) -> String {
     out
 }
 
+/// Splits markdown into its top-level blocks (paragraphs, lists, code blocks,
+/// tables, …), each with the blank lines after it. Rendered one by one they give
+/// the same HTML as the whole text. While a reply streams in, only the last block
+/// is still changing, so the blocks before it are rendered once and left alone.
+pub fn split_blocks(md: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut depth = 0usize;
+    for (ev, range) in Parser::new_ext(md, options()).into_offset_iter() {
+        match ev {
+            Event::Start(_) => {
+                if depth == 0 {
+                    starts.push(range.start);
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ if depth == 0 => starts.push(range.start),
+            _ => {}
+        }
+    }
+    if starts.is_empty() {
+        return if md.is_empty() { Vec::new() } else { vec![md] };
+    }
+    // Blocks start at the beginning of a line (an indented code block's range
+    // starts after its indentation).
+    for s in &mut starts {
+        *s = md[..*s].rfind('\n').map_or(0, |i| i + 1);
+    }
+    starts[0] = 0;
+    starts.dedup();
+    let mut out: Vec<&str> = starts.windows(2).map(|w| &md[w[0]..w[1]]).collect();
+    out.push(&md[*starts.last().unwrap()..]);
+    out
+}
+
 /// Local images in a markdown text, as (alt text, URL) in order.
 pub fn image_urls(md: &str, project: Option<&Path>) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -169,6 +204,25 @@ mod tests {
         assert!(h.contains(r#"<a href="https://example.com">c</a>"#), "{h}");
         assert!(h.contains(r#"<a href="src/main.rs">d</a>"#), "{h}");
         assert!(h.contains('a') && h.contains('b') && h.contains('e'));
+    }
+
+    #[test]
+    fn blocks_render_like_the_whole_text() {
+        let md = "# Title\n\nSome *text* that\ncontinues.\n\n- one\n- two\n\n  more of two\n\n\
+                  3. three\n4. four\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+                  ---\n\n> quote\n> more\n\n    indented code\n\nSetext\n===\n\nEnd.";
+        let parts = super::split_blocks(md);
+        assert_eq!(parts.concat(), md);
+        assert_eq!(parts.len(), 11, "{parts:#?}");
+        // (Newlines between tags may differ; they don't show.)
+        let norm = |h: String| h.replace(">\n<", "><");
+        let joined: String = parts.iter().map(|p| super::to_html(p, true)).collect();
+        assert_eq!(norm(joined), norm(super::to_html(md, true)));
+        // A code block still being written is one block, even with blank lines.
+        let open = "Intro.\n\n```py\nx = 1\n\ny = 2\n";
+        assert_eq!(super::split_blocks(open), vec!["Intro.\n\n", "```py\nx = 1\n\ny = 2\n"]);
+        assert!(super::split_blocks("").is_empty());
+        assert_eq!(super::split_blocks("\n\n"), vec!["\n\n"]);
     }
 
     #[test]
