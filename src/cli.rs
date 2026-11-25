@@ -153,6 +153,10 @@ pub async fn main(cmd: Command) -> Result<()> {
             );
             println!("file sampling:  {:?}", info.sampling);
             println!(
+                "mtp head:       {}",
+                if info.mtp { "yes (--spec-type draft-mtp)" } else { "no" }
+            );
+            println!(
                 "vision:         {}",
                 download::find_mmproj(&path)
                     .map(|p| p.display().to_string())
@@ -301,7 +305,7 @@ async fn run_headless(
             sampling: sampling.clone(),
             effort: effort.clone(),
             summary_effort: summary_effort.clone(),
-            n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
+            n_ctx: info.n_ctx.unwrap_or(cfg.ctx_estimate()),
             compactions: std::mem::take(&mut compactions),
             clear_before,
             token_ratio,

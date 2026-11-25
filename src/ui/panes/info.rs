@@ -40,13 +40,27 @@ pub fn InfoPane() -> Element {
     };
     let n_ctx = match &server {
         ServerStatus::Ready { n_ctx: Some(n), .. } => *n,
-        _ => app.config.read().ctx_size as u64,
+        _ => app.config.read().ctx_estimate(),
     };
     let used = session
         .last_usage
         .map(|u| u.prompt_tokens + u.completion_tokens)
         .unwrap_or(0);
     let pct = (used as f64 / n_ctx.max(1) as f64 * 100.0).min(100.0);
+    // Speed of the last reply, and how well speculative decoding (MTP) drafted.
+    let speed = session.last_usage.and_then(|u| {
+        let tps = u.gen_tps?;
+        let mut text = format!("{tps:.0} tokens/s");
+        let mut tip = "Generation speed of the last reply".to_string();
+        if let Some((drafted, accepted)) = u.draft {
+            let rate = accepted as f64 / drafted.max(1) as f64 * 100.0;
+            text.push_str(&format!(" · {rate:.0}% of drafts accepted"));
+            tip.push_str(&format!(
+                ". Speculative decoding: the model accepted {accepted} of {drafted} drafted tokens."
+            ));
+        }
+        Some((text, tip))
+    });
     let mut outputs: Vec<String> = Vec::new();
     for m in &session.messages {
         for c in m.tool_calls.iter().flatten() {
@@ -121,6 +135,9 @@ pub fn InfoPane() -> Element {
                     }
                 }
                 div { class: "muted small", "{used} of {n_ctx} tokens" }
+                if let Some((text, tip)) = speed {
+                    div { class: "muted small", id: "gen-speed", title: "{tip}", "{text}" }
+                }
             }
             if !todos.is_empty() {
                 section { class: "info-sec",

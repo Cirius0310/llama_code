@@ -15,7 +15,8 @@ use crate::models::download::{self, human_size};
 /// Split "Qwen3-4B-Instruct-2507-Q4_K_M" into ("Qwen3-4B-Instruct-2507", "Q4_K_M").
 pub fn split_quant(stem: &str) -> (String, String) {
     let re =
-        regex::Regex::new(r"(?i)[-_.]((?:UD-)?(?:I?Q\d[\w]*|BF16|F16|F32|MXFP4\w*))$").unwrap();
+        regex::Regex::new(r"(?i)[-_.]((?:UD-)?(?:I?Q\d[\w]*|BF16|F16|F32|MXFP4\w*)(?:[-_.]mtp)?)$")
+            .unwrap();
     match re.captures(stem) {
         Some(c) => {
             let m = c.get(0).unwrap();
@@ -483,7 +484,7 @@ fn ContextRing() -> Element {
     let (usage, compactions, freed, info) = ring();
     let n_ctx = match &*app.server.read() {
         ServerStatus::Ready { n_ctx: Some(n), .. } => *n,
-        _ => app.config.read().ctx_size as u64,
+        _ => app.config.read().ctx_estimate(),
     };
     let running = (app.running)();
     let used = usage
@@ -595,6 +596,10 @@ mod tests {
         assert_eq!(
             split_quant("gpt-oss-20b-F16"),
             ("gpt-oss-20b".into(), "F16".into())
+        );
+        assert_eq!(
+            split_quant("Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp"),
+            ("Qwen3.8-27B-GSQ-RCO".into(), "IQ3_S-mtp".into())
         );
         assert_eq!(split_quant("plain"), ("plain".into(), String::new()));
     }

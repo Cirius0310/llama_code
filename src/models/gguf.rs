@@ -125,8 +125,10 @@ fn read_value(r: &mut impl Read, ty: u32) -> Result<MetaValue> {
     })
 }
 
-/// Read all metadata key/values from a GGUF file.
-pub fn read_metadata(path: &Path) -> Result<HashMap<String, MetaValue>> {
+/// Metadata key/values and the tensor names that follow them in the header (a few
+/// hundred short records, cheap to read). A header that ends inside the tensor list
+/// yields the names read so far.
+fn read_header(path: &Path) -> Result<(HashMap<String, MetaValue>, Vec<String>)> {
     let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
@@ -137,7 +139,7 @@ pub fn read_metadata(path: &Path) -> Result<HashMap<String, MetaValue>> {
     if version < 2 {
         bail!("GGUF version {version} is not supported");
     }
-    let _tensors = read_u64(&mut r)?;
+    let n_tensors = read_u64(&mut r)?;
     let n_kv = read_u64(&mut r)?;
     let mut out = HashMap::new();
     for _ in 0..n_kv {
@@ -145,7 +147,42 @@ pub fn read_metadata(path: &Path) -> Result<HashMap<String, MetaValue>> {
         let ty = read_u32(&mut r)?;
         out.insert(key, read_value(&mut r, ty)?);
     }
-    Ok(out)
+    let mut names = Vec::new();
+    let mut read_info = || -> Result<String> {
+        let name = read_string(&mut r, true)?;
+        let n_dims = read_u32(&mut r)?;
+        if n_dims > 8 {
+            bail!("implausible tensor rank {n_dims}");
+        }
+        for _ in 0..n_dims {
+            read_u64(&mut r)?;
+        }
+        read_u32(&mut r)?; // type
+        read_u64(&mut r)?; // offset
+        Ok(name)
+    };
+    for _ in 0..n_tensors.min(1 << 20) {
+        match read_info() {
+            Ok(n) => names.push(n),
+            Err(_) => break,
+        }
+    }
+    Ok((out, names))
+}
+
+/// Whether the model carries a multi-token prediction (MTP / NextN) head that
+/// llama-server can draft with (`--spec-type draft-mtp`). Same test as llama.cpp's:
+/// the last block has the NextN projection. Quantizers often strip these tensors
+/// but keep `nextn_predict_layers` in the metadata, so the key alone isn't enough.
+fn has_mtp_head(meta: &HashMap<String, MetaValue>, arch: Option<&str>, tensors: &[String]) -> bool {
+    let Some(blocks) = arch
+        .and_then(|a| meta.get(&format!("{a}.block_count")))
+        .and_then(|v| v.as_f64())
+    else {
+        return false;
+    };
+    let want = format!("blk.{}.nextn.eh_proj.weight", (blocks as u64).saturating_sub(1));
+    tensors.contains(&want)
 }
 
 /// What the app needs to know about a model file.
@@ -159,10 +196,12 @@ pub struct ModelInfo {
     pub default_effort: Option<String>,
     /// Sampling defaults embedded in the file (`general.sampling.*`).
     pub sampling: crate::config::Sampling,
+    /// The file has a multi-token prediction head for speculative decoding.
+    pub mtp: bool,
 }
 
 pub fn model_info(path: &Path) -> Result<ModelInfo> {
-    let meta = read_metadata(path)?;
+    let (meta, tensors) = read_header(path)?;
     let arch = meta
         .get("general.architecture")
         .and_then(|v| v.as_str())
@@ -189,7 +228,9 @@ pub fn model_info(path: &Path) -> Result<ModelInfo> {
         repeat_penalty: f("penalty_repeat").map(|v| v as f32),
         ..Default::default()
     };
+    let mtp = has_mtp_head(&meta, arch.as_deref(), &tensors);
     Ok(ModelInfo {
+        mtp,
         architecture: arch,
         context_length: ctx,
         effort_levels,
@@ -212,6 +253,20 @@ pub fn cached_info(path: &Path) -> Option<ModelInfo> {
         .unwrap()
         .insert(path.to_path_buf(), info.clone());
     Some(info)
+}
+
+/// Order of effort levels from least to most thinking (unknown ones in the middle).
+fn effort_rank(level: &str) -> u8 {
+    match level {
+        "off" | "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 5,
+        "xhigh" => 6,
+        "max" => 7,
+        _ => 4,
+    }
 }
 
 /// Find the reasoning-effort levels a chat template accepts.
@@ -249,6 +304,30 @@ pub fn effort_levels(template: &str) -> (Vec<String>, Option<String>) {
                     });
                 return (pairs.into_iter().map(|p| p.0).collect(), def);
             }
+        }
+    }
+    // Qwen3.8 style: an allow-list (`reasoning_effort not in ('xhigh', 'medium', 'low')`)
+    // with a default (`reasoning_effort|default('xhigh')`), plus `enable_thinking`
+    // to switch thinking off entirely.
+    let list = regex::Regex::new(r"reasoning_effort\s+not\s+in\s*[(\[]([^)\]]*)[)\]]").unwrap();
+    if let Some(c) = list.captures(template) {
+        let quoted = regex::Regex::new(r#"["']([A-Za-z_]+)["']"#).unwrap();
+        let mut levels: Vec<String> = quoted
+            .captures_iter(&c[1])
+            .map(|q| q[1].to_string())
+            .collect();
+        if !levels.is_empty() {
+            let def = regex::Regex::new(r#"reasoning_effort\s*\|\s*default\(\s*["']([A-Za-z_]+)["']"#)
+                .unwrap()
+                .captures(template)
+                .map(|d| d[1].to_string())
+                .filter(|d| levels.contains(d));
+            if template.contains("enable_thinking") && !levels.iter().any(|l| l == "off") {
+                levels.push("off".into());
+            }
+            levels.sort_by_key(|l| effort_rank(l));
+            levels.dedup();
+            return (levels, def);
         }
     }
     // gpt-oss style: reasoning_effort low / medium / high, default medium.
@@ -345,5 +424,73 @@ mod tests {
         );
         assert_eq!(l, vec!["off", "on"]);
         assert_eq!(d.as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn qwen38_effort_allow_list() {
+        // Excerpt of Qwen3.8's template: thinking can be switched off, and the
+        // template rejects any effort outside its list (so "high" would fail).
+        let t = r#"{%- if enable_thinking is undefined or enable_thinking is true %}
+    {%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}
+    {%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}
+        {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) }}
+    {%- endif %}{%- endif %}"#;
+        let (l, d) = effort_levels(t);
+        assert_eq!(l, vec!["off", "low", "medium", "xhigh"]);
+        assert_eq!(d.as_deref(), Some("xhigh"));
+    }
+
+    /// A GGUF header with `n_blocks` blocks and the given tensor names.
+    fn header_with_tensors(n_blocks: u32, nextn_key: bool, tensors: &[&str]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend((tensors.len() as u64).to_le_bytes());
+        b.extend((2 + nextn_key as u64).to_le_bytes());
+        kv_str(&mut b, "general.architecture", "qwen35");
+        let mut kv_u32 = |key: &str, v: u32| {
+            b.extend((key.len() as u64).to_le_bytes());
+            b.extend(key.as_bytes());
+            b.extend(4u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        };
+        kv_u32("qwen35.block_count", n_blocks);
+        if nextn_key {
+            kv_u32("qwen35.nextn_predict_layers", 1);
+        }
+        for t in tensors {
+            b.extend((t.len() as u64).to_le_bytes());
+            b.extend(t.as_bytes());
+            b.extend(2u32.to_le_bytes()); // 2 dims
+            b.extend(10240u64.to_le_bytes());
+            b.extend(5120u64.to_le_bytes());
+            b.extend(14u32.to_le_bytes()); // type
+            b.extend(0u64.to_le_bytes()); // offset
+        }
+        b
+    }
+
+    #[test]
+    fn detects_mtp_head_from_tensors() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.gguf");
+        let with = header_with_tensors(
+            65,
+            true,
+            &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"],
+        );
+        std::fs::write(&p, &with).unwrap();
+        assert!(model_info(&p).unwrap().mtp);
+        // The metadata key alone (MTP tensors stripped by the quantizer) isn't enough.
+        std::fs::write(&p, header_with_tensors(64, true, &["blk.63.attn_q.weight"])).unwrap();
+        assert!(!model_info(&p).unwrap().mtp);
+        // NextN tensors in a block other than the last one don't count either.
+        std::fs::write(&p, header_with_tensors(65, false, &["blk.3.nextn.eh_proj.weight"])).unwrap();
+        assert!(!model_info(&p).unwrap().mtp);
+        // A header cut off inside the tensor list still reads its metadata.
+        std::fs::write(&p, &with[..with.len() - 20]).unwrap();
+        let info = model_info(&p).unwrap();
+        assert_eq!(info.architecture.as_deref(), Some("qwen35"));
+        assert!(!info.mtp);
     }
 }

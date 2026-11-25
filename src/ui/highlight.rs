@@ -99,7 +99,10 @@ pub fn highlight_lines(code: &str, hint: &str, dark: bool) -> Vec<String> {
                 .unwrap_or_else(|_| escape(line)),
             Err(_) => escape(line),
         };
-        out.push(html.trim_end_matches(['\n', '\r']).to_string());
+        // The line's own newline can end up inside the last token's <span> (Python
+        // does this), where trimming the end wouldn't reach it. A line has no other
+        // newline, so drop them all.
+        out.push(html.replace(['\n', '\r'], ""));
     }
     out
 }
@@ -153,6 +156,15 @@ mod tests {
         assert!(lines[0].contains("<span"));
         assert!(lines[1].contains("&lt;a&gt;"));
         assert!(!lines[1].contains("<a>"));
+    }
+
+    #[test]
+    fn python_lines_have_no_newlines_inside_spans() {
+        let code = "def f(n):\n    \"\"\"Doc.\"\"\"\n    return True\n\nprint(f(2))  # True\n";
+        let lines = highlight_lines(code, "python", true);
+        assert_eq!(lines.len(), 5);
+        assert!(lines.iter().all(|l| !l.contains('\n')), "{lines:#?}");
+        assert_eq!(highlight(code, "python", true).matches('\n').count(), 4);
     }
 
     #[test]

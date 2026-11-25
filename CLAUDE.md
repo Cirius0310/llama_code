@@ -16,7 +16,9 @@ with an NVIDIA GPU.
 - `src/tools/`: tools the model gets (`definitions()` in `mod.rs`): `fs.rs` (Read/Write/Edit/LS),
   `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`).
-- `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server), `client.rs`
+- `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server; `tuning_args`:
+  `-c` or automatic context via `--fit` (ctx 0), KV cache type, `--spec-type draft-mtp` for GGUFs
+  with an MTP head, detected in `models/gguf.rs`), `client.rs`
   (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`).
 - `src/models/`: Hugging Face search/downloads, GGUF metadata.
 - `src/ui/`: `mod.rs` (launch, root `App`), `state.rs` (signals), `actions.rs` (sending, runs,
@@ -59,6 +61,8 @@ reinstall the release build so the KDE menu launcher runs the new version.
   thinking + vision), else the configured model. Prompts in tests should be explicit enough
   for a 9B model to follow reliably. Compaction tests (`Opts { coding_model: true }`) use
   `LLAMA_CODE_COMPACT_TEST_MODEL`, else the user's configured coding model (Qwen3.6-35B-A3B).
+  The MTP test uses `LLAMA_CODE_MTP_TEST_MODEL`, else the smallest `*-mtp.gguf` download
+  (Qwen3.8-27B IQ3_S; 16 GB VRAM fits it fully only with q8_0 KV and the projector on CPU).
 - Add or update a GUI test for every user-visible change; add unit tests for pure logic.
 - Dev aids: `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier); data/config/sessions dirs can be overridden with

@@ -32,6 +32,7 @@ pub struct Server {
 pub struct ServerSpec {
     pub binary: PathBuf,
     pub model: PathBuf,
+    /// `-c`; 0 = the largest context that keeps the model in VRAM.
     pub ctx_size: u32,
     pub n_gpu_layers: i32,
     pub extra_args: String,
@@ -41,6 +42,50 @@ pub struct ServerSpec {
     /// Image token budget per image (`--image-min-tokens` / `--image-max-tokens`).
     pub image_min_tokens: Option<u32>,
     pub image_max_tokens: Option<u32>,
+    /// Draft with the model's multi-token prediction head (`--spec-type draft-mtp`).
+    pub mtp: bool,
+    /// KV cache type (`-ctk`/`-ctv`), `None` = llama.cpp's default (f16).
+    pub kv_cache: Option<String>,
+}
+
+/// Whether an argument list sets `flag` (also as `flag=value`).
+fn has_flag(args: &[String], flags: &[&str]) -> bool {
+    args.iter().any(|a| {
+        flags
+            .iter()
+            .any(|f| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
+    })
+}
+
+/// Context, KV cache and speculative decoding arguments for `spec`. Flags the user
+/// already put in the extra arguments win, so they aren't passed twice.
+pub fn tuning_args(spec: &ServerSpec, extra: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |a: &str, b: String| {
+        out.push(a.to_string());
+        out.push(b);
+    };
+    if !has_flag(extra, &["-c", "--ctx-size"]) {
+        if spec.ctx_size > 0 {
+            push("-c", spec.ctx_size.to_string());
+        } else if !has_flag(extra, &["-fitc", "--fit-ctx"]) {
+            // No -c: llama.cpp's --fit lowers the context from the model's maximum
+            // until everything fits in VRAM, down to this floor.
+            push("-fitc", crate::config::AUTO_CTX_MIN.to_string());
+        }
+    }
+    if let Some(kv) = spec.kv_cache.as_deref().filter(|k| *k != "f16") {
+        if !has_flag(extra, &["-ctk", "--cache-type-k"]) {
+            push("-ctk", kv.to_string());
+        }
+        if !has_flag(extra, &["-ctv", "--cache-type-v"]) {
+            push("-ctv", kv.to_string());
+        }
+    }
+    if spec.mtp && !has_flag(extra, &["--spec-type"]) {
+        push("--spec-type", "draft-mtp".into());
+    }
+    out
 }
 
 /// Automatic minimum image tokens. Qwen-VL models read small text badly at
@@ -60,12 +105,12 @@ impl ServerSpec {
             None
         };
         let extra_args = cfg.effective_extra_args();
+        let info = crate::models::gguf::cached_info(&model);
         let (image_min_tokens, image_max_tokens) = match &mmproj {
             Some(_) => (
                 ms.image_min_tokens.or_else(|| {
-                    let arch =
-                        crate::models::gguf::cached_info(&model).and_then(|i| i.architecture);
-                    image_min_tokens(arch.as_deref(), &extra_args)
+                    let arch = info.as_ref().and_then(|i| i.architecture.as_deref());
+                    image_min_tokens(arch, &extra_args)
                 }),
                 ms.image_max_tokens,
             ),
@@ -80,6 +125,8 @@ impl ServerSpec {
             image_max_tokens,
             mmproj,
             mmproj_on_cpu: ms.mmproj_on_cpu,
+            mtp: ms.mtp && info.is_some_and(|i| i.mtp),
+            kv_cache: ms.kv_cache.clone(),
             model,
         })
     }
@@ -152,7 +199,6 @@ impl Server {
         cmd.arg("-m")
             .arg(&spec.model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .args(["-c", &spec.ctx_size.to_string()])
             .arg("--jinja")
             .args(["--alias", &model_alias(&spec.model)]);
         // A negative value leaves -ngl unset so llama.cpp fits the model to free VRAM
@@ -173,6 +219,7 @@ impl Server {
             }
         }
         let extra = split_args(&spec.extra_args)?;
+        cmd.args(tuning_args(spec, &extra));
         // Reuse cached chunks after an edit in the middle of the prompt (e.g. old tool
         // outputs cleared) instead of reprocessing everything after it. llama-server
         // turns this off by itself where it can't work (multimodal, hybrid models).
@@ -441,6 +488,8 @@ mod tests {
             mmproj_on_cpu: false,
             image_min_tokens: None,
             image_max_tokens: None,
+            mtp: false,
+            kv_cache: None,
         }
     }
 
@@ -478,6 +527,34 @@ mod tests {
             .expect("stop doesn't wait for the load");
         let r = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         assert!(is_cancelled(&r.unwrap_err()));
+    }
+
+    #[test]
+    fn tuning_args_for_context_kv_cache_and_mtp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = stuck_server(dir.path());
+        let args = |spec: &ServerSpec, extra: &str| tuning_args(spec, &split_args(extra).unwrap()).join(" ");
+        assert_eq!(args(&spec, ""), "-c 1024");
+        spec.ctx_size = 0;
+        assert_eq!(args(&spec, ""), "-fitc 16384");
+        assert_eq!(args(&spec, "-fitc 8192"), "");
+        assert_eq!(args(&spec, "-c 4096"), "");
+        assert_eq!(args(&spec, "--ctx-size=4096"), "");
+        spec.ctx_size = 32768;
+        spec.mtp = true;
+        spec.kv_cache = Some("q8_0".into());
+        assert_eq!(
+            args(&spec, ""),
+            "-c 32768 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp"
+        );
+        // The user's own flags win.
+        assert_eq!(
+            args(&spec, "--spec-type ngram-mod -ctv f16"),
+            "-c 32768 -ctk q8_0"
+        );
+        spec.kv_cache = Some("f16".into());
+        spec.mtp = false;
+        assert_eq!(args(&spec, ""), "-c 32768");
     }
 
     #[test]

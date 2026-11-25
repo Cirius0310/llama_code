@@ -45,7 +45,7 @@ pub fn sessions_dir() -> PathBuf {
 pub struct Config {
     /// Path to the GGUF model loaded by llama-server.
     pub model_path: Option<PathBuf>,
-    /// Context size passed as `-c`.
+    /// Context size passed as `-c`; 0 = automatic (see [`AUTO_CTX_MIN`]).
     pub ctx_size: u32,
     /// GPU layers passed as `-ngl`; negative = let llama.cpp fit the model to VRAM.
     pub n_gpu_layers: i32,
@@ -109,7 +109,20 @@ pub struct ModelSettings {
     /// for vision models with dynamic resolution. `None` = automatic.
     pub image_min_tokens: Option<u32>,
     pub image_max_tokens: Option<u32>,
+    /// Draft tokens with the model's multi-token prediction head, if it has one
+    /// (`--spec-type draft-mtp`).
+    pub mtp: bool,
+    /// KV cache type for keys and values (`-ctk`/`-ctv`), e.g. `q8_0`. `None` = f16.
+    pub kv_cache: Option<String>,
 }
+
+/// KV cache types offered in the settings (llama.cpp names). f16 is the default.
+pub const KV_CACHE_TYPES: [&str; 2] = ["f16", "q8_0"];
+
+/// With an automatic context size, llama.cpp picks the largest context that keeps
+/// the whole model in VRAM, but never less than this (an agent's system prompt and
+/// tools alone take several thousand tokens); below it, layers move to the CPU.
+pub const AUTO_CTX_MIN: u32 = 16384;
 
 impl Default for ModelSettings {
     fn default() -> Self {
@@ -123,6 +136,8 @@ impl Default for ModelSettings {
             mmproj_on_cpu: false,
             image_min_tokens: None,
             image_max_tokens: None,
+            mtp: true,
+            kv_cache: None,
         }
     }
 }
@@ -139,8 +154,8 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
     };
     if m.contains("inkling") || m.contains("gpt-oss") {
         Some(s(1.0, 1.0, 0, 0.0))
-    } else if m.contains("qwen3.5") || m.contains("qwen3_5") {
-        // Thinking mode, precise coding tasks.
+    } else if qwen3_minor(&m).is_some_and(|v| v >= 5) {
+        // Qwen3.5 and later (3.6, 3.8, ...): thinking mode, precise coding tasks.
         Some(s(0.6, 0.95, 20, 0.0))
     } else if m.contains("qwen3") && m.contains("coder") {
         Some(Sampling {
@@ -159,6 +174,12 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
     } else {
         None
     }
+}
+
+/// The minor version in a Qwen3.x model name (`qwen3.8-27b` → 8, `qwen3_5` → 5).
+fn qwen3_minor(name: &str) -> Option<u32> {
+    let re = regex::Regex::new(r"qwen3[._](\d+)").unwrap();
+    re.captures(name)?[1].parse().ok()
 }
 
 pub fn model_key(path: &std::path::Path) -> String {
@@ -307,6 +328,14 @@ impl Config {
         self.model_settings().ctx_size.unwrap_or(self.ctx_size)
     }
 
+    /// Context size to assume before the server reports the real one.
+    pub fn ctx_estimate(&self) -> u64 {
+        match self.effective_ctx() {
+            0 => AUTO_CTX_MIN as u64,
+            n => n as u64,
+        }
+    }
+
     pub fn effective_gpu_layers(&self) -> i32 {
         self.model_settings()
             .n_gpu_layers
@@ -352,6 +381,26 @@ mod tests {
         c.model_path = Some(PathBuf::from("/m/other.gguf"));
         assert_eq!(c.effective_ctx(), 65536);
         assert_eq!(c.model_settings().sampling, Sampling::default());
+    }
+
+    #[test]
+    fn newer_qwen3_releases_get_the_coding_preset() {
+        for name in ["Qwen3.5-9B-Q8_0", "Qwen3.6-35B-A3B-Q8_0", "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp", "qwen3_5-4b"] {
+            let s = recommended_sampling(name).unwrap();
+            assert_eq!((s.temperature, s.top_p, s.top_k), (Some(0.6), Some(0.95), Some(20)), "{name}");
+        }
+        // Older Qwen3 models keep their own presets.
+        assert_eq!(recommended_sampling("Qwen3-8B-Q4_K_M").unwrap().temperature, Some(0.7));
+        assert_eq!(recommended_sampling("Qwen3-Coder-30B").unwrap().repeat_penalty, Some(1.05));
+    }
+
+    #[test]
+    fn model_settings_from_older_configs_get_mtp_on() {
+        let c: Config = toml::from_str("ctx_size = 0\n[models.m]\nvision = true\n").unwrap();
+        let m = &c.models["m"];
+        assert!(m.mtp);
+        assert_eq!(m.kv_cache, None);
+        assert_eq!(c.ctx_estimate(), AUTO_CTX_MIN as u64);
     }
 
     #[test]

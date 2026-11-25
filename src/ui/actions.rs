@@ -264,7 +264,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
             sampling,
             effort,
             summary_effort,
-            n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
+            n_ctx: info.n_ctx.unwrap_or(cfg.ctx_estimate()),
             compactions: snapshot.compactions,
             clear_before: snapshot.clear_before,
             token_ratio: snapshot.token_ratio,
@@ -372,7 +372,10 @@ fn start_run(app: AppState, core: Arc<Core>) {
                 }
                 AgentEvent::Todos(t) => session.write().todos = t,
                 AgentEvent::TaskNotice(m) => session.write().messages.push(m),
-                AgentEvent::Usage(u) => session.write().last_usage = Some(u),
+                AgentEvent::Usage(u) => {
+                    let mut s = session.write();
+                    s.last_usage = Some(u.keep_speed(s.last_usage));
+                }
                 AgentEvent::Compacting => {
                     let mut w = run.write();
                     w.new_phase();
@@ -381,10 +384,9 @@ fn start_run(app: AppState, core: Arc<Core>) {
                 AgentEvent::Compacted(c) => {
                     run.write().status = None;
                     let mut s = session.write();
-                    s.last_usage = Some(crate::llama::client::Usage {
-                        prompt_tokens: c.tokens_after,
-                        completion_tokens: 0,
-                    });
+                    s.last_usage = Some(
+                        crate::llama::client::Usage::new(c.tokens_after, 0).keep_speed(s.last_usage),
+                    );
                     s.compactions.push(c);
                 }
                 AgentEvent::Cleared(at) => {
@@ -1078,7 +1080,7 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
             });
             run.write().status = Some("Compacting conversation".into());
             let snap = session.read().clone();
-            let n_ctx = info.n_ctx.unwrap_or(cfg.effective_ctx() as u64);
+            let n_ctx = info.n_ctx.unwrap_or(cfg.ctx_estimate());
             let cfg2 = cfg.clone();
             let (_, _, summary_effort) =
                 tokio::task::spawn_blocking(move || agent::model_run_settings(&cfg2))
@@ -1131,7 +1133,7 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
             Ok(Some(c)) => {
                 drop(w);
                 let mut s = session.write();
-                s.last_usage = Some(crate::llama::client::Usage { prompt_tokens: c.tokens_after, completion_tokens: 0 });
+                s.last_usage = Some(crate::llama::client::Usage::new(c.tokens_after, 0).keep_speed(s.last_usage));
                 s.compactions.push(c);
                 let _ = s.save();
                 drop(s);

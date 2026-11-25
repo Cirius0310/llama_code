@@ -113,6 +113,34 @@ impl ChatMessage {
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Generation speed llama-server measured for this response (tokens/s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen_tps: Option<f64>,
+    /// Speculative decoding: tokens drafted and how many of them the model accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<(u64, u64)>,
+}
+
+impl Usage {
+    pub fn new(prompt_tokens: u64, completion_tokens: u64) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            ..Default::default()
+        }
+    }
+
+    /// This usage, with the speed figures of `prev` when this response had none
+    /// (too short to measure, or not a generation at all).
+    pub fn keep_speed(mut self, prev: Option<Usage>) -> Self {
+        if self.gen_tps.is_none()
+            && let Some(p) = prev
+        {
+            self.gen_tps = p.gen_tps;
+            self.draft = self.draft.or(p.draft);
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,13 +174,26 @@ impl Accumulator {
         }
         let mut events = Vec::new();
         if let Some(u) = chunk.get("usage").filter(|u| !u.is_null()) {
-            self.usage = Some(Usage {
-                prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-                completion_tokens: u
-                    .get("completion_tokens")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0),
-            });
+            let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+            let usage = self.usage.get_or_insert_default();
+            usage.prompt_tokens = n("prompt_tokens");
+            usage.completion_tokens = n("completion_tokens");
+        }
+        // llama-server's own measurements (sent with the last chunk).
+        if let Some(t) = chunk.get("timings").filter(|t| t.is_object()) {
+            let usage = self.usage.get_or_insert_default();
+            // Too few tokens for a meaningful rate (e.g. a bare tool call).
+            usage.gen_tps = t
+                .get("predicted_per_second")
+                .and_then(|x| x.as_f64())
+                .filter(|_| t.get("predicted_n").and_then(|x| x.as_u64()).unwrap_or(0) >= 16);
+            usage.draft = match (
+                t.get("draft_n").and_then(|x| x.as_u64()),
+                t.get("draft_n_accepted").and_then(|x| x.as_u64()),
+            ) {
+                (Some(d), Some(a)) if d > 0 => Some((d, a)),
+                _ => None,
+            };
         }
         let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) else {
             return Ok(events);
@@ -477,7 +518,8 @@ mod tests {
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"path\":\"a.rs\"}"}}]}}]}),
             json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2","function":{"name":"LS","arguments":""}}]}}]}),
             json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+            json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5},
+                "timings":{"predicted_n":40,"predicted_per_second":95.5,"draft_n":30,"draft_n_accepted":24}}),
         ];
         let mut acc = Accumulator::default();
         let mut events = Vec::new();
@@ -492,7 +534,10 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].function.arguments, "{\"file_path\":\"a.rs\"}");
         assert_eq!(calls[1].function.arguments, "{}");
-        assert_eq!(usage.unwrap().prompt_tokens, 10);
+        let usage = usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 10);
+        assert_eq!(usage.gen_tps, Some(95.5));
+        assert_eq!(usage.draft, Some((30, 24)));
         assert_eq!(finish.as_deref(), Some("tool_calls"));
     }
 

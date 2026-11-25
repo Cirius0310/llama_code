@@ -8,7 +8,7 @@ use super::composer::effort_label;
 use super::icons::Icon;
 use super::state::{AppState, ServerStatus, View, use_app, use_core};
 use crate::agent::permissions::PermissionMode;
-use crate::config::{Sampling, model_key, recommended_sampling};
+use crate::config::{AUTO_CTX_MIN, KV_CACHE_TYPES, Sampling, model_key, recommended_sampling};
 use crate::llama::build::{self, short};
 use crate::models::download::find_mmproj;
 use crate::models::gguf;
@@ -215,22 +215,30 @@ fn ModelSection(q: String) -> Element {
     let mut upd5 = upd;
     let mut upd6 = upd;
     let mut upd7 = upd;
-    // What "automatic" means for this model's minimum image tokens.
+    let mut upd8 = upd;
+    let mut upd9 = upd;
     let m2 = model.clone();
-    let extra = cfg.effective_extra_args();
-    let auto_min = use_resource(move || {
-        let (p, extra) = (m2.clone(), extra.clone());
+    let info = use_resource(move || {
+        let p = m2.clone();
         async move {
-            tokio::task::spawn_blocking(move || {
-                let arch = gguf::cached_info(&p).and_then(|i| i.architecture);
-                crate::llama::server::image_min_tokens(arch.as_deref(), &extra)
-            })
-            .await
-            .ok()
-            .flatten()
+            tokio::task::spawn_blocking(move || gguf::cached_info(&p))
+                .await
+                .ok()
+                .flatten()
         }
     });
-    let auto_min = (*auto_min.read()).flatten();
+    let info = info.read().clone().flatten();
+    let has_mtp = info.as_ref().is_some_and(|i| i.mtp);
+    // What "automatic" means for this model's minimum image tokens.
+    let auto_min = crate::llama::server::image_min_tokens(
+        info.as_ref().and_then(|i| i.architecture.as_deref()),
+        &cfg.effective_extra_args(),
+    );
+    let kv = ms.kv_cache.clone().unwrap_or_else(|| "f16".into());
+    let ctx_default = match cfg.ctx_size {
+        0 => "Auto".to_string(),
+        n => n.to_string(),
+    };
     let min_placeholder = match auto_min {
         Some(n) => n.to_string(),
         None => "Model default".to_string(),
@@ -244,9 +252,24 @@ fn ModelSection(q: String) -> Element {
         Row { title: "{name}", desc: "{model.display()}", q: q.clone(),
             button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Change…" }
         }
-        Row { title: "Context size", desc: "Tokens the model can see at once (-c). Empty uses the default of {cfg.ctx_size}.", q: q.clone(),
-            input { class: "input set-input", r#type: "number", value: "{fmt(ms.ctx_size)}", placeholder: "{cfg.ctx_size}",
+        Row { title: "Context size", desc: "Tokens the model can see at once (-c). 0 picks the largest context that keeps the whole model in VRAM (at least {AUTO_CTX_MIN}). Empty uses the default ({ctx_default}).", q: q.clone(),
+            input { class: "input set-input", id: "ctx-size", r#type: "number", min: "0", value: "{fmt(ms.ctx_size)}", placeholder: "{ctx_default}",
                 onchange: move |e| { let v = opt(&e.value()); upd1(Box::new(move |m| m.ctx_size = v)); } }
+        }
+        Row { title: "KV cache type", desc: "-ctk / -ctv. q8_0 halves the cache's VRAM at a small cost in precision, leaving room for more context or layers on the GPU.", q: q.clone(),
+            div { class: "segmented", id: "kv-cache",
+                for key in KV_CACHE_TYPES {
+                    button { key: "{key}", class: if kv == key { "on" } else { "" },
+                        onclick: move |_| upd8(Box::new(move |m| m.kv_cache = (key != "f16").then(|| key.to_string()))),
+                        "{key}"
+                    }
+                }
+            }
+        }
+        if has_mtp {
+            Row { title: "Multi-token prediction", desc: "This model has an MTP head: it drafts the next few tokens and the model checks them all in one step (--spec-type draft-mtp). Faster replies, same output; uses a little more VRAM.", q: q.clone(),
+                Toggle { on: ms.mtp, id: "mtp-toggle", onchange: move |v| upd9(Box::new(move |m| m.mtp = v)) }
+            }
         }
         Row { title: "GPU layers", desc: "-ngl. -1 lets llama.cpp fit the model to free VRAM.", q: q.clone(),
             input { class: "input set-input", r#type: "number", value: "{fmt(ms.n_gpu_layers)}", placeholder: "{cfg.n_gpu_layers}",

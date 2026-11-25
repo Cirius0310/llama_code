@@ -31,6 +31,8 @@ struct Opts {
     env: &'static [(&'static str, &'static str)],
     /// Use the coding model (see `coding_model`) instead of the small test model.
     coding_model: bool,
+    /// Use a model with a multi-token prediction head (see `mtp_model`).
+    mtp_model: bool,
 }
 
 impl Default for Opts {
@@ -41,6 +43,7 @@ impl Default for Opts {
             check_updates: false,
             env: &[],
             coding_model: false,
+            mtp_model: false,
         }
     }
 }
@@ -106,6 +109,33 @@ fn coding_model() -> Option<PathBuf> {
 }
 
 /// llama-server arguments from the user's config (e.g. "-ub 128" for big models).
+/// Model with a multi-token prediction head: `LLAMA_CODE_MTP_TEST_MODEL`, else the
+/// smallest downloaded GGUF named `*-mtp.gguf` (e.g. Qwen3.8-27B-...-IQ3_S-mtp).
+fn mtp_model() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("LLAMA_CODE_MTP_TEST_MODEL").map(PathBuf::from) {
+        return p.is_file().then_some(p);
+    }
+    let models = user_data_dir().join("models");
+    std::fs::read_dir(&models)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .map(|f| f.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+            n.ends_with("-mtp.gguf") && !n.contains("mmproj")
+        })
+        .min_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(u64::MAX))
+}
+
+/// Command line of a running process.
+fn cmdline(pid: &str) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
 fn user_extra_args() -> String {
     let Some(cfg) = dirs::config_dir().map(|d| d.join("llama_code/config.toml")) else {
         return String::new();
@@ -150,7 +180,9 @@ fn remote_sha() -> String {
 
 impl Harness {
     fn start(name: &str, opts: Opts) -> Option<Harness> {
-        let model = if opts.coding_model {
+        let model = if opts.mtp_model {
+            mtp_model()
+        } else if opts.coding_model {
             coding_model()
         } else {
             test_model()
@@ -2882,4 +2914,115 @@ fn rewritten_reply_image_is_shown_fresh() {
     );
     h.key("Escape");
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model with an MTP head; run with --ignored"]
+fn mtp_model_settings_effort_and_speed() {
+    let Some(h) = Harness::start(
+        "mtp",
+        Opts {
+            with_model: true,
+            mtp_model: true,
+            mode: "bypass",
+            env: &[("LLAMA_CODE_PANE", "info")],
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    // Settings > Model: the MTP switch shows for this model and is on by default;
+    // KV cache type and an automatic context size are saved per model.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js("mtp row", "!!document.querySelector('#mtp-toggle')", 10);
+    assert!(h.js_bool("document.querySelector('#mtp-toggle').classList.contains('on')"));
+    h.click("#mtp-toggle");
+    h.wait_js("mtp off", "!document.querySelector('#mtp-toggle').classList.contains('on')", 5);
+    assert_eq!(h.model_cfg().unwrap()["mtp"].as_bool(), Some(false));
+    h.click("#mtp-toggle");
+    h.wait_js("mtp on", "document.querySelector('#mtp-toggle').classList.contains('on')", 5);
+    assert_eq!(h.model_cfg().unwrap()["mtp"].as_bool(), Some(true));
+    assert!(h.js_bool("document.querySelector('#kv-cache .on').textContent === 'f16'"));
+    h.click_text("#kv-cache button", "q8_0");
+    h.wait_js("q8_0 chosen", "document.querySelector('#kv-cache .on').textContent === 'q8_0'", 5);
+    assert_eq!(h.model_cfg().unwrap()["kv_cache"].as_str(), Some("q8_0"));
+    h.set_field("ctx-size", "0");
+    assert_eq!(h.model_cfg().unwrap()["ctx_size"].as_integer(), Some(0));
+    h.screenshot("model-settings");
+    h.key("Escape");
+    h.wait_js("dialog closed", "!document.querySelector('.settings-modal')", 5);
+
+    // Effort levels come from the template's allow-list (it rejects anything else).
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    let levels: Vec<String> = serde_json::from_value(h.js(
+        "return [...document.querySelectorAll('.submenu .model-row-name')].map(e => e.textContent);",
+    ))
+    .unwrap();
+    assert_eq!(levels, ["Off", "Low", "Medium", "Extra high"]);
+    assert!(h.js_bool("document.querySelector('#model-btn').textContent.includes('Extra high')"));
+    h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
+    h.wait_js(
+        "effort flyout",
+        "getComputedStyle(document.querySelector('.submenu')).display !== 'none'",
+        5,
+    );
+    h.screenshot("effort-menu");
+    h.click_text(".submenu .model-row", "Low");
+    h.wait_js("menu closed", "!document.querySelector('.model-menu-keys')", 5);
+    assert_eq!(h.model_cfg().unwrap()["effort"].as_str(), Some("low"));
+
+    // A reply: the server drafts with the MTP head, and the info pane shows the
+    // speed and how many drafted tokens were accepted.
+    h.send_prompt(
+        "Without using any tools, write a Python function is_prime(n) with a docstring, \
+         then three example calls with their results. Reply with only the code block.",
+    );
+    h.wait_idle(600);
+    let servers = h.servers();
+    assert_eq!(servers.len(), 1, "one llama-server");
+    let cmd = cmdline(&servers[0]);
+    for flag in ["--spec-type draft-mtp", "-ctk q8_0", "-ctv q8_0", "-fitc 16384"] {
+        assert!(cmd.contains(flag), "{flag} missing from: {cmd}");
+    }
+    assert!(!cmd.contains(" -c "), "automatic context passes no -c: {cmd}");
+    // The code block shows the code exactly as written (Python's highlighting used
+    // to leave each line's newline inside a <span>, double-spacing the block).
+    let session: Value = std::fs::read_dir(&h.sessions)
+        .unwrap()
+        .flatten()
+        .find_map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok())
+        .expect("session saved");
+    let reply = session["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .and_then(|m| m["content"].as_str())
+        .unwrap()
+        .to_string();
+    let code = regex::Regex::new(r"(?s)```\w*\n(.*?)\n?```")
+        .unwrap()
+        .captures(&reply)
+        .unwrap_or_else(|| panic!("no code block in: {reply}"))[1]
+        .to_string();
+    assert!(code.contains("is_prime"), "{code}");
+    let shown = h.js("return document.querySelector('.transcript pre').textContent;");
+    assert_eq!(shown.as_str(), Some(code.as_str()), "rendered code block differs from the reply");
+    h.wait_js("speed shown", "!!document.querySelector('#gen-speed')", 10);
+    let speed = h.js("return document.querySelector('#gen-speed').textContent;");
+    let speed = speed.as_str().unwrap().to_string();
+    eprintln!("info pane: {speed}");
+    assert!(
+        regex::Regex::new(r"^\d+ tokens/s · \d+% of drafts accepted$").unwrap().is_match(&speed),
+        "{speed}"
+    );
+    // The context the server chose (more than the floor on a GPU that fits it).
+    let ctx = h.js("return document.querySelector('.info-pane').textContent.match(/of (\\d+) tokens/)[1];");
+    eprintln!("context: {ctx}");
+    h.screenshot("info-pane");
 }
