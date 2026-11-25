@@ -1819,6 +1819,54 @@ fn agent_wakes_when_background_task_finishes() {
     h.kill_app_and_check_server_exits();
 }
 
+/// A virtual environment directly inside `project` (a folder with `pyvenv.cfg`).
+fn find_venv(project: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(project)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("pyvenv.cfg").is_file())
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool, a model and PyPI access; run with --ignored"]
+fn python_packages_go_into_a_venv() {
+    // pip refuses to install outside a virtualenv, so a wrong attempt can't
+    // touch the system Python; the test then checks a venv was really used.
+    let Some(h) = Harness::start(
+        "venv",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            env: &[("PIP_REQUIRE_VIRTUALENV", "1")],
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    h.send_prompt(
+        "This project needs the Python package tabulate. Install it, then write show.py that \
+         does `from tabulate import tabulate` and prints tabulate([[1, 2]]), and run show.py \
+         to check it works.",
+    );
+    h.wait_idle(400);
+    h.screenshot("done");
+    let venv = find_venv(&h.project).expect("a virtual environment was created in the project");
+    let installed = std::fs::read_dir(venv.join("lib"))
+        .unwrap()
+        .flatten()
+        .any(|py| py.path().join("site-packages/tabulate").exists());
+    assert!(installed, "tabulate is installed in {}", venv.display());
+    let out = Command::new(venv.join("bin/python"))
+        .arg("show.py")
+        .current_dir(&h.project)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "show.py runs with the venv's python");
+    let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
 fn tool_groups_and_send_button() {
