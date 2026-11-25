@@ -14,6 +14,8 @@ use super::{ToolContext, ToolOutput};
 pub(crate) const CWD_MARKER: &str = "__LLAMA_CODE_CWD__";
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
+/// Told to the model when a foreground command left processes running.
+const KILLED_CHILDREN_NOTE: &str = "[Note: processes this command left running in the background (e.g. started with `&`) were stopped when it finished, so they are no longer running. To keep a server or watcher running, start it in its own Bash call with run_in_background: true and without `&`.]";
 
 pub(crate) fn kill_group(pid: Option<u32>) {
     if let Some(pid) = pid {
@@ -115,8 +117,10 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
         }
     };
     // Background children may still hold the pipe open; don't wait forever.
+    let mut killed_children = false;
     if tokio::time::timeout(Duration::from_secs(2), reader).await.is_err() {
         kill_group(pid);
+        killed_children = note.is_none();
     }
     let mut text = String::from_utf8_lossy(&task.raw_output()).to_string();
 
@@ -140,6 +144,9 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
     } else {
         text
     };
+    if killed_children {
+        out.push_str(&format!("\n{KILLED_CHILDREN_NOTE}"));
+    }
     if let Some(n) = note {
         out.push_str(&format!("\n{n}"));
         return ToolOutput::err(out);
@@ -163,7 +170,7 @@ fn run_background(args: &Value, command: &str, cwd: &std::path::Path, ctx: &Tool
     let reader = collect(child.stdout.take().unwrap(), task.clone());
     let t = task.clone();
     tokio::spawn(async move {
-        let (code, stopped) = tokio::select! {
+        let (code, mut stopped) = tokio::select! {
             s = child.wait() => (s.ok().and_then(|s| s.code()), false),
             _ = t.stop.cancelled() => {
                 kill_group(pid);
@@ -171,7 +178,17 @@ fn run_background(args: &Value, command: &str, cwd: &std::path::Path, ctx: &Tool
                 (None, true)
             }
         };
-        if tokio::time::timeout(Duration::from_secs(2), reader).await.is_err() {
+        // Processes the shell left running (`server &`) keep the output pipe
+        // open: the task runs until they exit too, or until it is stopped.
+        if !stopped {
+            tokio::select! {
+                _ = reader => {}
+                _ = t.stop.cancelled() => {
+                    kill_group(pid);
+                    stopped = true;
+                }
+            }
+        } else if tokio::time::timeout(Duration::from_secs(2), reader).await.is_err() {
             kill_group(pid);
         }
         let status = match (stopped, code) {
@@ -320,5 +337,46 @@ mod tests {
         assert!(out.is_error && out.content.contains("stopped by the user"), "{}", out.content);
         assert_eq!(task.status(), TaskStatus::Stopped);
         assert_eq!(task.output(), "go");
+    }
+
+    #[tokio::test]
+    async fn foreground_says_when_it_stops_leftover_processes() {
+        let ctx = ToolContext::new(std::env::temp_dir());
+        let out = run(&json!({"command":"sleep 30 &\necho up"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.starts_with("up"), "{}", out.content);
+        assert!(out.content.contains("run_in_background"), "{}", out.content);
+        // A command that leaves nothing running gets no note.
+        let out = run(&json!({"command":"echo plain"}), &ctx).await;
+        assert_eq!(out.content, "plain");
+    }
+
+    #[tokio::test]
+    async fn background_task_keeps_processes_the_shell_left_running() {
+        let mut ctx = ToolContext::new(std::env::temp_dir());
+        ctx.owner = "bash-bg-amp-test".into();
+        // Like `python3 -m http.server &`: the shell exits at once, the child stays.
+        let out = run(
+            &json!({"command":"(sleep 1; echo child done) &\necho shell done", "run_in_background": true}),
+            &ctx,
+        )
+        .await;
+        let id = out.content.split_whitespace().nth(3).unwrap().trim_end_matches('.').to_string();
+        let task = registry().get(&id).expect("task registered");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(task.status(), TaskStatus::Running, "the child is still running");
+        assert!(task.wait(Duration::from_secs(5)).await);
+        assert_eq!(task.status(), TaskStatus::Done);
+        assert!(task.output().contains("child done"), "{}", task.output());
+
+        // Stopping it kills what the shell left behind.
+        let out = run(&json!({"command":"sleep 30 &\necho bye", "run_in_background": true}), &ctx).await;
+        let id = out.content.split_whitespace().nth(3).unwrap().trim_end_matches('.').to_string();
+        let task = registry().get(&id).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(task.status(), TaskStatus::Running);
+        let s = task_stop(&json!({"task_id": id}), &ctx).await;
+        assert!(s.content.contains("stopped"), "{}", s.content);
+        assert_eq!(task.status(), TaskStatus::Stopped);
     }
 }

@@ -57,6 +57,11 @@ pub fn image_data_url(path: &std::path::Path) -> anyhow::Result<String> {
     ))
 }
 
+/// A path as a markdown link destination (in `<…>` when it has spaces).
+fn markdown_dest(path: &str) -> String {
+    if path.contains(char::is_whitespace) { format!("<{path}>") } else { path.to_string() }
+}
+
 async fn read_image(path: &std::path::Path) -> ToolOutput {
     let size = match tokio::fs::metadata(path).await {
         Ok(m) => m.len(),
@@ -73,9 +78,10 @@ async fn read_image(path: &std::path::Path) -> ToolOutput {
     match tokio::task::spawn_blocking(move || image_data_url(&p)).await {
         Ok(Ok(url)) => ToolOutput {
             content: format!(
-                "Image {} ({} KB). It is attached to this result; look at it to answer.",
+                "Image {} ({} KB). It is attached to this result; look at it to answer. Only you see it here: to show it to the user, put ![caption]({}) in your reply.",
                 path.display(),
-                size.div_ceil(1024)
+                size.div_ceil(1024),
+                markdown_dest(&path.display().to_string())
             ),
             is_error: false,
             display: Some(Display::Image {
@@ -282,6 +288,10 @@ mod tests {
         assert_eq!(out.images.len(), 1);
         assert!(out.images[0].starts_with("data:image/png;base64,iVBOR"));
         assert!(matches!(out.display, Some(Display::Image { .. })));
+        // The model is told how to show the image to the user.
+        let shown = format!("![caption]({})", dir.path().join("dot.PNG").display());
+        assert!(out.content.contains(&shown), "{}", out.content);
+        assert_eq!(markdown_dest("/a b/c.png"), "</a b/c.png>");
         // The image is not stored with the result (it lives on the message).
         let back: ToolOutput = serde_json::from_str(&serde_json::to_string(&out).unwrap()).unwrap();
         assert!(back.images.is_empty());

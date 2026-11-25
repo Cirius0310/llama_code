@@ -144,7 +144,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         tool(
             "Read",
-            "Read a text file, or look at an image (png, jpg, webp, gif, bmp). Text comes back as lines prefixed with line numbers (`N\\t`); use offset/limit for large files. Always read a file before editing it.",
+            "Read a text file, or look at an image (png, jpg, webp, gif, bmp). Text comes back as lines prefixed with line numbers (`N\\t`); use offset/limit for large files. Always read a file before editing it. An image you read is shown to you only; to show it to the user, put a markdown image in your reply: ![caption](path/to/image.png).",
             json!({"type":"object","properties":{
                 "file_path":{"type":"string","description":"Path to the file (absolute or relative to the project)"},
                 "offset":{"type":"integer","description":"1-based line number to start from"},
@@ -171,7 +171,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "Bash",
-            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Do not run interactive programs. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running, you get a task id at once, and you are notified automatically (<task-notification>) when it exits.",
+            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Do not run interactive programs. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running, you get a task id at once, and you are notified automatically (<task-notification>) when it exits. Don't start processes with `&` in a normal call: they are stopped when the command finishes.",
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "description":{"type":"string","description":"5-10 word description of what the command does"},
