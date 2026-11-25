@@ -90,10 +90,6 @@ impl Task {
     pub fn output(&self) -> String {
         let s = self.state.lock().unwrap();
         let text = String::from_utf8_lossy(&s.output);
-        let text = match text.find(super::bash::CWD_MARKER) {
-            Some(i) => &text[..i],
-            None => &text,
-        };
         if s.dropped > 0 {
             format!("[… {} earlier bytes not kept …]\n{text}", s.dropped)
         } else {
@@ -112,10 +108,6 @@ impl Task {
             _ => start,
         };
         let text = String::from_utf8_lossy(&s.output[start..]);
-        let text = match text.find(super::bash::CWD_MARKER) {
-            Some(i) => &text[..i],
-            None => &text,
-        };
         if start > 0 || s.dropped > 0 {
             format!("[… earlier output not shown …]\n{text}")
         } else {

@@ -61,34 +61,6 @@ struct Harness {
     env: &'static [(&'static str, &'static str)],
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn free_display() -> u32 {
-    (120..200)
-        .find(|n| {
-            let lock = format!("/tmp/.X{n}-lock");
-            let sock = format!("/tmp/.X11-unix/X{n}");
-            // Reclaim displays left behind by an Xvfb that was killed.
-            let owner_alive = std::fs::read_to_string(&lock)
-                .ok()
-                .and_then(|pid| pid.trim().parse::<u32>().ok())
-                .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
-            if owner_alive {
-                return false;
-            }
-            let _ = std::fs::remove_file(&lock);
-            let _ = std::fs::remove_file(&sock);
-            !Path::new(&sock).exists()
-        })
-        .expect("no free X display")
-}
-
 /// Model the user has configured, if any (tests that need a model skip without it).
 fn user_model() -> Option<PathBuf> {
     let cfg = dirs::config_dir()?.join("llama_code/config.toml");
@@ -187,27 +159,43 @@ impl Harness {
             eprintln!("skipping {name}: no model configured");
             return None;
         }
-        let n = free_display();
-        let display = format!(":{n}");
-        let xvfb = Command::new("Xvfb")
-            .args([&display, "-screen", "0", "1600x1000x24", "-nolisten", "tcp"])
-            .stdout(Stdio::null())
+        // Xvfb picks a free display itself and prints its number.
+        let mut xvfb = Command::new("Xvfb")
+            .args(["-displayfd", "1", "-screen", "0", "1600x1000x24", "-nolisten", "tcp"])
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("Xvfb (apt install xvfb)");
-        let sock = format!("/tmp/.X11-unix/X{n}");
-        let t = Instant::now();
-        while !Path::new(&sock).exists() {
-            assert!(t.elapsed() < Duration::from_secs(10), "Xvfb did not start");
-            sleep(Duration::from_millis(50));
-        }
+        let n: u32 = {
+            use std::io::BufRead;
+            let mut line = String::new();
+            std::io::BufReader::new(xvfb.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            line.trim().parse().expect("Xvfb did not report its display")
+        };
+        let display = format!(":{n}");
         let wm = Command::new("openbox")
             .env("DISPLAY", &display)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("openbox (apt install openbox)");
-        sleep(Duration::from_millis(600));
+        // The window manager is up once it has announced itself on the root window.
+        let t = Instant::now();
+        loop {
+            let out = Command::new("xprop")
+                .args(["-root", "_NET_SUPPORTING_WM_CHECK"])
+                .env("DISPLAY", &display)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            if out.contains("window id") {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "openbox did not start");
+            sleep(Duration::from_millis(50));
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("cfg");
@@ -261,7 +249,7 @@ impl Harness {
         )
         .unwrap();
 
-        let port = free_port();
+        let port = 0;
         let log = dir.path().join("app.log");
         let cfg_file = cfg.join("config.toml");
         let mut h = Harness {
@@ -283,6 +271,11 @@ impl Harness {
         Some(h)
     }
 
+    /// Where the app writes its automation port.
+    fn port_file(&self) -> PathBuf {
+        self.log.with_file_name("automation-port")
+    }
+
     /// The app's command line, with this harness's display, config and sessions.
     fn app_command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_llama_code"));
@@ -292,7 +285,9 @@ impl Harness {
             .env("GDK_BACKEND", "x11")
             .env("LLAMA_CODE_CONFIG_DIR", self.cfg_file.parent().unwrap())
             .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
-            .env("LLAMA_CODE_AUTOMATION_PORT", self.port.to_string());
+            // A free port, written to a file (no race over a port picked here).
+            .env("LLAMA_CODE_AUTOMATION_PORT", "0")
+            .env("LLAMA_CODE_AUTOMATION_PORT_FILE", self.port_file());
         for (k, v) in self.env {
             c.env(k, v);
         }
@@ -301,6 +296,7 @@ impl Harness {
 
     /// Start the app (again) and wait until its UI is up.
     fn launch_app(&mut self) {
+        let _ = std::fs::remove_file(self.port_file());
         let logf = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -313,8 +309,21 @@ impl Harness {
             .spawn()
             .unwrap();
         self.app = Some(app);
-        let h = self;
         let t = Instant::now();
+        self.port = loop {
+            if let Some(p) = std::fs::read_to_string(self.port_file())
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+            {
+                break p;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "automation bridge did not come up"
+            );
+            sleep(Duration::from_millis(100));
+        };
+        let h = self;
         while h.post("/window", "state").is_err() {
             assert!(
                 t.elapsed() < Duration::from_secs(60),
@@ -857,12 +866,15 @@ fn terminal_pane_runs_commands() {
     );
 
     // Quitting the app stops commands that are still running.
-    h.type_text("sleep 345");
+    // A duration no other process on the machine is likely to use.
+    let secs = 30_000 + std::process::id() % 10_000;
+    h.type_text(&format!("sleep {secs}"));
     h.key("Return");
     h.wait_js("sleeping", "!!document.querySelector('.term-running')", 10);
+    let pattern = format!("^sleep {secs}$");
     let sleeping = || {
         Command::new("pgrep")
-            .args(["-f", "^sleep 345$"])
+            .args(["-f", &pattern])
             .output()
             .map(|o| !o.stdout.is_empty())
             .unwrap_or(false)
@@ -871,7 +883,10 @@ fn terminal_pane_runs_commands() {
     let mut h = h;
     h.click(".win-btn.close");
     assert!(h.app_exited(15), "close button did not quit the app");
-    sleep(Duration::from_millis(500));
+    let t = Instant::now();
+    while sleeping() && t.elapsed() < Duration::from_secs(5) {
+        sleep(Duration::from_millis(100));
+    }
     assert!(!sleeping(), "running command left behind after quitting");
 }
 
@@ -1472,8 +1487,15 @@ impl Harness {
         if !value.is_empty() {
             self.type_text(value);
         }
+        let before = std::fs::read_to_string(&self.cfg_file).unwrap_or_default();
         self.key("Tab");
-        sleep(Duration::from_millis(400));
+        // Saved when the field loses focus (unchanged values don't rewrite it).
+        let t = Instant::now();
+        while std::fs::read_to_string(&self.cfg_file).unwrap_or_default() == before
+            && t.elapsed() < Duration::from_secs(3)
+        {
+            sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -1754,9 +1776,14 @@ fn background_tasks_panel_and_stop() {
         20,
     );
     let shown = h.js("return [...document.querySelectorAll('.task-out')].map(o => o.textContent).join('|');");
-    sleep(Duration::from_secs(3));
-    let later = h.js("return [...document.querySelectorAll('.task-out')].map(o => o.textContent).join('|');");
-    assert_ne!(shown, later, "output keeps arriving");
+    h.wait_js(
+        "output keeps arriving",
+        &format!(
+            "[...document.querySelectorAll('.task-out')].map(o => o.textContent).join('|') !== {}",
+            shown
+        ),
+        10,
+    );
     assert!(h.js_bool("document.querySelector('.tasks-sec')?.textContent.includes('Running 1')"));
     h.screenshot("panel");
 
@@ -2749,5 +2776,43 @@ fn prompt_cache_survives_claude_md_edit() {
         first[0].1
     );
     let mut h = h;
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn stop_keeps_the_partial_reply() {
+    let Some(mut h) = Harness::start(
+        "stop-partial",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    h.send_prompt("Write a numbered list of 80 rivers, one per line, each with its country. No tools.");
+    h.wait_js(
+        "answer streaming",
+        "(document.querySelector('.transcript .md')?.querySelectorAll('li').length ?? 0) >= 5",
+        400,
+    );
+    h.click(".cmp-icon.stop");
+    h.wait_idle(30);
+    // The text written so far stays, marked as cut off, and is saved.
+    h.wait_js(
+        "partial reply kept",
+        "[...document.querySelectorAll('.transcript .md')].pop()?.textContent.includes('[Interrupted by the user]')",
+        10,
+    );
+    h.screenshot("stopped");
+    let saved: Value = {
+        let f = std::fs::read_dir(&h.sessions).unwrap().flatten().next().unwrap().path();
+        serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()
+    };
+    let last = saved["messages"].as_array().unwrap().last().cloned().unwrap();
+    assert_eq!(last["role"], "assistant");
+    assert!(last["content"].as_str().unwrap().contains("[Interrupted by the user]"));
     h.kill_app_and_check_server_exits();
 }

@@ -103,12 +103,17 @@ struct TreeEntry {
 #[derive(Debug, Clone, Deserialize)]
 struct LfsInfo {
     size: u64,
+    /// SHA-256 of the file's contents.
+    #[serde(default)]
+    oid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteFile {
     pub path: String,
     pub size: u64,
+    /// SHA-256 (hex) from the Hub, to check the download.
+    pub sha256: Option<String>,
 }
 
 /// One downloadable model variant (a quantization), possibly split into shards.
@@ -185,7 +190,11 @@ async fn list_gguf_files(repo: &str) -> Result<Vec<RemoteFile>> {
         .into_iter()
         .filter(|e| e.kind == "file" && e.path.to_lowercase().ends_with(".gguf"))
         .map(|e| RemoteFile {
-            size: e.lfs.map(|l| l.size).unwrap_or(e.size),
+            size: e.lfs.as_ref().map(|l| l.size).unwrap_or(e.size),
+            sha256: e
+                .lfs
+                .and_then(|l| l.oid)
+                .filter(|o| o.len() == 64 && o.bytes().all(|b| b.is_ascii_hexdigit())),
             path: e.path,
         })
         .collect();
@@ -285,18 +294,22 @@ mod tests {
             RemoteFile {
                 path: "Q8_0/m-Q8_0-00001-of-00002.gguf".into(),
                 size: 10,
+                sha256: None,
             },
             RemoteFile {
                 path: "Q8_0/m-Q8_0-00002-of-00002.gguf".into(),
                 size: 5,
+                sha256: None,
             },
             RemoteFile {
                 path: "m-Q4_K_M.gguf".into(),
                 size: 7,
+                sha256: None,
             },
             RemoteFile {
                 path: "mmproj-F16.gguf".into(),
                 size: 1,
+                sha256: None,
             },
         ];
         let v = group_variants("r", files);

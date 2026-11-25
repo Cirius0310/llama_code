@@ -11,7 +11,6 @@ use tokio::process::Command;
 use super::tasks::{Task, TaskStatus, registry};
 use super::{ToolContext, ToolOutput};
 
-pub(crate) const CWD_MARKER: &str = "__LLAMA_CODE_CWD__";
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Told to the model when a foreground command left processes running.
@@ -33,7 +32,8 @@ fn shell(script: String, cwd: &std::path::Path) -> Command {
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // The script sends stderr to stdout itself (`exec 2>&1`).
+        .stderr(Stdio::null())
         .env("TERM", "dumb")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
@@ -85,11 +85,16 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(1000, MAX_TIMEOUT_MS);
 
-    // Merge stderr into stdout and report the final working directory.
+    // Merge stderr into stdout. The final working directory goes to a file of its
+    // own (written on exit, also after `exit` or a `set -e` failure), so nothing the
+    // command prints can be mistaken for it.
+    let cwd_file = std::env::temp_dir().join(format!("llama-code-cwd-{}", uuid::Uuid::new_v4()));
     let script = format!(
-        "exec 2>&1\n{command}\n__lc_status=$?\nprintf '\\n{CWD_MARKER}%s\\n' \"$PWD\"\nexit $__lc_status\n"
+        "trap 'printf %s \"$PWD\" > \"$__LLAMA_CODE_CWD_FILE\" 2>/dev/null' EXIT\nexec 2>&1\n{command}\n"
     );
-    let mut child = match shell(script, &cwd).spawn() {
+    let mut cmd = shell(script, &cwd);
+    cmd.env("__LLAMA_CODE_CWD_FILE", &cwd_file);
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return ToolOutput::err(format!("Failed to start bash: {e}")),
     };
@@ -118,20 +123,23 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
     };
     // Background children may still hold the pipe open; don't wait forever.
     let mut killed_children = false;
-    if tokio::time::timeout(Duration::from_secs(2), reader).await.is_err() {
+    let mut reader = reader;
+    if tokio::time::timeout(Duration::from_secs(2), &mut reader).await.is_err() {
         kill_group(pid);
         killed_children = note.is_none();
+        // A process that left our group may still hold the pipe: stop reading it.
+        reader.abort();
     }
-    let mut text = String::from_utf8_lossy(&task.raw_output()).to_string();
-
-    if let Some(idx) = text.rfind(CWD_MARKER) {
-        let new_cwd = text[idx + CWD_MARKER.len()..].trim().to_string();
-        text.truncate(idx);
-        if !new_cwd.is_empty() {
-            *ctx.cwd.lock().unwrap() = new_cwd.into();
+    if let Ok(new_cwd) = std::fs::read_to_string(&cwd_file) {
+        let new_cwd = std::path::PathBuf::from(new_cwd.trim_end_matches('\n'));
+        if new_cwd.is_dir() {
+            *ctx.cwd.lock().unwrap() = new_cwd;
         }
     }
-    let text = text.trim_end().to_string();
+    let _ = std::fs::remove_file(&cwd_file);
+    let text = String::from_utf8_lossy(&task.raw_output())
+        .trim_end()
+        .to_string();
     task.set_output(&text);
 
     let code = status.and_then(|s| s.code());
@@ -271,6 +279,22 @@ mod tests {
         assert_eq!(out.content, "hi");
         let out = run(&json!({"command":"basename \"$PWD\""}), &ctx).await;
         assert_eq!(out.content, "sub");
+    }
+
+    #[tokio::test]
+    async fn cwd_survives_exit_and_odd_output() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let ctx = ToolContext::new(dir.path().to_path_buf());
+        // `exit` before the end still records where the shell was.
+        let out = run(&json!({"command":"cd a; echo __LLAMA_CODE_CWD__/etc; exit 0"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, "__LLAMA_CODE_CWD__/etc", "output is kept as printed");
+        assert!(ctx.cwd.lock().unwrap().ends_with("a"));
+        // A failing command keeps its exit code.
+        let out = run(&json!({"command":"cd ..; false"}), &ctx).await;
+        assert!(out.is_error && out.content.contains("[exit code 1]"), "{}", out.content);
+        assert_eq!(*ctx.cwd.lock().unwrap(), dir.path().to_path_buf());
     }
 
     #[tokio::test]

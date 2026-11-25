@@ -42,6 +42,10 @@ pub async fn download_variant(
         let name = f.path.rsplit('/').next().unwrap_or(&f.path);
         let dest = dir.join(name);
         first.get_or_insert_with(|| dest.clone());
+        // A file that was already complete was checked when it was downloaded.
+        let had = tokio::fs::metadata(&dest)
+            .await
+            .is_ok_and(|m| m.len() == f.size);
         download_file(
             &hf::file_url(&variant.repo, &f.path),
             &dest,
@@ -55,6 +59,16 @@ pub async fn download_variant(
             },
         )
         .await?;
+        if let Some(want) = f.sha256.as_deref().filter(|_| !had) {
+            let p = dest.clone();
+            let got = tokio::task::spawn_blocking(move || sha256_file(&p)).await??;
+            if !got.eq_ignore_ascii_case(want) {
+                let _ = tokio::fs::remove_file(&dest).await;
+                anyhow::bail!(
+                    "{name} was corrupted while downloading (checksum mismatch); it was removed, download it again"
+                );
+            }
+        }
         done_before += f.size;
     }
     on_progress(Progress {
@@ -62,6 +76,23 @@ pub async fn download_variant(
         total,
     });
     first.ok_or_else(|| anyhow::anyhow!("variant has no files"))
+}
+
+/// SHA-256 of a file, as lowercase hex.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Size of each ranged request in a parallel download.
@@ -907,6 +938,17 @@ mod tests {
             Some("mmproj-gemma-3-27b-it-F16.gguf")
         );
         assert_eq!(find_mmproj(&d.join("Other-7B-Q4_K_M.gguf")), None);
+    }
+
+    #[test]
+    fn sha256_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x");
+        std::fs::write(&f, "abc").unwrap();
+        assert_eq!(
+            sha256_file(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

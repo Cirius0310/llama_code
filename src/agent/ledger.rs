@@ -247,7 +247,13 @@ pub fn build(
 }
 
 /// Read a text file in the Read tool's format (`N\tline`).
-fn numbered(path: &Path) -> Option<String> {
+/// The file with line numbers, unless it's bigger than `max_bytes` (checked before
+/// reading, so a huge file isn't loaded just to be skipped) or not a text file.
+fn numbered(path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() as usize > max_bytes {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     if bytes.iter().take(8192).any(|&b| b == 0) {
         return None;
@@ -298,7 +304,8 @@ pub fn restore_files(
         if out.len() >= MAX_RESTORED {
             break;
         }
-        let Some(content) = numbered(&ctx.resolve(&p)) else {
+        // Line numbers only add text, so a file over twice the budget can't fit.
+        let Some(content) = numbered(&ctx.resolve(&p), per_file.min(left).saturating_mul(2)) else {
             continue;
         };
         if content.is_empty() || content.len() > per_file || content.len() > left {

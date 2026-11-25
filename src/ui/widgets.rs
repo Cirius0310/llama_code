@@ -97,6 +97,17 @@ pub fn set_input_value(id: &str, value: &str) {
     document::eval(&js);
 }
 
+/// Open a file or folder in the desktop's default app. The opener is waited for
+/// on a thread of its own, so it doesn't stay behind as a zombie process.
+pub fn open_external(path: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .status();
+    });
+}
+
 #[component]
 pub fn MenuSeparator() -> Element {
     rsx! { div { class: "menu-sep" } }

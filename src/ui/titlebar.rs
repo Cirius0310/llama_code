@@ -124,7 +124,7 @@ pub fn TitleBar() -> Element {
                                 MenuItem { label: "Rename", onclick: move |_| { let t = app.session.read().title.clone(); renaming.set(Some(t)); } }
                                 MenuItem { label: "Open project folder", icon: "folder", onclick: move |_| {
                                     let p = app.session.read().project.clone();
-                                    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                                    crate::ui::widgets::open_external(p);
                                 } }
                                 MenuItem { label: "New session in this folder", icon: "plus", onclick: move |_| { let p = app.session.read().project.clone(); actions::new_session(app, Some(p)); } }
                                 MenuSeparator {}

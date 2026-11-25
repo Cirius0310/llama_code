@@ -262,9 +262,16 @@ async fn run_headless(
     let mut ctx = ToolContext::new(project.clone());
     ctx.owner = "cli".into();
     let cancel = ctx.cancel.clone();
+    // First Ctrl+C stops the agent (it finishes cleanly); a second one quits at once
+    // (listening for the signal replaces the default handler for good).
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
         cancel.cancel();
+        eprintln!("\n[stopping; press Ctrl+C again to quit now]");
+        let _ = tokio::signal::ctrl_c().await;
+        std::process::exit(130);
     });
     let info = handle
         .ensure(&spec, &ctx.cancel, |s| eprintln!("[server] {s}"))

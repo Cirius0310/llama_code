@@ -278,9 +278,9 @@ fn FileView(file: PathBuf, project: PathBuf) -> Element {
                         MenuItem { label: "Copy path", onclick: move |_| {
                             document::eval(&format!("navigator.clipboard.writeText({})", serde_json::to_string(&path_str).unwrap_or_default()));
                         } }
-                        MenuItem { label: "Open in default app", onclick: move |_| { let _ = std::process::Command::new("xdg-open").arg(&f2).spawn(); } }
+                        MenuItem { label: "Open in default app", onclick: move |_| { crate::ui::widgets::open_external(f2.clone()); } }
                         MenuItem { label: "Show in folder", onclick: move |_| {
-                            if let Some(d) = f3.parent() { let _ = std::process::Command::new("xdg-open").arg(d).spawn(); }
+                            if let Some(d) = f3.parent() { crate::ui::widgets::open_external(d.to_path_buf()); }
                         } }
                     }
                 }
@@ -324,7 +324,8 @@ fn FileView(file: PathBuf, project: PathBuf) -> Element {
 fn FileBrowser(project: PathBuf, selected: Option<PathBuf>, on_open: EventHandler<PathBuf>) -> Element {
     let mut query = use_signal(String::new);
     let p2 = project.clone();
-    let results = use_resource(move || {
+    // Re-run when the query or the project changes.
+    let results = use_resource(use_reactive!(|p2| {
         let q = query();
         let p = p2.clone();
         async move {
@@ -344,7 +345,7 @@ fn FileBrowser(project: PathBuf, selected: Option<PathBuf>, on_open: EventHandle
             .await
             .ok()
         }
-    });
+    }));
     let q = query();
     rsx! {
         div { class: "files-filter",

@@ -467,6 +467,17 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             Err(e) => {
                 if cancel.is_cancelled() {
                     cancelled = true;
+                    // Keep the text the user watched stream in (without tool calls,
+                    // which never ran), marked as cut off.
+                    if let Some(client::Interrupted(m)) = e.downcast_ref::<client::Interrupted>()
+                        && let Some(text) = m.content.as_ref().filter(|t| !t.trim().is_empty())
+                    {
+                        let mut m = m.clone();
+                        m.tool_calls = None;
+                        m.content = Some(format!("{}\n\n[Interrupted by the user]", text.trim_end()));
+                        run.messages.push(m.clone());
+                        let _ = events.send(AgentEvent::AssistantMessage(m));
+                    }
                 } else {
                     let _ = events.send(AgentEvent::Error(e.to_string()));
                 }

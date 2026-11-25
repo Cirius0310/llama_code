@@ -23,10 +23,35 @@ fn walker(root: &Path) -> ignore::Walk {
 }
 
 fn matcher(pattern: &str) -> Result<GlobMatcher, globset::Error> {
+    // `*` stays within one directory (`src/*.rs` is not `src/a/b.rs`); `**` crosses them.
     Ok(GlobBuilder::new(pattern)
-        .literal_separator(false)
+        .literal_separator(true)
         .build()?
         .compile_matcher())
+}
+
+/// A glob relative to `root`: drops a leading `./`, and the root itself from an
+/// absolute pattern under it (`/abs/proj/src/*.rs` → `src/*.rs`).
+fn relative_pattern(pattern: &str, root: &Path) -> String {
+    let mut p = pattern.trim();
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest;
+    }
+    if p.starts_with('/') {
+        let root = root.to_string_lossy();
+        let root = root.trim_end_matches('/');
+        if let Some(rest) = p.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
+            return rest.to_string();
+        }
+    }
+    p.to_string()
+}
+
+/// Does `path` (under `root`) match: its relative path, or for a pattern without a
+/// slash, its file name anywhere.
+fn glob_hit(m: &GlobMatcher, by_name: bool, root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    m.is_match(rel) || (by_name && path.file_name().is_some_and(|n| m.is_match(n)))
 }
 
 fn search_root(args: &Value, ctx: &ToolContext) -> PathBuf {
@@ -45,7 +70,7 @@ pub async fn glob(args: &Value, ctx: &ToolContext) -> ToolOutput {
         return ToolOutput::err("Missing `pattern`");
     };
     let root = search_root(args, ctx);
-    let pattern = pattern.to_string();
+    let pattern = relative_pattern(pattern, &root);
     let ctx2 = ctx.clone();
     tokio::task::spawn_blocking(move || {
         // Patterns without a slash match file names anywhere (like `*.rs`).
@@ -56,18 +81,13 @@ pub async fn glob(args: &Value, ctx: &ToolContext) -> ToolOutput {
         let match_name = !pattern.contains('/');
         let mut hits: Vec<(SystemTime, PathBuf)> = Vec::new();
         for entry in walker(&root).flatten() {
+            if ctx2.cancel.is_cancelled() {
+                return ToolOutput::err("Search interrupted by the user");
+            }
             if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
-            let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-            let ok = m.is_match(rel)
-                || (match_name
-                    && entry
-                        .path()
-                        .file_name()
-                        .map(|n| m.is_match(n))
-                        .unwrap_or(false));
-            if ok {
+            if glob_hit(&m, match_name, &root, entry.path()) {
                 let mtime = entry
                     .metadata()
                     .ok()
@@ -98,6 +118,20 @@ pub async fn glob(args: &Value, ctx: &ToolContext) -> ToolOutput {
     .unwrap_or_else(|e| ToolOutput::err(format!("glob failed: {e}")))
 }
 
+/// Longest line Grep prints; longer ones (minified code, logs) are cut.
+const MAX_LINE_CHARS: usize = 400;
+/// Lines of `content` output before Grep stops.
+const MAX_CONTENT_LINES: usize = 1000;
+/// Files listed by `files_with_matches` / `count` before Grep stops.
+const MAX_FILES: usize = 500;
+
+fn clip_line(line: &str) -> std::borrow::Cow<'_, str> {
+    match line.char_indices().nth(MAX_LINE_CHARS) {
+        Some((i, _)) => format!("{}… [line cut]", &line[..i]).into(),
+        None => line.into(),
+    }
+}
+
 pub async fn grep(args: &Value, ctx: &ToolContext) -> ToolOutput {
     let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
         return ToolOutput::err("Missing `pattern`");
@@ -119,44 +153,48 @@ pub async fn grep(args: &Value, ctx: &ToolContext) -> ToolOutput {
         .unwrap_or("files_with_matches")
         .to_string();
     let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let root = search_root(args, ctx);
     let file_glob = match args
         .get("glob")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
     {
-        Some(g) => match matcher(g) {
-            Ok(m) => Some((m, !g.contains('/'))),
-            Err(e) => return ToolOutput::err(format!("Invalid glob: {e}")),
-        },
+        Some(g) => {
+            let g = relative_pattern(g, &root);
+            match matcher(&g) {
+                Ok(m) => Some((m, !g.contains('/'))),
+                Err(e) => return ToolOutput::err(format!("Invalid glob: {e}")),
+            }
+        }
         None => None,
     };
-    let root = search_root(args, ctx);
     let ctx2 = ctx.clone();
 
     tokio::task::spawn_blocking(move || {
-        let files: Vec<PathBuf> = if root.is_file() {
-            vec![root.clone()]
+        // Files are searched as the walk finds them (no full listing first).
+        let files: Box<dyn Iterator<Item = PathBuf>> = if root.is_file() {
+            Box::new(std::iter::once(root.clone()))
         } else {
-            walker(&root)
-                .flatten()
-                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                .filter(|e| match &file_glob {
-                    None => true,
-                    Some((m, by_name)) => {
-                        let rel = e.path().strip_prefix(&root).unwrap_or(e.path());
-                        m.is_match(rel)
-                            || (*by_name
-                                && e.path().file_name().map(|n| m.is_match(n)).unwrap_or(false))
-                    }
-                })
-                .map(|e| e.into_path())
-                .collect()
+            let root2 = root.clone();
+            Box::new(
+                walker(&root)
+                    .flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                    .filter(move |e| match &file_glob {
+                        None => true,
+                        Some((m, by_name)) => glob_hit(m, *by_name, &root2, e.path()),
+                    })
+                    .map(|e| e.into_path()),
+            )
         };
 
         let mut out = Vec::new();
         let mut matched_files = 0usize;
         let mut lines_out = 0usize;
-        for f in files {
+        'files: for f in files {
+            if ctx2.cancel.is_cancelled() {
+                return ToolOutput::err("Search interrupted by the user");
+            }
             if f.metadata()
                 .map(|m| m.len() > MAX_GREP_FILE_BYTES)
                 .unwrap_or(true)
@@ -170,23 +208,24 @@ pub async fn grep(args: &Value, ctx: &ToolContext) -> ToolOutput {
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
-            let lines: Vec<&str> = text.lines().collect();
-            let hits: Vec<usize> = lines
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| re.is_match(l))
-                .map(|(i, _)| i)
-                .collect();
-            if hits.is_empty() {
-                continue;
-            }
-            matched_files += 1;
             let shown = ctx2.display_path(&f);
             match mode.as_str() {
-                "count" => out.push(format!("{shown}:{}", hits.len())),
+                "count" => {
+                    let n = text.lines().filter(|l| re.is_match(l)).count();
+                    if n > 0 {
+                        matched_files += 1;
+                        out.push(format!("{shown}:{n}"));
+                    }
+                }
                 "content" => {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let hits = lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| re.is_match(l))
+                        .map(|(i, _)| i);
                     let mut last_printed: Option<usize> = None;
-                    for &h in &hits {
+                    for h in hits {
                         let start = h.saturating_sub(context);
                         let end = h.saturating_add(context).min(lines.len() - 1);
                         if let Some(lp) = last_printed
@@ -199,23 +238,30 @@ pub async fn grep(args: &Value, ctx: &ToolContext) -> ToolOutput {
                                 continue;
                             }
                             let sep = if i == h { ':' } else { '-' };
-                            out.push(format!("{shown}{sep}{}{sep}{line}", i + 1));
+                            out.push(format!("{shown}{sep}{}{sep}{}", i + 1, clip_line(line)));
                             last_printed = Some(i);
                             lines_out += 1;
+                            if lines_out >= MAX_CONTENT_LINES {
+                                out.push("... output limit reached; narrow the search".into());
+                                break 'files;
+                            }
                         }
                     }
-                    if lines_out > 1000 {
-                        out.push("... output limit reached; narrow the search".into());
-                        break;
+                    if last_printed.is_some() {
+                        matched_files += 1;
                     }
                 }
                 _ => {
-                    out.push(shown);
-                    if matched_files >= 500 {
-                        out.push("... more files match; narrow the search".into());
-                        break;
+                    // One matching line is enough.
+                    if text.lines().any(|l| re.is_match(l)) {
+                        matched_files += 1;
+                        out.push(shown);
                     }
                 }
+            }
+            if mode != "content" && matched_files >= MAX_FILES {
+                out.push("... more files match; narrow the search".into());
+                break;
             }
         }
         if out.is_empty() {
@@ -283,5 +329,40 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("src/main.rs:2:"), "{}", out.content);
         assert!(out.content.contains("src/main.rs-3-}"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn glob_paths_relative_absolute_and_single_level() {
+        let (d, ctx) = setup();
+        std::fs::create_dir_all(d.path().join("src/deep")).unwrap();
+        std::fs::write(d.path().join("src/deep/x.rs"), "").unwrap();
+        let out = glob(&json!({"pattern":"./src/*.rs"}), &ctx).await;
+        assert!(out.content.contains("src/main.rs"), "{}", out.content);
+        assert!(!out.content.contains("deep"), "`*` stays in one directory: {}", out.content);
+        let abs = format!("{}/src/**/*.rs", d.path().display());
+        let out = glob(&json!({"pattern": abs}), &ctx).await;
+        assert!(out.content.contains("src/deep/x.rs") && out.content.contains("src/lib.rs"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn grep_cuts_long_lines_and_stops_at_the_limit() {
+        let (d, ctx) = setup();
+        let long = "x".repeat(5000);
+        let many: String = (0..3000).map(|i| format!("match {i}\n")).collect();
+        std::fs::write(d.path().join("min.js"), format!("{long}match{long}\n")).unwrap();
+        std::fs::write(d.path().join("log.txt"), many).unwrap();
+        let out = grep(&json!({"pattern":"match","output_mode":"content","glob":"min.js"}), &ctx).await;
+        assert!(out.content.contains("[line cut]") && out.content.len() < 1000, "{}", out.content.len());
+        let out = grep(&json!({"pattern":"match","output_mode":"content","glob":"log.txt"}), &ctx).await;
+        assert_eq!(out.content.lines().count(), MAX_CONTENT_LINES + 1);
+        assert!(out.content.ends_with("narrow the search"));
+    }
+
+    #[tokio::test]
+    async fn search_stops_when_cancelled() {
+        let (_d, ctx) = setup();
+        ctx.cancel.cancel();
+        assert!(grep(&json!({"pattern":"hello"}), &ctx).await.is_error);
+        assert!(glob(&json!({"pattern":"*.rs"}), &ctx).await.is_error);
     }
 }

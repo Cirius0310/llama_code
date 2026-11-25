@@ -183,6 +183,9 @@ impl Server {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // Its own process group: Ctrl+C in a terminal running the CLI stops
+            // the agent, not the server in the middle of a request.
+            .process_group(0)
             .kill_on_drop(true);
         // Make sure the server dies with us even if we exit without running destructors.
         // SIGKILL, not SIGTERM: llama-server handles SIGTERM itself and can hang once

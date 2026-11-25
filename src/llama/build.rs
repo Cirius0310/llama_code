@@ -137,12 +137,18 @@ pub fn server_binary() -> Option<PathBuf> {
 
 /// Latest commit on the upstream branch (via `git ls-remote`, no API rate limits).
 pub async fn remote_head() -> Result<String> {
-    let out = Command::new("git")
-        .args(["ls-remote", REPO_URL, &format!("refs/heads/{BRANCH}")])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("running git ls-remote")?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        Command::new("git")
+            .args(["ls-remote", REPO_URL, &format!("refs/heads/{BRANCH}")])
+            .stdin(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow!("git ls-remote timed out (no network?)"))?
+    .context("running git ls-remote")?;
     if !out.status.success() {
         bail!(
             "git ls-remote failed: {}",
@@ -156,18 +162,64 @@ pub async fn remote_head() -> Result<String> {
         .ok_or_else(|| anyhow!("empty ls-remote output"))
 }
 
+/// Process groups of build commands that are running (killed when the app exits).
+static BUILD_GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+fn kill_build_groups() {
+    if let Ok(groups) = BUILD_GROUPS.try_lock() {
+        for &g in groups.iter() {
+            // SAFETY: plain libc call; a negative pid targets the group.
+            unsafe {
+                libc::kill(-g, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 /// Run a command, forwarding each output line to `log`. Fails on non-zero exit.
+///
+/// The command gets its own process group, so cancelling (or quitting the app)
+/// stops what it started too (ninja, nvcc, compilers, git helpers).
 async fn run_logged(
     cmd: &mut Command,
     log: &UnboundedSender<String>,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    static AT_EXIT: std::sync::Once = std::sync::Once::new();
+    AT_EXIT.call_once(|| {
+        extern "C" fn on_exit() {
+            kill_build_groups();
+        }
+        // SAFETY: registering a plain extern "C" function with libc.
+        unsafe {
+            libc::atexit(on_exit);
+        }
+    });
     let _ = log.send(format!("$ {:?}", cmd.as_std()));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .process_group(0)
         .kill_on_drop(true);
+    // SAFETY: prctl is async-signal-safe and only affects the child. The command
+    // dies with the app even if the app is killed.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
     let mut child = cmd.spawn().context("spawning build command")?;
+    let pgid = child.id().map(|p| p as i32);
+    if let Some(g) = pgid {
+        BUILD_GROUPS.lock().unwrap().push(g);
+    }
+    let forget = move || {
+        if let Some(g) = pgid {
+            BUILD_GROUPS.lock().unwrap().retain(|&x| x != g);
+        }
+    };
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let l1 = log.clone();
@@ -185,12 +237,19 @@ async fn run_logged(
         .await;
     });
     let status = tokio::select! {
-        s = child.wait() => s?,
+        s = child.wait() => s,
         _ = cancel.cancelled() => {
-            let _ = child.kill().await;
+            if let Some(g) = pgid {
+                // SAFETY: plain libc call on the group we created.
+                unsafe { libc::kill(-g, libc::SIGKILL); }
+            }
+            let _ = child.wait().await;
+            forget();
             bail!("build cancelled");
         }
     };
+    forget();
+    let status = status?;
     let _ = t1.await;
     let _ = t2.await;
     if !status.success() {
@@ -199,11 +258,35 @@ async fn run_logged(
     Ok(())
 }
 
+/// Parallel compile jobs: one per CPU, but no more than memory allows (CUDA
+/// template code takes a couple of GB per compiler).
+fn build_jobs(cpus: usize, mem_gib: Option<u64>, cuda: bool) -> usize {
+    let per_job = if cuda { 3 } else { 1 };
+    match mem_gib {
+        Some(m) => cpus.min((m / per_job).max(1) as usize).max(1),
+        None => cpus.max(1),
+    }
+}
+
+/// Total memory in GiB, from /proc/meminfo.
+fn mem_total_gib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = text
+        .lines()
+        .find(|l| l.starts_with("MemTotal:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    Some(kb / (1024 * 1024))
+}
+
 async fn git_output(args: &[&str], dir: &Path) -> Result<String> {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await?;
     if !out.status.success() {
@@ -224,8 +307,11 @@ pub async fn build_latest(
     if !src.join(".git").is_dir() {
         let _ = log.send(format!("Cloning {REPO_URL} ..."));
         run_logged(
+            // Only the latest commit: the full history is hundreds of MB.
             Command::new("git").args([
                 "clone",
+                "--depth",
+                "1",
                 "--branch",
                 BRANCH,
                 REPO_URL,
@@ -239,7 +325,7 @@ pub async fn build_latest(
         let _ = log.send("Fetching latest commits ...".into());
         run_logged(
             Command::new("git")
-                .args(["fetch", "origin", BRANCH])
+                .args(["fetch", "--depth", "1", "origin", BRANCH])
                 .current_dir(&src),
             &log,
             &cancel,
@@ -307,10 +393,16 @@ pub async fn build_latest(
     run_logged(&mut configure, &log, &cancel).await?;
     std::fs::write(&marker, &label)?;
 
-    let jobs = std::thread::available_parallelism()
+    let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .to_string();
+        .unwrap_or(4);
+    let jobs = build_jobs(
+        cpus,
+        mem_total_gib(),
+        matches!(backend, Backend::Cuda { .. }),
+    );
+    let _ = log.send(format!("Compiling with {jobs} jobs"));
+    let jobs = jobs.to_string();
     run_logged(
         Command::new("cmake").args([
             "--build",
@@ -411,5 +503,38 @@ mod tests {
         assert!(backend_changed(Some("CPU"), &cuda(Some("86"))));
         assert!(!backend_changed(Some("Vulkan"), &Backend::Vulkan));
         assert!(backend_changed(None, &Backend::Cpu));
+    }
+
+    #[test]
+    fn build_jobs_fit_memory() {
+        assert_eq!(build_jobs(32, Some(31), true), 10);
+        assert_eq!(build_jobs(8, Some(64), true), 8);
+        assert_eq!(build_jobs(32, Some(15), false), 15);
+        assert_eq!(build_jobs(4, Some(1), true), 1);
+        assert_eq!(build_jobs(6, None, true), 6);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_build_step_stops_what_it_started() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            c.cancel();
+        });
+        let res = run_logged(
+            Command::new("bash").args(["-c", "sleep 3171 & sleep 3171; wait"]),
+            &tx,
+            &cancel,
+        )
+        .await;
+        assert!(res.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let left = std::process::Command::new("pgrep")
+            .args(["-f", "^sleep 3171$"])
+            .output()
+            .unwrap();
+        assert!(left.stdout.is_empty(), "grandchildren left running");
     }
 }

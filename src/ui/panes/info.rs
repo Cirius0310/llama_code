@@ -21,7 +21,8 @@ pub fn InfoPane() -> Element {
         .unwrap_or_else(|| "/".into());
     let path = project.display().to_string();
     let p2 = project.clone();
-    let branch = use_resource(move || {
+    // Re-read when the session's project changes.
+    let branch = use_resource(use_reactive!(|p2| {
         let p = p2.clone();
         async move {
             tokio::spawn(async move { git_branch(&p).await })
@@ -29,7 +30,7 @@ pub fn InfoPane() -> Element {
                 .ok()
                 .flatten()
         }
-    });
+    }));
     let server = app.server.read().clone();
     let (dot, server_text) = match &server {
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
@@ -64,7 +65,7 @@ pub fn InfoPane() -> Element {
     // Working-tree changes (git), refreshed as the conversation moves on.
     let n_msgs = session.messages.len();
     let p3 = project.clone();
-    let changes = use_resource(use_reactive!(|n_msgs| {
+    let changes = use_resource(use_reactive!(|(n_msgs, p3)| {
         let p = p3.clone();
         let _ = n_msgs;
         async move {

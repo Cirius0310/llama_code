@@ -5,7 +5,8 @@
 //!   POST /eval    body = JavaScript (runs in the webview; `return` a JSON value)
 //!   POST /window  body = state | restore | unmaximize
 //!   POST /renders body = "" | reset   (render counts of instrumented views)
-//! It is never started unless that variable is set.
+//! It is never started unless that variable is set. With port 0 a free port is
+//! used and written to `LLAMA_CODE_AUTOMATION_PORT_FILE`.
 
 use dioxus::desktop::use_window;
 use dioxus::prelude::*;
@@ -114,6 +115,16 @@ async fn serve(port: u16, tx: mpsc::UnboundedSender<Job>) {
         eprintln!("automation: could not bind 127.0.0.1:{port}");
         return;
     };
+    // Port 0 picks a free port; tests read it from this file.
+    if let (Ok(file), Ok(addr)) = (
+        std::env::var("LLAMA_CODE_AUTOMATION_PORT_FILE"),
+        listener.local_addr(),
+    ) {
+        let tmp = format!("{file}.tmp");
+        if std::fs::write(&tmp, addr.port().to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &file);
+        }
+    }
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
             continue;

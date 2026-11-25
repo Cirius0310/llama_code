@@ -178,11 +178,32 @@ impl Accumulator {
             }
             if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
                 for call in calls {
-                    let index = call
-                        .get("index")
-                        .and_then(|i| i.as_u64())
-                        .map(|i| i as usize)
-                        .unwrap_or(self.tool_calls.len().saturating_sub(1));
+                    let index = match call.get("index").and_then(|i| i.as_u64()) {
+                        Some(i) => i as usize,
+                        // No index: a delta that starts a call (a new id, or a name
+                        // when the last call has one) is a new call; others continue
+                        // the last one.
+                        None => {
+                            let last = self.tool_calls.last();
+                            let id = call.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            let named = call
+                                .pointer("/function/name")
+                                .and_then(|x| x.as_str())
+                                .is_some_and(|n| !n.is_empty());
+                            let starts = match last {
+                                None => true,
+                                Some(l) => {
+                                    (!id.is_empty() && !l.id.is_empty() && id != l.id)
+                                        || (named && !l.function.name.is_empty())
+                                }
+                            };
+                            if starts {
+                                self.tool_calls.len()
+                            } else {
+                                self.tool_calls.len() - 1
+                            }
+                        }
+                    };
                     while self.tool_calls.len() <= index {
                         self.tool_calls.push(ToolCall {
                             id: String::new(),
@@ -203,9 +224,9 @@ impl Accumulator {
                         if let Some(name) = f.get("name").and_then(|x| x.as_str())
                             && !name.is_empty()
                         {
-                            let first = tc.function.name.is_empty();
-                            tc.function.name.push_str(name);
-                            if first {
+                            // Names come whole; a repeated one isn't appended again.
+                            if tc.function.name.is_empty() {
+                                tc.function.name = name.to_string();
                                 events.push(StreamEvent::ToolCallStarted(index, name.to_string()));
                             }
                         }
@@ -246,6 +267,18 @@ impl Accumulator {
         (msg, self.usage, self.finish_reason)
     }
 }
+
+/// The stream was cancelled; holds what the model had written so far.
+#[derive(Debug)]
+pub struct Interrupted(pub ChatMessage);
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Interrupted {}
 
 /// Split an SSE byte buffer into complete `data:` payloads, leaving any partial line in `buf`.
 /// Works on bytes so a multi-byte UTF-8 character split across network chunks is only decoded
@@ -355,7 +388,9 @@ where
     while !done {
         let chunk = tokio::select! {
             c = stream.next() => c,
-            _ = cancel.cancelled() => bail!("cancelled"),
+            _ = cancel.cancelled() => {
+                return Err(anyhow::Error::new(Interrupted(acc.into_message().0)));
+            }
         };
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|e| anyhow!("stream error: {e}"))?;
@@ -497,5 +532,40 @@ mod tests {
     fn error_chunk_fails() {
         let mut acc = Accumulator::default();
         assert!(acc.apply(&json!({"error":{"message":"ctx full"}})).is_err());
+    }
+
+    #[test]
+    fn tool_calls_without_index_stay_apart() {
+        let mut acc = Accumulator::default();
+        let delta = |calls: serde_json::Value| serde_json::json!({"choices":[{"delta":{"tool_calls":calls}}]});
+        acc.apply(&delta(serde_json::json!([{"id":"a","function":{"name":"Read","arguments":"{\"file_"}}]))).unwrap();
+        acc.apply(&delta(serde_json::json!([{"function":{"arguments":"path\":\"x\"}"}}]))).unwrap();
+        acc.apply(&delta(serde_json::json!([{"id":"b","function":{"name":"Read","arguments":"{}"}}]))).unwrap();
+        // A server that repeats the name in a later delta.
+        acc.apply(&delta(serde_json::json!([{"index":1,"function":{"name":"Read","arguments":""}}]))).unwrap();
+        let (msg, _, _) = acc.into_message();
+        let calls = msg.tool_calls.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].function.name, "Read");
+        assert_eq!(calls[0].function.arguments, "{\"file_path\":\"x\"}");
+        assert_eq!(calls[1].function.name, "Read");
+        assert_eq!(calls[1].id, "b");
+    }
+
+    #[tokio::test]
+    async fn cancelling_keeps_the_text_so_far() {
+        let cancel = CancellationToken::new();
+        let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"Half an\"}}]}\n\n".to_vec();
+        let c2 = cancel.clone();
+        let stream = futures::stream::iter(vec![Ok::<_, String>(first)])
+            .chain(futures::stream::once(async move {
+                c2.cancel();
+                std::future::pending::<Result<Vec<u8>, String>>().await
+            }));
+        let err = read_sse(Box::pin(stream), &cancel, |_| {}).await.unwrap_err();
+        let Some(Interrupted(m)) = err.downcast_ref::<Interrupted>() else {
+            panic!("{err}");
+        };
+        assert_eq!(m.content.as_deref(), Some("Half an"));
     }
 }

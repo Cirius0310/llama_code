@@ -20,8 +20,18 @@ fn arg_usize(args: &Value, key: &str) -> Option<usize> {
     })
 }
 
+/// Above this many bytes (old + new) no diff is computed: it is only for display.
+const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
-    TextDiff::from_lines(old, new)
+    if old.len() + new.len() > MAX_DIFF_BYTES {
+        return String::new();
+    }
+    // A deadline keeps a pathological diff (a rewritten generated file) from
+    // stalling: past it, the diff is coarser but still correct.
+    TextDiff::configure()
+        .deadline(std::time::Instant::now() + std::time::Duration::from_millis(500))
+        .diff_lines(old, new)
         .unified_diff()
         .context_radius(3)
         .header(&format!("a/{path}"), &format!("b/{path}"))
@@ -94,6 +104,72 @@ async fn read_image(path: &std::path::Path) -> ToolOutput {
     }
 }
 
+/// Files up to this size are read whole (to count their lines); larger ones are
+/// read only up to the requested lines.
+const MAX_WHOLE_READ: u64 = 16 * 1024 * 1024;
+
+fn numbered_line(n: usize, line: &str) -> String {
+    let line: String = if line.chars().count() > MAX_LINE_CHARS {
+        line.chars().take(MAX_LINE_CHARS).collect::<String>() + "…"
+    } else {
+        line.to_string()
+    };
+    format!("{n}\t{line}\n")
+}
+
+/// Read lines `offset..offset+limit` of a large file without loading all of it.
+async fn read_large(path: &std::path::Path, size: u64, args: &Value) -> ToolOutput {
+    use std::io::BufRead;
+    let offset = arg_usize(args, "offset").unwrap_or(1).max(1);
+    let limit = arg_usize(args, "limit").unwrap_or(DEFAULT_LIMIT).max(1);
+    let p = path.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || -> std::io::Result<(String, bool, bool)> {
+        let mut r = std::io::BufReader::new(std::fs::File::open(&p)?);
+        let mut buf = Vec::new();
+        let (mut out, mut n, mut binary) = (String::new(), 0usize, false);
+        loop {
+            buf.clear();
+            if r.read_until(b'\n', &mut buf)? == 0 {
+                return Ok((out, false, binary));
+            }
+            n += 1;
+            if n == 1 && buf.iter().take(8192).any(|&b| b == 0) {
+                binary = true;
+                return Ok((out, false, binary));
+            }
+            if n < offset {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            out.push_str(&numbered_line(n, line.trim_end_matches(['\n', '\r'])));
+            if n - offset + 1 >= limit {
+                return Ok((out, true, binary));
+            }
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok((_, _, true))) => {
+            ToolOutput::err(format!("{} looks like a binary file", path.display()))
+        }
+        Ok(Ok((out, _, _))) if out.is_empty() => {
+            ToolOutput::err(format!("offset {offset} is past the end of the file"))
+        }
+        Ok(Ok((mut out, more, _))) => {
+            if more {
+                out.push_str(&format!(
+                    "\n[large file ({} MB): showing lines {offset}-{}; use offset/limit to read more]\n",
+                    size / (1024 * 1024),
+                    offset + limit - 1
+                ));
+            }
+            ToolOutput::ok(out)
+        }
+        Ok(Err(e)) => ToolOutput::err(format!("Cannot read {}: {e}", path.display())),
+        Err(e) => ToolOutput::err(e.to_string()),
+    }
+}
+
 pub async fn read(args: &Value, ctx: &ToolContext) -> ToolOutput {
     let Some(p) = arg_str(args, "file_path") else {
         return ToolOutput::err("Missing `file_path`");
@@ -104,6 +180,20 @@ pub async fn read(args: &Value, ctx: &ToolContext) -> ToolOutput {
     }
     if image_mime(&path).is_some() {
         return read_image(&path).await;
+    }
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(m) => m,
+        Err(e) => return ToolOutput::err(format!("Cannot read {}: {e}", path.display())),
+    };
+    if !meta.is_file() {
+        // A FIFO or device would block or never end.
+        return ToolOutput::err(format!(
+            "{} is not a regular file (device, FIFO or socket)",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_WHOLE_READ {
+        return read_large(&path, meta.len(), args).await;
     }
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
@@ -121,12 +211,7 @@ pub async fn read(args: &Value, ctx: &ToolContext) -> ToolOutput {
     let total = text.lines().count();
     let mut out = String::new();
     for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
-        let line: String = if line.chars().count() > MAX_LINE_CHARS {
-            line.chars().take(MAX_LINE_CHARS).collect::<String>() + "…"
-        } else {
-            line.to_string()
-        };
-        out.push_str(&format!("{}\t{}\n", i + 1, line));
+        out.push_str(&numbered_line(i + 1, line));
     }
     if out.is_empty() {
         return ToolOutput::err(format!(
@@ -147,8 +232,14 @@ pub async fn write(args: &Value, ctx: &ToolContext) -> ToolOutput {
         return ToolOutput::err("Missing `file_path` or `content`");
     };
     let path = ctx.resolve(p);
-    let old = tokio::fs::read_to_string(&path).await.unwrap_or_default();
     let existed = path.exists();
+    // The old text is only for the diff shown in the app.
+    let old = match tokio::fs::metadata(&path).await {
+        Ok(m) if m.is_file() && (m.len() as usize) <= MAX_DIFF_BYTES => {
+            tokio::fs::read_to_string(&path).await.unwrap_or_default()
+        }
+        _ => String::new(),
+    };
     if let Some(parent) = path.parent()
         && let Err(e) = tokio::fs::create_dir_all(parent).await
     {
@@ -437,5 +528,26 @@ mod tests {
             std::fs::read_to_string(dir.path().join("x/y/z.txt")).unwrap(),
             "hi\n"
         );
+    }
+
+    #[tokio::test]
+    async fn read_refuses_fifos_and_pages_large_files() {
+        let (dir, ctx) = ctx();
+        let fifo = dir.path().join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: plain libc call with a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let out = read(&json!({"file_path":"pipe"}), &ctx).await;
+        assert!(out.is_error && out.content.contains("not a regular file"), "{}", out.content);
+
+        let big = dir.path().join("big.log");
+        let line = format!("{}\n", "y".repeat(99));
+        let n = (MAX_WHOLE_READ as usize / line.len()) + 10;
+        std::fs::write(&big, line.repeat(n)).unwrap();
+        let out = read(&json!({"file_path":"big.log","offset":5,"limit":3}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.starts_with("5\ty"), "{}", &out.content[..40]);
+        assert!(out.content.contains("7\ty") && !out.content.contains("8\ty"));
+        assert!(out.content.contains("large file"), "{}", out.content);
     }
 }

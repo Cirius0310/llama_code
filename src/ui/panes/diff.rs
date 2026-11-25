@@ -169,6 +169,11 @@ pub fn DiffPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
         }
     });
     let focus = app.diff_focus.read().clone();
+    // The focus is for this visit: next time the pane opens, every file shows.
+    use_drop(move || {
+        let mut f = app.diff_focus;
+        f.set(None);
+    });
     let (branch, files, is_git) = match data.read().clone() {
         Some((b, Some(f))) => (b, f, true),
         Some((_, None)) => (None, session_edits(), false),
@@ -201,6 +206,8 @@ pub fn DiffPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
 #[component]
 fn DiffFile(file: FileDiff, open: bool, dark: bool) -> Element {
     let mut is_open = use_signal(move || open);
+    // Clicking an edit chip for this file (while the pane is open) expands it.
+    use_effect(use_reactive!(|open| is_open.set(open)));
     rsx! {
         div { class: "diff-file",
             button { class: "diff-file-head", onclick: move |_| is_open.set(!is_open()),

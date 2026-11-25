@@ -326,7 +326,8 @@ fn ModelMenu() -> Element {
     });
     let current = app.config.read().model_path.clone();
     let cur2 = current.clone();
-    let info = use_resource(move || {
+    // Re-read when the selected model changes.
+    let info = use_resource(use_reactive!(|cur2| {
         let p = cur2.clone();
         async move {
             let p = p?;
@@ -335,7 +336,7 @@ fn ModelMenu() -> Element {
                 .ok()
                 .flatten()
         }
-    });
+    }));
     let info = info.read().clone().flatten();
     let levels = info
         .as_ref()
