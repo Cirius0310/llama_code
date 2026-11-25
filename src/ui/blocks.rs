@@ -56,7 +56,7 @@ pub fn conversation_images(
     let mut out = Vec::new();
     for (i, m) in messages.iter().enumerate() {
         if let (Some(project), "assistant", Some(text)) = (project, m.role.as_str(), &m.content) {
-            for (j, (alt, url)) in super::markdown::image_urls(text, Some(project))
+            for (j, (alt, url)) in super::markdown::image_urls(text, Some(project), Some(&m.shots))
                 .into_iter()
                 .enumerate()
             {
@@ -220,7 +220,8 @@ pub enum Block {
         time: Option<DateTime<Local>>,
     },
     Thinking(String),
-    Text(String),
+    /// Reply text, with the reply's copies of the images it shows.
+    Text(String, super::localimg::Shots),
     Tools(Vec<Step>),
     /// Earlier messages were summarized at this point.
     Compacted(Compaction),
@@ -326,7 +327,7 @@ pub fn build_keyed(
                     blocks.push((format!("th{i}"), Block::Thinking(r)));
                 }
                 if let Some(t) = m.content.as_ref().filter(|t| !t.trim().is_empty()) {
-                    blocks.push((format!("t{i}"), Block::Text(t.clone())));
+                    blocks.push((format!("t{i}"), Block::Text(t.clone(), m.shots.clone())));
                 }
                 for (k, call) in m.tool_calls.iter().flatten().enumerate() {
                     let result = results.get(&call.id).cloned();
@@ -618,7 +619,7 @@ mod tests {
         );
         assert_eq!(blocks.len(), 4);
         assert!(matches!(&blocks[1], Block::Tools(s) if s.len() == 2));
-        assert!(matches!(&blocks[2], Block::Text(t) if t == "Now testing."));
+        assert!(matches!(&blocks[2], Block::Text(t, _) if t == "Now testing."));
         match &blocks[3] {
             Block::Tools(s) => assert_eq!(s[0].state, StepState::Running),
             b => panic!("unexpected {b:?}"),
@@ -649,7 +650,7 @@ mod tests {
             .map(|b| match b {
                 Block::User { idx, .. } => format!("user{idx}"),
                 Block::Reply { text, .. } => format!("reply:{text}"),
-                Block::Text(_) => "text".into(),
+                Block::Text(..) => "text".into(),
                 Block::Tools(_) => "tools".into(),
                 _ => "other".into(),
             })
@@ -706,7 +707,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(&b[2], Block::Thinking(t) if t == "all good"), "reasoning before the reply stays");
-        assert!(matches!(&b[3], Block::Text(t) if t == "done"));
+        assert!(matches!(&b[3], Block::Text(t, _) if t == "done"));
     }
 
     #[test]

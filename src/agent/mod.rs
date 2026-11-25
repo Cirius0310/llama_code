@@ -380,6 +380,13 @@ fn try_clear(run: &mut AgentRun, overhead: usize, ratio: f64, n_ctx: f64, must_f
     true
 }
 
+/// Keep copies of the local images a reply shows (see `ChatMessage::shots`).
+fn keep_images(msg: &mut ChatMessage, project: &std::path::Path) {
+    if let Some(text) = msg.content.as_deref().filter(|t| t.contains("![")) {
+        msg.shots = crate::ui::snapshot_reply_images(text, project);
+    }
+}
+
 pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let cancel = run.ctx.cancel.clone();
     let tool_defs = tools::definitions();
@@ -475,6 +482,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                         let mut m = m.clone();
                         m.tool_calls = None;
                         m.content = Some(format!("{}\n\n[Interrupted by the user]", text.trim_end()));
+                        keep_images(&mut m, &run.ctx.project);
                         run.messages.push(m.clone());
                         let _ = events.send(AgentEvent::AssistantMessage(m));
                     }
@@ -492,6 +500,8 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             let _ = events.send(AgentEvent::Usage(u));
         }
         let calls = msg.tool_calls.clone().unwrap_or_default();
+        let mut msg = msg;
+        keep_images(&mut msg, &run.ctx.project);
         run.messages.push(msg.clone());
         let _ = events.send(AgentEvent::AssistantMessage(msg));
 

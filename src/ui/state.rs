@@ -341,8 +341,13 @@ impl AppState {
     /// Open the viewer on the image with this URL (images in the model's replies).
     pub fn view_image_url(&mut self, url: &str) {
         // The webview may report an absolute URL for a relative src.
-        let path = url.find("/localimg/").map(|i| &url[i..]).unwrap_or(url);
-        self.view_image_where(|v| v.url == path || v.url == url);
+        // Compare without the version query: the file may have changed since.
+        let base = |u: &str| -> String {
+            let u = u.find("/localimg/").map(|i| &u[i..]).unwrap_or(u);
+            u.split('?').next().unwrap_or(u).to_string()
+        };
+        let want = base(url);
+        self.view_image_where(|v| v.url == url || base(&v.url) == want);
     }
 
     fn view_image_where(&mut self, pred: impl Fn(&super::blocks::ViewImage) -> bool) {

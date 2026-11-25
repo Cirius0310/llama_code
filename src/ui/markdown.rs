@@ -42,13 +42,19 @@ fn safe_link(dest: &str) -> bool {
 
 /// Render markdown to HTML. Raw HTML is escaped; fenced code is highlighted.
 pub fn to_html(md: &str, dark: bool) -> String {
-    to_html_in(md, dark, None)
+    to_html_in(md, dark, None, None)
 }
 
 /// Like `to_html`, showing images that point at files on disk (relative paths
 /// resolve against `project`). Images that aren't local files are not loaded;
-/// their alt text and address are shown instead.
-pub fn to_html_in(md: &str, dark: bool, project: Option<&Path>) -> String {
+/// their alt text and address are shown instead. A finished reply shows its own
+/// copies of the images (`shots`), when it has them.
+pub fn to_html_in(
+    md: &str,
+    dark: bool,
+    project: Option<&Path>,
+    shots: Option<&localimg::Shots>,
+) -> String {
     let mut events = Vec::new();
     let mut code: Option<(String, String)> = None;
     // Image that won't be shown: (address, alt text so far).
@@ -86,7 +92,7 @@ pub fn to_html_in(md: &str, dark: bool, project: Option<&Path>) -> String {
                 dest_url,
                 title,
                 id,
-            }) => match localimg::resolve(&dest_url, project) {
+            }) => match localimg::resolve_in(&dest_url, project, shots) {
                 Some(path) => events.push(Event::Start(Tag::Image {
                     link_type,
                     dest_url: localimg::url_for(&path).into(),
@@ -124,14 +130,56 @@ pub fn to_html_in(md: &str, dark: bool, project: Option<&Path>) -> String {
     out
 }
 
+/// Splits markdown into its top-level blocks (paragraphs, lists, code blocks,
+/// tables, …), each with the blank lines after it. Rendered one by one they give
+/// the same HTML as the whole text. While a reply streams in, only the last block
+/// is still changing, so the blocks before it are rendered once and left alone.
+pub fn split_blocks(md: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut depth = 0usize;
+    for (ev, range) in Parser::new_ext(md, options()).into_offset_iter() {
+        match ev {
+            Event::Start(_) => {
+                if depth == 0 {
+                    starts.push(range.start);
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ if depth == 0 => starts.push(range.start),
+            _ => {}
+        }
+    }
+    if starts.is_empty() {
+        return if md.is_empty() { Vec::new() } else { vec![md] };
+    }
+    // Blocks start at the beginning of a line (an indented code block's range
+    // starts after its indentation).
+    for s in &mut starts {
+        *s = md[..*s].rfind('\n').map_or(0, |i| i + 1);
+    }
+    starts[0] = 0;
+    starts.dedup();
+    let mut out: Vec<&str> = starts
+        .windows(2)
+        .map(|w| &md[w[0]..w[1]])
+        .collect();
+    out.push(&md[*starts.last().unwrap()..]);
+    out
+}
+
 /// Local images in a markdown text, as (alt text, URL) in order.
-pub fn image_urls(md: &str, project: Option<&Path>) -> Vec<(String, String)> {
+pub fn image_urls(
+    md: &str,
+    project: Option<&Path>,
+    shots: Option<&localimg::Shots>,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut cur: Option<(String, String)> = None;
     for ev in Parser::new_ext(md, options()) {
         match ev {
             Event::Start(Tag::Image { dest_url, .. }) => {
-                cur = localimg::resolve(&dest_url, project)
+                cur = localimg::resolve_in(&dest_url, project, shots)
                     .map(|p| (String::new(), localimg::url_for(&p)));
             }
             Event::Text(t) | Event::Code(t) if cur.is_some() => {
@@ -159,6 +207,25 @@ mod tests {
     }
 
     #[test]
+    fn blocks_render_like_the_whole_text() {
+        let md = "# Title\n\nSome *text* that\ncontinues.\n\n- one\n- two\n\n  more of two\n\n\
+                  3. three\n4. four\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\
+                  ---\n\n> quote\n> more\n\n    indented code\n\nSetext\n===\n\nEnd.";
+        let parts = super::split_blocks(md);
+        assert_eq!(parts.concat(), md);
+        assert_eq!(parts.len(), 11, "{parts:#?}");
+        // (Newlines between tags may differ; they don't show.)
+        let norm = |h: String| h.replace(">\n<", "><");
+        let joined: String = parts.iter().map(|p| super::to_html(p, true)).collect();
+        assert_eq!(norm(joined), norm(super::to_html(md, true)));
+        // A code block still being written is one block, even with blank lines.
+        let open = "Intro.\n\n```py\nx = 1\n\ny = 2\n";
+        assert_eq!(super::split_blocks(open), vec!["Intro.\n\n", "```py\nx = 1\n\ny = 2\n"]);
+        assert!(super::split_blocks("").is_empty());
+        assert_eq!(super::split_blocks("\n\n"), vec!["\n\n"]);
+    }
+
+    #[test]
     fn unsafe_links_are_not_clickable() {
         let h = super::to_html(
             "[a](javascript:alert(1)) [b](<JaVa Script:x>) [c](https://example.com) [d](src/main.rs) [e](data:text/html,x)",
@@ -176,14 +243,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("chart.png"), b"x").unwrap();
         let md = "Here: ![the chart](chart.png) and ![logo](https://example.com/l.png) and ![gone](nope.png)";
-        let h = super::to_html_in(md, true, Some(dir.path()));
+        let h = super::to_html_in(md, true, Some(dir.path()), None);
         let url = super::localimg::url_for(&dir.path().join("chart.png"));
         assert!(h.contains(&format!(r#"<img src="{url}" alt="the chart""#)), "{h}");
         assert!(!h.contains(r#"<img src="https"#), "remote image must not load: {h}");
         assert!(h.contains("logo · not shown (https://example.com/l.png)"));
         assert!(h.contains("gone · not shown (nope.png)"));
         assert_eq!(
-            super::image_urls(md, Some(dir.path())),
+            super::image_urls(md, Some(dir.path()), None),
             vec![("the chart".to_string(), url)]
         );
     }

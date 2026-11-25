@@ -128,7 +128,7 @@ pub fn wake(app: AppState, core: Arc<Core>) {
 }
 
 /// How often streamed text is pushed to the view.
-const STREAM_FLUSH: std::time::Duration = std::time::Duration::from_millis(40);
+const STREAM_FLUSH: std::time::Duration = std::time::Duration::from_millis(66);
 
 /// Streamed text received since the last flush to `AppState::stream`.
 #[derive(Default)]

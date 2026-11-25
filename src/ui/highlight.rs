@@ -99,7 +99,9 @@ pub fn highlight_lines(code: &str, hint: &str, dark: bool) -> Vec<String> {
                 .unwrap_or_else(|_| escape(line)),
             Err(_) => escape(line),
         };
-        out.push(html.trim_end_matches(['\n', '\r']).to_string());
+        // The line ending sits inside the last span (`…\n</span>`); the HTML has no
+        // other raw newlines (text is escaped), so drop them all.
+        out.push(html.replace(['\n', '\r'], ""));
     }
     out
 }
@@ -153,6 +155,10 @@ mod tests {
         assert!(lines[0].contains("<span"));
         assert!(lines[1].contains("&lt;a&gt;"));
         assert!(!lines[1].contains("<a>"));
+        assert!(lines.iter().all(|l| !l.contains('\n')), "{lines:?}");
+        // One newline between lines, no blank lines added.
+        let html = highlight("fn a() {\n    1\n}", "rust", true);
+        assert_eq!(html.matches('\n').count(), 2, "{html}");
     }
 
     #[test]
