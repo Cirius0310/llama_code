@@ -168,6 +168,14 @@ impl Step {
             "TodoWrite" => "Updated tasks".into(),
             "TaskOutput" => format!("Checked task {}", self.arg("task_id")),
             "TaskStop" => format!("Stopped task {}", self.arg("task_id")),
+            "History" => {
+                let q = self.arg("query");
+                if q.is_empty() {
+                    "Read an earlier message".into()
+                } else {
+                    format!("Searched the conversation for {q}")
+                }
+            }
             other => format!("Used {other}"),
         }
     }
@@ -375,6 +383,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
     let mut edits: Vec<String> = Vec::new();
     let mut created: Vec<String> = Vec::new();
     let (mut commands, mut searches, mut lists, mut todos, mut tasks, mut other) = (0, 0, 0, 0, 0, 0);
+    let mut history = 0;
     // Categories in the order they first happen.
     let mut order: Vec<&str> = Vec::new();
     for s in steps {
@@ -393,6 +402,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "LS" => "listed",
             "TodoWrite" => "todos",
             "TaskOutput" | "TaskStop" => "tasks",
+            "History" => "history",
             _ => "other",
         };
         if !order.contains(&cat) {
@@ -426,6 +436,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "LS" => lists += 1,
             "TodoWrite" => todos += 1,
             "TaskOutput" | "TaskStop" => tasks += 1,
+            "History" => history += 1,
             _ => other += 1,
         }
     }
@@ -447,6 +458,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "searched" => plain(searches, format!("searched {}", plural(searches, "once", "times"))),
             "listed" => plain(lists, format!("listed {}", plural(lists, "a directory", "directories"))),
             "todos" => plain(todos, "updated tasks".into()),
+            "history" => plain(history, "looked back in the conversation".into()),
             "tasks" => plain(
                 tasks,
                 format!("checked {}", plural(tasks, "a background task", "background tasks")),
@@ -526,6 +538,9 @@ mod tests {
             tokens_before: 9,
             tokens_after: 1,
             manual: false,
+            ledger: String::new(),
+            restored: Vec::new(),
+            focus: None,
         };
         let with_divider = build(
             &msgs,

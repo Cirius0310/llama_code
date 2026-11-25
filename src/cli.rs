@@ -282,6 +282,8 @@ async fn run_headless(
     let mut tool_results = HashMap::new();
     let mut always_allow = std::collections::HashSet::new();
     let mut compactions = Vec::new();
+    let mut clear_before = 0;
+    let mut token_ratio = None;
     let mut failed = false;
     loop {
         let run = AgentRun {
@@ -290,7 +292,8 @@ async fn run_headless(
             summary_effort: summary_effort.clone(),
             n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
             compactions: std::mem::take(&mut compactions),
-            last_tokens: 0,
+            clear_before,
+            token_ratio,
             vision: info.vision,
             base_url: info.base_url.clone(),
             system_prompt: agent::system_prompt(&project, &model_alias(&spec.model)),
@@ -382,8 +385,12 @@ async fn run_headless(
                     "[compacted: kept messages from #{}, ~{} -> ~{} tokens]\n--- summary ---\n{}\n---",
                     c.at, c.tokens_before, c.tokens_after, c.summary
                 ),
+                AgentEvent::Cleared(at) => {
+                    eprintln!("[cleared old tool output before message #{at} from the context]")
+                }
                 AgentEvent::ToolStart { .. }
                 | AgentEvent::ToolCallStreaming(_)
+                | AgentEvent::Context(_)
                 | AgentEvent::Todos(_) => {}
             }
         }
@@ -398,6 +405,8 @@ async fn run_headless(
         tool_results = r.tool_results;
         always_allow = r.always_allow;
         compactions = r.compactions;
+        clear_before = r.clear_before;
+        token_ratio = r.token_ratio;
         // Commands still running in the background: wait for them, then let the
         // model see how they ended.
         if !wait_for_background(&ctx).await {

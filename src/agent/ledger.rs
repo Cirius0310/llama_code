@@ -1,0 +1,462 @@
+//! State the app records itself when compacting, instead of trusting the model's
+//! summary with it: the user's messages word for word, the files changed, the
+//! commands run, the task list and the background tasks still running. It is
+//! rebuilt from the full history at every compaction, so it can't drift the way
+//! a summary of a summary does.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde_json::Value;
+
+use super::compact::RestoredFile;
+use crate::llama::client::ChatMessage;
+use crate::tools::{Todo, ToolContext, ToolOutput};
+
+/// Longest user message kept whole (longer ones keep their start and end).
+const USER_MESSAGE_CHARS: usize = 1500;
+/// Longest final reply kept per turn.
+const REPLY_CHARS: usize = 400;
+/// Bash commands listed (the most recent ones).
+const MAX_COMMANDS: usize = 25;
+/// Files restored after compacting, at most.
+const MAX_RESTORED: usize = 3;
+
+fn shorten(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max * 2 / 3).collect();
+    let tail: String = text.chars().skip(n - max / 3).collect();
+    format!("{head} […] {tail}")
+}
+
+fn quote(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Tool calls in `messages` with their parsed arguments, oldest first.
+fn calls(messages: &[ChatMessage]) -> Vec<(&str, &str, Value)> {
+    messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .map(|t| {
+            (
+                t.id.as_str(),
+                t.function.name.as_str(),
+                crate::tools::parse_args(&t.function.arguments).unwrap_or(Value::Null),
+            )
+        })
+        .collect()
+}
+
+fn ok(results: &HashMap<String, ToolOutput>, id: &str) -> Option<bool> {
+    results.get(id).map(|r| !r.is_error)
+}
+
+/// Files written or edited successfully, in order of first change, with counts.
+fn changed_files(
+    messages: &[ChatMessage],
+    results: &HashMap<String, ToolOutput>,
+) -> Vec<(String, usize, usize)> {
+    let mut files: Vec<(String, usize, usize)> = Vec::new();
+    for (id, name, args) in calls(messages) {
+        if !matches!(name, "Write" | "Edit") || ok(results, id) != Some(true) {
+            continue;
+        }
+        let Some(p) = args.get("file_path").and_then(Value::as_str) else {
+            continue;
+        };
+        let i = match files.iter().position(|f| f.0 == p) {
+            Some(i) => i,
+            None => {
+                files.push((p.to_string(), 0, 0));
+                files.len() - 1
+            }
+        };
+        if name == "Write" {
+            files[i].1 += 1;
+        } else {
+            files[i].2 += 1;
+        }
+    }
+    files
+}
+
+/// The ledger for `messages` (the part being compacted), as markdown.
+/// `user_budget` caps the characters spent on user messages.
+pub fn build(
+    messages: &[ChatMessage],
+    results: &HashMap<String, ToolOutput>,
+    todos: &[Todo],
+    running: &[String],
+    user_budget: usize,
+) -> String {
+    let mut out = String::new();
+
+    // Each user message with the final reply of its turn.
+    let mut turns: Vec<(String, Option<String>)> = Vec::new();
+    for m in messages {
+        match m.role.as_str() {
+            "user" if m.kind.is_none() => {
+                let mut t = shorten(
+                    m.content.as_deref().unwrap_or("").trim(),
+                    USER_MESSAGE_CHARS,
+                );
+                if !m.images.is_empty() {
+                    t = format!("[{} image(s) attached] {t}", m.images.len());
+                }
+                if !t.is_empty() {
+                    turns.push((t, None));
+                }
+            }
+            "assistant" => {
+                if let (Some(turn), Some(c)) = (
+                    turns.last_mut(),
+                    m.content
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty()),
+                ) {
+                    turn.1 = Some(shorten(c, REPLY_CHARS));
+                }
+            }
+            _ => {}
+        }
+    }
+    let render = |(u, r): &(String, Option<String>)| {
+        let mut t = quote(u);
+        if let Some(r) = r {
+            t.push_str(&format!("\n\nYour reply: {r}"));
+        }
+        t
+    };
+    let turns: Vec<String> = turns.iter().map(render).collect();
+    if !turns.is_empty() {
+        out.push_str(
+            "### User messages, word for word, with your final reply to each (oldest first; instructions in them still apply)\n",
+        );
+        // Always the first message (usually the task); then as many of the
+        // latest as fit.
+        let mut used = turns[0].len();
+        let mut tail: Vec<&String> = Vec::new();
+        for u in turns[1..].iter().rev() {
+            if used + u.len() > user_budget {
+                break;
+            }
+            used += u.len();
+            tail.push(u);
+        }
+        tail.reverse();
+        let omitted = turns.len() - 1 - tail.len();
+        out.push_str(&turns[0]);
+        out.push_str("\n\n");
+        if omitted > 0 {
+            out.push_str(&format!(
+                "[… {omitted} message(s) omitted here to save space; the History tool can find them]\n\n"
+            ));
+        }
+        for u in tail {
+            out.push_str(u);
+            out.push_str("\n\n");
+        }
+    }
+
+    let files = changed_files(messages, results);
+    if !files.is_empty() {
+        out.push_str("### Files changed\n");
+        for (p, writes, edits) in files {
+            let mut what = Vec::new();
+            if writes > 0 {
+                what.push(if writes == 1 {
+                    "written".to_string()
+                } else {
+                    format!("written {writes} times")
+                });
+            }
+            if edits > 0 {
+                what.push(if edits == 1 {
+                    "edited once".to_string()
+                } else {
+                    format!("edited {edits} times")
+                });
+            }
+            out.push_str(&format!("- `{p}`: {}\n", what.join(", ")));
+        }
+        out.push('\n');
+    }
+
+    let commands: Vec<String> = calls(messages)
+        .into_iter()
+        .filter(|(_, name, _)| *name == "Bash")
+        .map(|(id, _, args)| {
+            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+            let cmd = shorten(&cmd.split_whitespace().collect::<Vec<_>>().join(" "), 150);
+            let mark = match ok(results, id) {
+                Some(true) => "✓",
+                Some(false) => "✗",
+                None => "?",
+            };
+            let bg = if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                " (background)"
+            } else {
+                ""
+            };
+            format!("- {mark} `{}`{bg}", cmd.replace('`', "'"))
+        })
+        .collect();
+    if !commands.is_empty() {
+        let skipped = commands.len().saturating_sub(MAX_COMMANDS);
+        out.push_str("### Commands run (✓ succeeded, ✗ failed)\n");
+        if skipped > 0 {
+            out.push_str(&format!("[{skipped} earlier command(s) not listed]\n"));
+        }
+        for c in &commands[skipped..] {
+            out.push_str(c);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    if !todos.is_empty() {
+        out.push_str("### Task list\n");
+        for t in todos {
+            let mark = match t.status.as_str() {
+                "completed" => "[x]",
+                "in_progress" => "[~]",
+                _ => "[ ]",
+            };
+            out.push_str(&format!("- {mark} {}\n", t.content));
+        }
+        out.push('\n');
+    }
+
+    if !running.is_empty() {
+        out.push_str("### Background tasks still running\n");
+        for r in running {
+            out.push_str(&format!("- {r}\n"));
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+/// Read a text file in the Read tool's format (`N\tline`).
+fn numbered(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    Some(
+        text.lines()
+            .enumerate()
+            .map(|(i, l)| {
+                let l: String = l.chars().take(2000).collect();
+                format!("{}\t{l}\n", i + 1)
+            })
+            .collect(),
+    )
+}
+
+/// Current contents of files edited before `at` that the kept part doesn't
+/// touch again, newest first, within the given sizes (in characters).
+pub fn restore_files(
+    messages: &[ChatMessage],
+    at: usize,
+    results: &HashMap<String, ToolOutput>,
+    project: &Path,
+    per_file: usize,
+    budget: usize,
+) -> Vec<RestoredFile> {
+    let at = at.min(messages.len());
+    let touched_later: Vec<String> = calls(&messages[at..])
+        .into_iter()
+        .filter_map(|(_, _, a)| a.get("file_path").and_then(Value::as_str).map(String::from))
+        .collect();
+    let mut edited: Vec<String> = Vec::new();
+    for (id, name, args) in calls(&messages[..at]).into_iter().rev() {
+        if !matches!(name, "Write" | "Edit") || ok(results, id) != Some(true) {
+            continue;
+        }
+        if let Some(p) = args.get("file_path").and_then(Value::as_str)
+            && !edited.iter().any(|e| e == p)
+            && !touched_later.iter().any(|t| t == p)
+        {
+            edited.push(p.to_string());
+        }
+    }
+    let ctx = ToolContext::new(project.to_path_buf());
+    let mut left = budget;
+    let mut out = Vec::new();
+    for p in edited {
+        if out.len() >= MAX_RESTORED {
+            break;
+        }
+        let Some(content) = numbered(&ctx.resolve(&p)) else {
+            continue;
+        };
+        if content.is_empty() || content.len() > per_file || content.len() > left {
+            continue;
+        }
+        left -= content.len();
+        out.push(RestoredFile { path: p, content });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llama::client::{FunctionCall, ToolCall};
+
+    fn call(id: &str, name: &str, args: Value) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            tool_calls: Some(vec![ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: args.to_string(),
+                },
+            }]),
+            ..Default::default()
+        }
+    }
+
+    fn history() -> (Vec<ChatMessage>, HashMap<String, ToolOutput>) {
+        let mut notice = ChatMessage::user("<task-notification>done</task-notification>");
+        notice.kind = Some("task:1".into());
+        let m = vec![
+            ChatMessage::user("Build a parser. Never add dependencies."),
+            call(
+                "w1",
+                "Write",
+                serde_json::json!({"file_path":"src/p.rs","content":"x"}),
+            ),
+            ChatMessage::tool("w1", "ok"),
+            call("e1", "Edit", serde_json::json!({"file_path":"src/p.rs"})),
+            ChatMessage::tool("e1", "ok"),
+            call("e2", "Edit", serde_json::json!({"file_path":"src/q.rs"})),
+            ChatMessage::tool("e2", "old_string not found"),
+            call(
+                "b1",
+                "Bash",
+                serde_json::json!({"command":"cargo   test\n --quiet"}),
+            ),
+            ChatMessage::tool("b1", "1 failed"),
+            call(
+                "b2",
+                "Bash",
+                serde_json::json!({"command":"git commit -m wip"}),
+            ),
+            ChatMessage::tool("b2", "ok"),
+            notice,
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some("Parser written; one test fails.".into()),
+                ..Default::default()
+            },
+            ChatMessage::user("Now also handle comments."),
+        ];
+        let mut r = HashMap::new();
+        r.insert("w1".into(), ToolOutput::ok("ok"));
+        r.insert("e1".into(), ToolOutput::ok("ok"));
+        r.insert("e2".into(), ToolOutput::err("old_string not found"));
+        r.insert("b1".into(), ToolOutput::err("1 failed"));
+        r.insert("b2".into(), ToolOutput::ok("ok"));
+        (m, r)
+    }
+
+    #[test]
+    fn records_users_files_and_commands() {
+        let (m, r) = history();
+        let todos = vec![
+            Todo {
+                content: "Write parser".into(),
+                status: "completed".into(),
+            },
+            Todo {
+                content: "Comments".into(),
+                status: "in_progress".into(),
+            },
+        ];
+        let l = build(&m, &r, &todos, &["task 3: npm run dev".into()], 10_000);
+        assert!(l.contains("> Build a parser. Never add dependencies."));
+        assert!(l.contains("> Now also handle comments."));
+        assert!(l.contains("instructions in them still apply"));
+        assert!(
+            !l.contains("task-notification"),
+            "app notices are not user messages"
+        );
+        assert!(
+            l.contains("Never add dependencies.\n\nYour reply: Parser written; one test fails."),
+            "{l}"
+        );
+        assert!(l.contains("`src/p.rs`: written, edited once"));
+        assert!(!l.contains("src/q.rs"), "failed edits don't count");
+        assert!(l.contains("✗ `cargo test --quiet`"));
+        assert!(l.contains("✓ `git commit -m wip`"));
+        assert!(l.contains("[x] Write parser") && l.contains("[~] Comments"));
+        assert!(l.contains("npm run dev"));
+    }
+
+    #[test]
+    fn user_messages_fit_the_budget_keeping_first_and_latest() {
+        let mut m = vec![ChatMessage::user("FIRST task")];
+        for i in 0..20 {
+            m.push(ChatMessage::user(format!(
+                "message {i} {}",
+                "z".repeat(300)
+            )));
+        }
+        let l = build(&m, &HashMap::new(), &[], &[], 1000);
+        assert!(l.contains("FIRST task") && l.contains("message 19"));
+        assert!(!l.contains("message 5 "));
+        assert!(l.contains("omitted"));
+        // Very long messages keep their start and end.
+        let long = format!("START {} END", "y".repeat(5000));
+        let l = build(
+            &[ChatMessage::user(long)],
+            &HashMap::new(),
+            &[],
+            &[],
+            10_000,
+        );
+        assert!(l.contains("START") && l.contains("END") && l.len() < 2000);
+    }
+
+    #[test]
+    fn restores_recently_edited_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/p.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join("big.txt"), "b\n".repeat(5000)).unwrap();
+        let (mut m, mut r) = history();
+        m.push(call(
+            "w2",
+            "Write",
+            serde_json::json!({"file_path":"big.txt"}),
+        ));
+        m.push(ChatMessage::tool("w2", "ok"));
+        r.insert("w2".into(), ToolOutput::ok("ok"));
+        let at = m.len();
+        let files = restore_files(&m, at, &r, dir.path(), 5000, 20_000);
+        assert_eq!(files.len(), 1, "big file skipped, failed edit skipped");
+        assert_eq!(files[0].path, "src/p.rs");
+        assert_eq!(files[0].content, "1\tfn main() {}\n");
+        // Touched again in the kept part: not restored.
+        m.push(call(
+            "r9",
+            "Read",
+            serde_json::json!({"file_path":"src/p.rs"}),
+        ));
+        assert!(restore_files(&m, at, &r, dir.path(), 5000, 20_000).is_empty());
+    }
+}

@@ -477,7 +477,16 @@ fn ContextRing() -> Element {
     };
     let title = format!("Context: {used} / {n_ctx} tokens ({:.0}%)", frac * 100.0);
     let core = use_core();
-    let compactions = app.session.read().compactions.len();
+    let (compactions, freed, info) = {
+        let s = app.session.read();
+        (
+            s.compactions.len(),
+            s.compactions
+                .last()
+                .map(|c| c.tokens_before.saturating_sub(c.tokens_after)),
+            s.context.clone(),
+        )
+    };
     let k = |n: u64| {
         if n >= 1000 {
             format!("{:.1}k", n as f64 / 1000.0)
@@ -486,7 +495,39 @@ fn ContextRing() -> Element {
         }
     };
     let label = format!("{} of {} tokens ({:.0}%)", k(used), k(n_ctx), frac * 100.0);
-    let auto_at = k((n_ctx as f64 * crate::agent::compact::COMPACT_AT) as u64);
+    let auto_at = k((n_ctx as f64 * crate::agent::compact::compact_at()) as u64);
+    let rows: Vec<(&str, String)> = info
+        .as_ref()
+        .map(|i| {
+            [
+                ("System and tools", i.system),
+                ("Summary and notes", i.memory),
+                ("Conversation", i.conversation),
+                ("Tool outputs", i.tool_outputs),
+            ]
+            .into_iter()
+            .filter(|(_, v)| *v > 0)
+            .map(|(l, v)| (l, format!("~{}", k(v))))
+            .collect()
+        })
+        .unwrap_or_default();
+    let saving = info.as_ref().and_then(|i| {
+        if i.cleared {
+            Some("Old tool output cleared to save space")
+        } else if i.trimmed {
+            Some("Old tool output shortened to save space")
+        } else {
+            None
+        }
+    });
+    let compacted_note = match (compactions, freed) {
+        (0, _) => None,
+        (n, Some(f)) if f > 0 => Some(format!(
+            "Compacted {n} time(s) this session · last freed ~{}",
+            k(f)
+        )),
+        (n, _) => Some(format!("Compacted {n} time(s) this session")),
+    };
     rsx! {
         Popover { id: "ctx-menu", placement: "above-right",
             trigger: rsx! {
@@ -500,13 +541,26 @@ fn ContextRing() -> Element {
             },
             MenuHeading { label: "Context" }
             div { class: "menu-note", "{label}" }
+            if !rows.is_empty() {
+                div { class: "ctx-rows",
+                    for (label, value) in rows.into_iter() {
+                        div { key: "{label}", class: "ctx-row",
+                            span { class: "muted", "{label}" }
+                            span { class: "ctx-val", "{value}" }
+                        }
+                    }
+                }
+            }
+            if let Some(n) = saving {
+                div { class: "menu-note muted ctx-saving", "{n}" }
+            }
             div { class: "menu-note muted", "Compacts automatically at {auto_at} tokens" }
-            if compactions > 0 {
-                div { class: "menu-note muted", "Compacted {compactions} time(s) this session" }
+            if let Some(n) = compacted_note {
+                div { class: "menu-note muted", "{n}" }
             }
             MenuSeparator {}
             MenuItem { label: "Compact now", hint: "/compact",
-                onclick: move |_| actions::compact_now(app, core.clone()) }
+                onclick: move |_| actions::compact_now(app, core.clone(), None) }
         }
     }
 }

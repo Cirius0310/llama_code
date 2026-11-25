@@ -168,7 +168,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model_path: None,
-            ctx_size: 32768,
+            ctx_size: 65536,
             n_gpu_layers: -1,
             extra_args: String::new(),
             permission_mode: PermissionMode::Ask,
@@ -267,19 +267,19 @@ mod tests {
         };
         // Unconfigured model: recommended sampling, global server settings.
         assert_eq!(c.model_settings().sampling.top_k, Some(0));
-        assert_eq!(c.effective_ctx(), 32768);
+        assert_eq!(c.effective_ctx(), 65536);
         let m = c.model_settings_mut().unwrap();
-        m.ctx_size = Some(65536);
+        m.ctx_size = Some(131072);
         m.extra_args = Some("-ub 128".into());
         m.effort = Some("low".into());
-        assert_eq!(c.effective_ctx(), 65536);
+        assert_eq!(c.effective_ctx(), 131072);
         assert_eq!(c.effective_extra_args(), "-ub 128");
         // Round-trips through TOML.
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back, c);
         // Another model keeps the global values.
         c.model_path = Some(PathBuf::from("/m/other.gguf"));
-        assert_eq!(c.effective_ctx(), 32768);
+        assert_eq!(c.effective_ctx(), 65536);
         assert_eq!(c.model_settings().sampling, Sampling::default());
     }
 }

@@ -7,7 +7,12 @@ with an NVIDIA GPU.
 
 ## Map
 
-- `src/agent/`: agent loop (`run`), system prompt, permissions, context compaction (`compact.rs`).
+- `src/agent/`: agent loop (`run`), system prompt, permissions, context compaction
+  (`compact.rs`: tool-aware trimming, clearing old tool outputs, model summary; thresholds come
+  from untrimmed estimates so the prompt prefix stays stable for llama-server's cache),
+  `ledger.rs` (state the app records itself at compaction: user messages + final replies,
+  files changed, commands, todos), `history.rs` (History tool over the full conversation,
+  run inside the agent loop).
 - `src/tools/`: tools the model gets (`definitions()` in `mod.rs`): `fs.rs` (Read/Write/Edit/LS),
   `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`).
@@ -52,10 +57,11 @@ reinstall the release build so the KDE menu launcher runs the new version.
   and failing waits save `<test>-fail-*.png`. Read them to check the layout, not only the asserts.
 - Tests that need a model use `LLAMA_CODE_TEST_MODEL`, else Qwen3.5-9B Q8 (the user's default;
   thinking + vision), else the configured model. Prompts in tests should be explicit enough
-  for a 9B model to follow reliably.
+  for a 9B model to follow reliably. Compaction tests (`Opts { coding_model: true }`) use
+  `LLAMA_CODE_COMPACT_TEST_MODEL`, else the user's configured coding model (Qwen3.6-35B-A3B).
 - Add or update a GUI test for every user-visible change; add unit tests for pure logic.
 - Dev aids: `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
-  `LLAMA_CODE_EXPAND_TOOLS=1`; data/config/sessions dirs can be overridden with
+  `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier); data/config/sessions dirs can be overridden with
   `LLAMA_CODE_DATA_DIR`, `LLAMA_CODE_CONFIG_DIR`, `LLAMA_CODE_SESSIONS_DIR`.
 
 ## Dioxus / webview gotchas

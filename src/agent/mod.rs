@@ -1,6 +1,8 @@
 //! The agent loop: stream a completion, run requested tools, feed results back.
 
 pub mod compact;
+pub mod history;
+pub mod ledger;
 pub mod permissions;
 pub mod title;
 
@@ -14,7 +16,7 @@ use tokio::sync::oneshot;
 
 use crate::llama::client::{self, ChatMessage, ChatRequest, StreamEvent, Usage};
 use crate::tools::{self, Todo, ToolContext, ToolOutput};
-use compact::{COMPACT_AT, Compaction, TRIM_AT};
+use compact::{Compaction, View, compact_at, tokens_at, trim_at};
 use permissions::{Decision, PermissionMode, decide, rule_key};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +55,10 @@ pub enum AgentEvent {
     /// The context is being summarized.
     Compacting,
     Compacted(Compaction),
+    /// Old tool outputs before this message index were cleared from the context.
+    Cleared(usize),
+    /// What the next request is made of (estimated), for the context menu.
+    Context(compact::ContextInfo),
     Error(String),
     Finished(RunResult),
 }
@@ -63,6 +69,8 @@ pub struct RunResult {
     pub tool_results: HashMap<String, ToolOutput>,
     pub always_allow: HashSet<String>,
     pub compactions: Vec<Compaction>,
+    pub clear_before: usize,
+    pub token_ratio: Option<f64>,
     pub cancelled: bool,
 }
 
@@ -85,8 +93,10 @@ pub struct AgentRun {
     pub n_ctx: u64,
     /// Earlier compactions (the last one defines what is sent to the model).
     pub compactions: Vec<Compaction>,
-    /// Tokens used by the previous request (prompt + completion), if known.
-    pub last_tokens: u64,
+    /// Tool outputs before this message index are cleared from the context.
+    pub clear_before: usize,
+    /// Tokens per character measured on an earlier request, if any.
+    pub token_ratio: Option<f64>,
     /// The server has a vision projector loaded (images can be sent).
     pub vision: bool,
 }
@@ -126,44 +136,145 @@ pub fn effort_kwargs(effort: Option<&str>) -> Option<Value> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Everything a compaction needs.
+pub struct CompactJob<'a> {
+    pub base_url: &'a str,
+    pub system_prompt: &'a str,
+    pub messages: &'a [ChatMessage],
+    pub tool_results: &'a HashMap<String, ToolOutput>,
+    /// The compaction in effect (the new one builds on it).
+    pub previous: Option<&'a Compaction>,
+    pub clear_before: usize,
+    pub n_ctx: u64,
+    /// Tokens per character.
+    pub ratio: f64,
+    pub tokens_before: u64,
+    pub manual: bool,
+    /// Compact even if it frees little (the server said the context overflowed).
+    pub force: bool,
+    pub focus: Option<&'a str>,
+    pub summary_effort: Option<&'a str>,
+    pub todos: &'a [Todo],
+    /// Owner of the session's shell tasks (to list the running ones).
+    pub owner: &'a str,
+    pub project: &'a Path,
+}
+
+/// Characters of the tool definitions sent with every request.
+pub fn tool_overhead() -> usize {
+    serde_json::to_string(&tools::definitions()).map_or(0, |s| s.len())
+}
+
+/// Summarize everything before a new split point. `Ok(None)` if nothing can be dropped.
+///
+/// The split keeps about a quarter of the window verbatim, less when that would
+/// leave the context above [`compact::after_target`]. The summary comes with a
+/// ledger the app builds from the full history and with the current contents of
+/// recently edited files, as far as they fit.
 pub async fn compact_messages(
-    base_url: &str,
-    messages: &[ChatMessage],
-    previous: Option<&Compaction>,
-    system_prompt: &str,
-    n_ctx: u64,
-    tokens_before: u64,
-    manual: bool,
-    summary_effort: Option<&str>,
+    job: CompactJob<'_>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<Option<Compaction>> {
-    let start = previous.map(|c| c.at).unwrap_or(0);
-    // Keep roughly a quarter of the window verbatim.
-    let keep_chars = (n_ctx as f64 * 0.25 * compact::CHARS_PER_TOKEN) as usize;
-    let Some(at) = compact::split_point(messages, start, keep_chars) else {
+    let start = job.previous.map_or(0, |c| c.at);
+    let n = job.n_ctx as f64;
+    let overhead = tool_overhead();
+    let running: Vec<String> = tools::tasks::registry()
+        .list(job.owner)
+        .into_iter()
+        .filter(|t| t.status == tools::tasks::TaskStatus::Running)
+        .map(|t| format!("{}: `{}`", t.id, t.command))
+        .collect();
+    let user_budget = (n * 0.08 / job.ratio) as usize;
+    let size = |c: &Compaction| {
+        let view = View {
+            compaction: Some(c),
+            clear_before: job.clear_before,
+            trim: false,
+        };
+        tokens_at(
+            compact::request_chars(
+                &compact::request_messages(job.system_prompt, job.messages, &view),
+                overhead,
+            ),
+            job.ratio,
+        )
+    };
+    let mut plan: Option<Compaction> = None;
+    for keep in [0.25, 0.15, 0.08] {
+        let keep_chars = (n * keep / job.ratio) as usize;
+        let Some(at) = compact::split_point(job.messages, start, keep_chars) else {
+            break;
+        };
+        if plan.as_ref().is_some_and(|p| p.at == at) {
+            continue;
+        }
+        let c = Compaction {
+            at,
+            summary: compact::reserve_summary(),
+            tokens_before: job.tokens_before,
+            tokens_after: 0,
+            manual: job.manual,
+            ledger: ledger::build(
+                &job.messages[..at],
+                job.tool_results,
+                job.todos,
+                &running,
+                user_budget,
+            ),
+            restored: Vec::new(),
+            focus: job.focus.map(str::to_string),
+        };
+        let fits = size(&c) as f64 <= compact::after_target() * n;
+        plan = Some(c);
+        if fits {
+            break;
+        }
+    }
+    let Some(mut c) = plan else {
         return Ok(None);
     };
-    let summary = compact::summarize(
-        base_url,
-        &messages[start..at],
-        previous.map(|c| c.summary.as_str()),
-        n_ctx,
-        effort_kwargs(summary_effort),
+    if !job.manual && !job.force {
+        // Not worth a model call if it frees little, e.g. when the latest step
+        // alone is what fills the context (trimming handles that).
+        let current = tokens_at(
+            compact::request_chars(
+                &compact::request_messages(
+                    job.system_prompt,
+                    job.messages,
+                    &View {
+                        compaction: job.previous,
+                        clear_before: job.clear_before,
+                        trim: false,
+                    },
+                ),
+                overhead,
+            ),
+            job.ratio,
+        );
+        if size(&c) as f64 > current as f64 - 0.05 * n {
+            return Ok(None);
+        }
+    }
+    let room = (compact::after_target() * n - size(&c) as f64).max(0.0);
+    c.restored = ledger::restore_files(
+        job.messages,
+        c.at,
+        job.tool_results,
+        job.project,
+        (n * 0.06 / job.ratio) as usize,
+        (room / job.ratio) as usize,
+    );
+    c.summary = compact::summarize(
+        job.base_url,
+        &job.messages[start..c.at],
+        job.previous.map(|p| p.summary.as_str()),
+        job.n_ctx,
+        job.focus,
+        effort_kwargs(job.summary_effort),
         cancel,
     )
     .await?;
-    let mut c = Compaction {
-        at,
-        summary,
-        tokens_before,
-        tokens_after: 0,
-        manual,
-    };
-    let sys = compact::system_with_summary(system_prompt, Some(&c));
-    c.tokens_after = compact::estimate_tokens(
-        sys.len() + c.summary.len() + compact::messages_chars(&messages[at..]),
-    );
+    c.tokens_after = size(&c);
     Ok(Some(c))
 }
 
@@ -219,51 +330,94 @@ pub fn pending_notices(owner: &str) -> Vec<ChatMessage> {
         .collect()
 }
 
+/// Estimated tokens of the next request before trimming. Trimming is decided on
+/// this size, which doesn't shrink when trimming does, so it doesn't flip on and
+/// off (each flip would make llama-server reprocess the prompt from that point).
+fn untrimmed_estimate(run: &AgentRun, overhead: usize, ratio: f64) -> u64 {
+    let view = View {
+        compaction: run.compactions.last(),
+        clear_before: run.clear_before,
+        trim: false,
+    };
+    tokens_at(
+        compact::request_chars(
+            &compact::request_messages(&run.system_prompt, &run.messages, &view),
+            overhead,
+        ),
+        ratio,
+    )
+}
+
+/// Clear old tool outputs (keeping the newest few). With `must_fit`, only if
+/// that brings the request under the trimming threshold.
+fn try_clear(run: &mut AgentRun, overhead: usize, ratio: f64, n_ctx: f64, must_fit: bool) -> bool {
+    let view = View {
+        compaction: run.compactions.last(),
+        clear_before: run.clear_before,
+        trim: false,
+    };
+    let Some(at) = compact::next_clear_point(&run.messages, &view) else {
+        return false;
+    };
+    let cleared = View {
+        clear_before: at,
+        ..view
+    };
+    let est = tokens_at(
+        compact::request_chars(
+            &compact::request_messages(&run.system_prompt, &run.messages, &cleared),
+            overhead,
+        ),
+        ratio,
+    );
+    if must_fit && est as f64 > trim_at() * n_ctx {
+        return false;
+    }
+    run.clear_before = at;
+    true
+}
+
 pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let cancel = run.ctx.cancel.clone();
     let tool_defs = tools::definitions();
+    let overhead = serde_json::to_string(&tool_defs).map_or(0, |s| s.len());
+    let mut ratio = run.token_ratio.unwrap_or_else(compact::default_ratio);
     let mut cancelled = false;
     let n_ctx = run.n_ctx.max(2048) as f64;
-    // Estimated size of the next request, in tokens.
-    let mut est = run.last_tokens.max(compact::estimate_tokens(
-        run.system_prompt.len()
-            + compact::messages_chars(
-                &run.messages[run
-                    .compactions
-                    .last()
-                    .map_or(0, |c| c.at)
-                    .min(run.messages.len())..],
-            ),
-    ));
     let mut overflow_retried = false;
+    // The "context is full" warning is shown once per run.
+    let mut warned_full = false;
 
     'outer: for iteration in 0..run.max_iterations {
         // Background commands that ended since the last request.
         for m in pending_notices(&run.ctx.owner) {
-            est += compact::estimate_tokens(compact::messages_chars(std::slice::from_ref(&m)));
             run.messages.push(m.clone());
             let _ = events.send(AgentEvent::TaskNotice(m));
         }
-        if est as f64 > COMPACT_AT * n_ctx {
-            compact_in_run(&mut run, &events, &mut est, &cancel).await;
-            if cancel.is_cancelled() {
-                cancelled = true;
-                break;
+        let mut est = untrimmed_estimate(&run, overhead, ratio);
+        if est as f64 > compact_at() * n_ctx {
+            // Cheapest first: drop old tool outputs if that is enough.
+            if try_clear(&mut run, overhead, ratio, n_ctx, true) {
+                let _ = events.send(AgentEvent::Cleared(run.clear_before));
+            } else {
+                shrink(&mut run, &events, est, overhead, ratio, n_ctx, &mut warned_full, false, &cancel).await;
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
             }
+            est = untrimmed_estimate(&run, overhead, ratio);
         }
-        let current = run.compactions.last();
-        let start = current.map_or(0, |c| c.at);
-        let trim = est as f64 > TRIM_AT * n_ctx;
-        let mut all = vec![ChatMessage::system(compact::system_with_summary(
-            &run.system_prompt,
-            current,
-        ))];
-        all.extend(compact::build_context(
-            &run.messages,
-            start,
-            trim,
-            current.map(|c| c.summary.as_str()),
-        ));
+        let view = View {
+            compaction: run.compactions.last(),
+            clear_before: run.clear_before,
+            trim: est as f64 > trim_at() * n_ctx,
+        };
+        let all = compact::request_messages(&run.system_prompt, &run.messages, &view);
+        let sent_chars = compact::request_chars(&all, overhead);
+        let _ = events.send(AgentEvent::Context(compact::context_info(
+            &all, overhead, ratio, &view,
+        )));
 
         let ev = events.clone();
         let result = client::stream_chat(
@@ -292,10 +446,11 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                     && !overflow_retried
                     && compact::is_context_error(&e.to_string()) =>
             {
-                // The estimate was off; compact now and retry this step once.
+                // The estimate was off: this request filled the window. Correct
+                // the ratio, compact now and retry this step once.
                 overflow_retried = true;
-                est = (n_ctx as u64).max(est);
-                compact_in_run(&mut run, &events, &mut est, &cancel).await;
+                ratio = ratio.max(n_ctx / sent_chars.max(1) as f64).min(0.65);
+                shrink(&mut run, &events, n_ctx as u64, overhead, ratio, n_ctx, &mut warned_full, true, &cancel).await;
                 continue;
             }
             Err(e) => {
@@ -308,14 +463,11 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             }
         };
         overflow_retried = false;
-        match usage {
-            Some(u) => {
-                est = u.prompt_tokens + u.completion_tokens;
-                let _ = events.send(AgentEvent::Usage(u));
+        if let Some(u) = usage {
+            if let Some(r) = compact::calibrate(u.prompt_tokens, sent_chars) {
+                ratio = r;
             }
-            None => {
-                est += compact::estimate_tokens(compact::messages_chars(std::slice::from_ref(&msg)))
-            }
+            let _ = events.send(AgentEvent::Usage(u));
         }
         let calls = msg.tool_calls.clone().unwrap_or_default();
         run.messages.push(msg.clone());
@@ -357,7 +509,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                     let _ = events.send(AgentEvent::ToolStart {
                         id: call.id.clone(),
                     });
-                    tools::execute(name, &call.function.arguments, &run.ctx).await
+                    execute(&run, name, &call.function.arguments, &args).await
                 }
                 Decision::Ask => {
                     let (tx, rx) = oneshot::channel();
@@ -402,7 +554,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                             let _ = events.send(AgentEvent::ToolStart {
                                 id: call.id.clone(),
                             });
-                            tools::execute(name, &call.function.arguments, &run.ctx).await
+                            execute(&run, name, &call.function.arguments, &args).await
                         }
                     }
                 }
@@ -417,7 +569,6 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             }
             let mut m = ChatMessage::tool(&call.id, &output.content);
             m.images = std::mem::take(&mut output.images);
-            est += compact::estimate_tokens(compact::messages_chars(std::slice::from_ref(&m)));
             run.messages.push(m.clone());
             run.tool_results.insert(call.id.clone(), output.clone());
             let _ = events.send(AgentEvent::ToolResult {
@@ -440,41 +591,73 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
         tool_results: run.tool_results,
         always_allow: run.always_allow,
         compactions: run.compactions,
+        clear_before: run.clear_before,
+        token_ratio: Some(ratio),
         cancelled: cancelled || cancel.is_cancelled(),
     }));
 }
 
-/// Compact during a run, reporting progress through `events`.
-async fn compact_in_run(
+/// Run a tool. History reads the conversation, which the agent loop owns.
+async fn execute(run: &AgentRun, name: &str, raw_args: &str, args: &Value) -> ToolOutput {
+    if name == "History" {
+        return history::run(&run.messages, args);
+    }
+    tools::execute(name, raw_args, &run.ctx).await
+}
+
+/// Summarize older turns during a run, reporting progress through `events`. If
+/// nothing older can be summarized, old tool outputs are cleared as a last resort.
+#[allow(clippy::too_many_arguments)]
+async fn shrink(
     run: &mut AgentRun,
     events: &UnboundedSender<AgentEvent>,
-    est: &mut u64,
+    tokens_before: u64,
+    overhead: usize,
+    ratio: f64,
+    n_ctx: f64,
+    warned: &mut bool,
+    force: bool,
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     let _ = events.send(AgentEvent::Compacting);
+    let todos = run.ctx.todos.lock().unwrap().clone();
     let res = compact_messages(
-        &run.base_url,
-        &run.messages,
-        run.compactions.last(),
-        &run.system_prompt,
-        run.n_ctx,
-        *est,
-        false,
-        run.summary_effort.as_deref(),
+        CompactJob {
+            base_url: &run.base_url,
+            system_prompt: &run.system_prompt,
+            messages: &run.messages,
+            tool_results: &run.tool_results,
+            previous: run.compactions.last(),
+            clear_before: run.clear_before,
+            n_ctx: run.n_ctx,
+            ratio,
+            tokens_before,
+            manual: false,
+            force,
+            focus: None,
+            summary_effort: run.summary_effort.as_deref(),
+            todos: &todos,
+            owner: &run.ctx.owner,
+            project: &run.ctx.project,
+        },
         cancel,
     )
     .await;
     match res {
         Ok(Some(c)) => {
-            *est = c.tokens_after;
             run.compactions.push(c.clone());
             let _ = events.send(AgentEvent::Compacted(c));
         }
         Ok(None) => {
-            // Nothing older to drop; trimming old tool output is all we can do.
-            let _ = events.send(AgentEvent::Error(
-                "The context is nearly full and there is nothing older to summarize. Consider starting a new session.".into(),
-            ));
+            if try_clear(run, overhead, ratio, n_ctx, false) {
+                let _ = events.send(AgentEvent::Cleared(run.clear_before));
+            } else if tokens_before as f64 > 0.95 * n_ctx && !*warned {
+                // Only worth a word when the next request may really not fit.
+                *warned = true;
+                let _ = events.send(AgentEvent::Error(
+                    "The context is nearly full and there is nothing older to summarize. Consider starting a new session.".into(),
+                ));
+            }
         }
         Err(e) if !cancel.is_cancelled() => {
             let _ = events.send(AgentEvent::Error(format!(
@@ -493,6 +676,8 @@ mod tests {
 
     enum Reply {
         Text(&'static str, u64),
+        /// A tool call: name and JSON arguments.
+        Call(&'static str, &'static str),
         Error(&'static str),
     }
 
@@ -545,6 +730,13 @@ mod tests {
                                 body.len()
                             )
                         }
+                        Reply::Call(name, args) => {
+                            let c1 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-h","type":"function","function":{"name":name,"arguments":args}}]}}]});
+                            let c2 = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"
+                            )
+                        }
                         Reply::Text(text, prompt_tokens) => {
                             let c1 = json!({"choices":[{"delta":{"content": text}}]});
                             let c2 = json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
@@ -586,7 +778,8 @@ mod tests {
             ctx: ToolContext::new(dir.path().to_path_buf()),
             n_ctx,
             compactions: Vec::new(),
-            last_tokens: 0,
+            clear_before: 0,
+            token_ratio: None,
             vision: false,
         };
         (run, dir)
@@ -601,6 +794,7 @@ mod tests {
                 AgentEvent::Error(e) => notes.push(format!("error: {e}")),
                 AgentEvent::Compacting => notes.push("compacting".into()),
                 AgentEvent::Compacted(_) => notes.push("compacted".into()),
+                AgentEvent::Cleared(_) => notes.push("cleared".into()),
                 AgentEvent::Finished(r) => return (r, notes),
                 _ => {}
             }
@@ -629,7 +823,7 @@ mod tests {
         let (url, seen) = mock_server(|req, _| {
             if is_summary_request(req) {
                 Reply::Text(
-                    "## Goal\nRefactor the parser (task one) and then add tests. SUMMARY-MARKER",
+                    "## Goal\nRefactor the parser (task one) and then add tests. SUMMARY-MARKER\n## Key facts\nNone.\n## Current state\nParser done.\n## Next steps\nAdd tests.",
                     900,
                 )
             } else {
@@ -653,7 +847,19 @@ mod tests {
             next.contains("SUMMARY-MARKER"),
             "summary is in the system prompt"
         );
-        assert!(!next.contains("OLD-DETAIL"), "old turns are no longer sent");
+        assert!(
+            !next.contains(&"p".repeat(1000)),
+            "old turns are no longer sent in full"
+        );
+        assert!(
+            next.contains("Your reply: OLD-DETAIL"),
+            "the ledger keeps the start of the old reply"
+        );
+        assert!(
+            next.contains("<recorded-state>") && next.contains("> task one: refactor the parser"),
+            "the app's ledger quotes earlier user messages"
+        );
+        assert!(next.contains("History tool"));
         assert!(next.contains("task two"), "latest turn kept verbatim");
         assert_eq!(res.compactions.len(), 1);
         assert_eq!(res.compactions[0].at, 2);
@@ -683,7 +889,10 @@ mod tests {
     async fn retries_after_context_overflow_error() {
         let (url, seen) = mock_server(|req, idx| {
             if is_summary_request(req) {
-                Reply::Text("## Goal\nEarlier work summarized here. SUMMARY-MARKER", 300)
+                Reply::Text(
+                    "## Goal\nEarlier work summarized here. SUMMARY-MARKER\n## Current state\nx\n## Next steps\ny",
+                    300,
+                )
             } else if idx == 0 {
                 Reply::Error("the request exceeds the available context size, try increasing it")
             } else {
@@ -735,8 +944,9 @@ mod tests {
                 format!("OUT{i} {}", "q".repeat(3000)),
             ));
         }
-        // ~24.5k chars ≈ 7.7k tokens: above 60% but below 80% of 11k.
-        let (run, _d) = agent(url, history, 11_000);
+        // About 70% full: above the trimming threshold, below compaction.
+        let n_ctx = (estimate_of(&history) as f64 / 0.7) as u64;
+        let (run, _d) = agent(url, history, n_ctx);
         let (_res, notes) = run_collect(run).await;
         assert!(notes.is_empty(), "no compaction expected: {notes:?}");
         let reqs = seen.lock().unwrap().clone();
@@ -748,7 +958,107 @@ mod tests {
             .map(|m| m["content"].as_str().unwrap())
             .collect();
         assert_eq!(tools.len(), 8);
-        assert!(tools[0].contains("shortened") && tools[1].contains("shortened"));
-        assert!(!tools[7].contains("shortened") && tools[7].len() > 3000);
+        assert!(tools[0].contains("cleared from context") && tools[1].contains("History(message="));
+        assert!(!tools[7].contains("History(") && tools[7].len() > 3000);
+    }
+
+    /// Estimated tokens of the first request for `history`, as the agent sees it.
+    fn estimate_of(history: &[ChatMessage]) -> u64 {
+        tokens_at(
+            compact::request_chars(
+                &compact::request_messages("SYSTEM", history, &View::default()),
+                tool_overhead(),
+            ),
+            compact::default_ratio(),
+        )
+    }
+
+    fn bash_history(n: usize) -> Vec<ChatMessage> {
+        let mut history = vec![ChatMessage::user("build everything")];
+        for i in 0..n {
+            history.push(ChatMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![crate::llama::client::ToolCall {
+                    id: format!("c{i}"),
+                    kind: "function".into(),
+                    function: crate::llama::client::FunctionCall {
+                        name: "Bash".into(),
+                        arguments: format!(r#"{{"command":"make step{i}"}}"#),
+                    },
+                }]),
+                ..Default::default()
+            });
+            history.push(ChatMessage::tool(
+                format!("c{i}"),
+                format!("STEP{i}-OUTPUT {}", "q".repeat(3000)),
+            ));
+        }
+        history
+    }
+
+    #[tokio::test]
+    async fn clears_old_tool_output_instead_of_summarizing_when_enough() {
+        let (url, seen) = mock_server(|_, _| Reply::Text("ok", 100)).await;
+        let history = bash_history(10);
+        // 85% full; keeping only the 3 newest outputs brings it well under 60%.
+        let n_ctx = (estimate_of(&history) as f64 / 0.85) as u64;
+        let (run, _d) = agent(url, history, n_ctx);
+        let (res, notes) = run_collect(run).await;
+        assert_eq!(notes, vec!["cleared"], "no model summary needed");
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert!(!is_summary_request(&reqs[0]));
+        let msgs = reqs[0]["messages"].as_array().unwrap();
+        let tools: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert!(tools[0].contains("make step0") && tools[0].contains("History(message=2)"));
+        assert!(tools[0].len() < 300);
+        assert!(tools[9].len() > 3000, "newest outputs kept");
+        assert_eq!(res.clear_before, 16, "sticky state returned to the app");
+        assert!(res.compactions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_tool_reads_the_full_conversation() {
+        let (url, seen) = mock_server(|_, idx| {
+            if idx == 0 {
+                Reply::Call("History", r#"{"query":"pelican"}"#)
+            } else {
+                Reply::Text("The code word was PELICAN-9.", 100)
+            }
+        })
+        .await;
+        let history = vec![
+            ChatMessage::user("Remember the code word PELICAN-9."),
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some("Noted.".into()),
+                ..Default::default()
+            },
+            ChatMessage::user("What was the code word? Look it up."),
+        ];
+        let (run, _d) = agent(url, history, 32_000);
+        let (res, _) = run_collect(run).await;
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        let msgs = reqs[1]["messages"].as_array().unwrap();
+        let result = msgs.iter().find(|m| m["role"] == "tool").unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            result.contains("message 0 (user): Remember the code word PELICAN-9."),
+            "{result}"
+        );
+        assert!(!res.tool_results["call-h"].is_error);
+    }
+
+    #[test]
+    fn history_is_a_read_only_tool() {
+        assert!(tools::is_read_only("History"));
+        assert!(tools::definitions().iter().any(|d| d["function"]["name"] == "History"));
     }
 }

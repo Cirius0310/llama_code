@@ -807,7 +807,22 @@ fn TaskList(todos: Vec<Todo>) -> Element {
 #[component]
 fn CompactedDivider(compaction: crate::agent::compact::Compaction, dark: bool) -> Element {
     let mut open = use_signal(|| false);
-    let html = to_html(&compaction.summary, dark);
+    let mut doc = String::new();
+    if let Some(f) = compaction.focus.as_deref() {
+        doc.push_str(&format!("*Focus: {f}*\n\n"));
+    }
+    doc.push_str(compaction.summary.trim());
+    if !compaction.ledger.trim().is_empty() {
+        doc.push_str("\n\n## Recorded state\n\n");
+        doc.push_str(compaction.ledger.trim());
+    }
+    if !compaction.restored.is_empty() {
+        doc.push_str("\n\n## Files restored\n\n");
+        for f in &compaction.restored {
+            doc.push_str(&format!("- `{}`\n", f.path));
+        }
+    }
+    let html = to_html(&doc, dark);
     let k = |n: u64| {
         if n >= 1000 {
             format!("{:.1}k", n as f64 / 1000.0)

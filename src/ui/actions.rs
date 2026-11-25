@@ -19,7 +19,7 @@ use crate::session::{Session, TitleKind};
 
 /// Slash commands understood by the composer.
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("/compact", "Summarize the conversation to free up context"),
+    ("/compact", "Summarize the conversation to free up context; add text to set a focus"),
     ("/clear", "Start a new session in this folder"),
 ];
 
@@ -38,6 +38,19 @@ pub fn match_command(text: &str) -> Option<&'static str> {
         .filter(|c| c.starts_with(t))
         .collect();
     (hits.len() == 1).then(|| hits[0])
+}
+
+/// Split "/compact focus text" into the command and its argument. Only
+/// `/compact` takes an argument.
+pub fn parse_command(text: &str) -> Option<(&'static str, String)> {
+    let t = text.trim();
+    let (head, rest) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+    let cmd = match_command(head)?;
+    let rest = rest.trim();
+    if !rest.is_empty() && cmd != "/compact" {
+        return None;
+    }
+    Some((cmd, rest.to_string()))
 }
 
 /// Why images can't be sent with the selected model, if they can't.
@@ -66,9 +79,9 @@ pub fn submit(app: AppState, core: Arc<Core>, draft: Draft) {
         return send_message(app, core, draft);
     }
     let text = draft.text.clone();
-    match match_command(&text) {
-        Some("/compact") => compact_now(app, core),
-        Some("/clear") => {
+    match parse_command(&text) {
+        Some(("/compact", focus)) => compact_now(app, core, Some(focus).filter(|f| !f.is_empty())),
+        Some(("/clear", _)) => {
             let p = app.session.read().project.clone();
             new_session(app, Some(p));
         }
@@ -166,9 +179,6 @@ fn start_run(app: AppState, core: Arc<Core>) {
         let session_id = snapshot.id.clone();
         let mut ctx = core.tool_context(&snapshot.id, &snapshot.project);
         ctx.cancel = cancel.clone();
-        let last_tokens = snapshot
-            .last_usage
-            .map_or(0, |u| u.prompt_tokens + u.completion_tokens);
         let cfg2 = cfg.clone();
         let (sampling, effort, summary_effort) =
             tokio::task::spawn_blocking(move || agent::model_run_settings(&cfg2))
@@ -180,7 +190,8 @@ fn start_run(app: AppState, core: Arc<Core>) {
             summary_effort,
             n_ctx: info.n_ctx.unwrap_or(cfg.effective_ctx() as u64),
             compactions: snapshot.compactions,
-            last_tokens,
+            clear_before: snapshot.clear_before,
+            token_ratio: snapshot.token_ratio,
             vision: info.vision,
             base_url: info.base_url,
             system_prompt: agent::system_prompt(&snapshot.project, &model_name),
@@ -205,6 +216,8 @@ fn start_run(app: AppState, core: Arc<Core>) {
                         s.tool_results = r.tool_results;
                         s.always_allow = r.always_allow;
                         s.compactions = r.compactions;
+                        s.clear_before = r.clear_before;
+                        s.token_ratio = r.token_ratio;
                         let _ = s.save();
                     }
                     *run.write() = RunState::default();
@@ -298,7 +311,22 @@ fn start_run(app: AppState, core: Arc<Core>) {
                     });
                     s.compactions.push(c);
                 }
-                AgentEvent::Error(e) => run.write().error = Some(e),
+                AgentEvent::Cleared(at) => {
+                    run.write().status = None;
+                    session.write().clear_before = at;
+                }
+                AgentEvent::Context(info) => {
+                    // A compaction that turned out not to be worth it ends here.
+                    if run.read().status.as_deref() == Some("Compacting conversation") {
+                        run.write().status = None;
+                    }
+                    session.write().context = Some(info);
+                }
+                AgentEvent::Error(e) => {
+                    let mut w = run.write();
+                    w.status = None;
+                    w.error = Some(e);
+                }
                 AgentEvent::Finished(r) => {
                     {
                         let mut s = session.write();
@@ -306,6 +334,8 @@ fn start_run(app: AppState, core: Arc<Core>) {
                         s.tool_results = r.tool_results;
                         s.always_allow = r.always_allow;
                         s.compactions = r.compactions;
+                        s.clear_before = r.clear_before;
+                        s.token_ratio = r.token_ratio;
                         let _ = s.save();
                     }
                     let mut w = run.write();
@@ -456,6 +486,8 @@ pub fn rewind(app: AppState, idx: usize) {
         }
         // A summary of messages that are still there stays valid.
         s.compactions.retain(|c| c.at <= idx);
+        s.clear_before = s.clear_before.min(idx);
+        s.context = None;
         s.last_usage = None;
         if s.messages.is_empty() {
             // Nothing left: empty sessions aren't kept on disk.
@@ -899,8 +931,8 @@ async fn start_server(
     }
 }
 
-/// Summarize the conversation now (the `/compact` command).
-pub fn compact_now(app: AppState, core: Arc<Core>) {
+/// Summarize the conversation now (the `/compact [focus]` command).
+pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
     if app.run.read().running {
         return;
     }
@@ -942,17 +974,31 @@ pub fn compact_now(app: AppState, core: Arc<Core>) {
                 .last_usage
                 .map_or(0, |u| u.prompt_tokens + u.completion_tokens);
             let system = agent::system_prompt(&snap.project, &model_name);
+            let owner = snap.id.clone();
+            let todos = snap.todos.clone();
             let c2 = cancel.clone();
             tokio::spawn(async move {
                 agent::compact_messages(
-                    &info.base_url,
-                    &snap.messages,
-                    snap.compactions.last(),
-                    &system,
-                    n_ctx,
-                    before,
-                    true,
-                    summary_effort.as_deref(),
+                    agent::CompactJob {
+                        base_url: &info.base_url,
+                        system_prompt: &system,
+                        messages: &snap.messages,
+                        tool_results: &snap.tool_results,
+                        previous: snap.compactions.last(),
+                        clear_before: snap.clear_before,
+                        n_ctx,
+                        ratio: snap
+                            .token_ratio
+                            .unwrap_or_else(crate::agent::compact::default_ratio),
+                        tokens_before: before,
+                        manual: true,
+                        force: true,
+                        focus: focus.as_deref(),
+                        summary_effort: summary_effort.as_deref(),
+                        todos: &todos,
+                        owner: &owner,
+                        project: &snap.project,
+                    },
                     &c2,
                 )
                 .await
@@ -986,7 +1032,7 @@ pub fn compact_now(app: AppState, core: Arc<Core>) {
 
 #[cfg(test)]
 mod tests {
-    use super::match_command;
+    use super::{match_command, parse_command};
 
     #[test]
     fn slash_commands() {
@@ -995,6 +1041,13 @@ mod tests {
         assert_eq!(match_command("/c"), None, "ambiguous");
         assert_eq!(match_command("/compact now please"), None);
         assert_eq!(match_command("compact"), None);
+        assert_eq!(parse_command(" /comp "), Some(("/compact", String::new())));
+        assert_eq!(
+            parse_command("/compact  the parser work "),
+            Some(("/compact", "the parser work".into()))
+        );
+        assert_eq!(parse_command("/clear now"), None, "only /compact takes text");
+        assert_eq!(parse_command("hello /compact"), None);
     }
 }
 

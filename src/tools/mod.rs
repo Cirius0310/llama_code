@@ -121,6 +121,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "TodoWrite",
     "TaskOutput",
     "TaskStop",
+    "History",
 ];
 pub const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
 
@@ -231,6 +232,15 @@ pub fn definitions() -> Vec<Value> {
                 },"required":["content","status"]}}
             },"required":["todos"]}),
         ),
+        tool(
+            "History",
+            "Search or read this session's full conversation, including earlier messages that were summarized and tool outputs that were shortened or cleared to save context. Use `query` to find text (an error message, file name, value or anything the user said); use `message` (a number from the search results or from a note like History(message=42)) to read one message in full.",
+            json!({"type":"object","properties":{
+                "query":{"type":"string","description":"Text to search for (case-insensitive; a regex also works)"},
+                "message":{"type":"integer","description":"Message number to read in full"},
+                "offset":{"type":"integer","description":"Character offset for reading a long message in pages"}
+            }}),
+        ),
     ]
 }
 
@@ -271,6 +281,10 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
             if p.is_empty() { ".".into() } else { p }
         }
         "TaskOutput" | "TaskStop" => s(args, "task_id").to_string(),
+        "History" => match args.get("message").filter(|v| !v.is_null()) {
+            Some(m) => format!("message {}", m.as_str().map_or_else(|| m.to_string(), str::to_string)),
+            None => s(args, "query").to_string(),
+        },
         "TodoWrite" => {
             let n = args
                 .get("todos")
@@ -301,7 +315,7 @@ pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutpu
         "TaskOutput" => bash::task_output(&args, ctx).await,
         "TaskStop" => bash::task_stop(&args, ctx).await,
         other => ToolOutput::err(format!(
-            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, TodoWrite"
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, TodoWrite, History"
         )),
     };
     ToolOutput {

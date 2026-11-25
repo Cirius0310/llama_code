@@ -1,26 +1,63 @@
 //! Context compaction: when a conversation nears the model's context window,
-//! older turns are replaced by a model-written summary and the latest turns are
-//! kept verbatim. The full history stays in the session for display; only what is
-//! sent to the model changes.
+//! the request is made smaller in steps. The full history stays in the session
+//! for display (and for the History tool); only what is sent to the model changes.
+//!
+//! 1. Above [`trim_at`]: old tool outputs are shortened, per tool (a Bash run
+//!    keeps its command, error lines and end; an old Read is cleared).
+//! 2. Above [`compact_at`]: if clearing all but the newest tool outputs brings the
+//!    request back under [`trim_at`], that's done (no model call).
+//! 3. Otherwise older turns are replaced by a model-written summary plus a
+//!    ledger the app builds itself (user messages, files changed, commands run),
+//!    and the latest turns are kept verbatim.
+//!
+//! Each step only depends on the messages and on sticky state, so the start of
+//! the prompt stays the same between requests and llama-server can reuse its cache.
+
+use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::llama::client::{self, ChatMessage, ChatRequest};
 
 /// Compact when the next request is estimated above this share of the window.
-pub const COMPACT_AT: f64 = 0.80;
-/// Shorten old tool outputs in the request above this share of the window.
-pub const TRIM_AT: f64 = 0.60;
+const COMPACT_AT_DEFAULT: f64 = 0.80;
 /// Tool results that are never shortened (the most recent ones).
-const KEEP_RECENT_TOOL_RESULTS: usize = 3;
-/// Old tool outputs are cut to this many characters when trimming.
+pub const KEEP_RECENT_TOOL_RESULTS: usize = 3;
+/// Old tool outputs longer than this are shortened when trimming.
 const TRIMMED_TOOL_CHARS: usize = 1200;
-/// Rough characters-per-token used for estimates (conservative for code).
+/// Rough characters-per-token used until the server reports real counts.
 pub const CHARS_PER_TOKEN: f64 = 3.2;
+/// Tokens reserved for the model's summary when planning a compaction.
+const SUMMARY_RESERVE_TOKENS: u64 = 2500;
 
-/// One compaction: messages before `at` are represented by `summary`.
+/// Share of the window at which the conversation is compacted (overridable with
+/// `LLAMA_CODE_COMPACT_AT`, e.g. `0.3`, to test compaction with short sessions).
+pub fn compact_at() -> f64 {
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LLAMA_CODE_COMPACT_AT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| (0.05..=0.95).contains(v))
+            .unwrap_or(COMPACT_AT_DEFAULT)
+    })
+}
+
+/// Share of the window above which old tool outputs are shortened (60% by default).
+pub fn trim_at() -> f64 {
+    compact_at() * 0.75
+}
+
+/// What a compaction aims to leave (about 55% by default), so it doesn't fire
+/// again a few steps later.
+pub fn after_target() -> f64 {
+    compact_at() * 0.69
+}
+
+/// One compaction: messages before `at` are represented by `summary` + `ledger`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Compaction {
     pub at: usize,
@@ -30,10 +67,66 @@ pub struct Compaction {
     pub tokens_after: u64,
     #[serde(default)]
     pub manual: bool,
+    /// State recorded by the app, not the model (see `ledger::build`).
+    #[serde(default)]
+    pub ledger: String,
+    /// Files edited before `at`, as they were on disk when compacting.
+    #[serde(default)]
+    pub restored: Vec<RestoredFile>,
+    /// What the user asked the summary to focus on (`/compact <focus>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
 }
 
-pub fn estimate_tokens(chars: usize) -> u64 {
-    (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RestoredFile {
+    pub path: String,
+    /// Line-numbered like a Read result.
+    pub content: String,
+}
+
+/// What the model sees of the conversation: the compaction in effect, how many
+/// old tool outputs are cleared, and whether old tool outputs are shortened.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct View<'a> {
+    pub compaction: Option<&'a Compaction>,
+    /// Tool outputs of messages before this index are replaced by one-line stubs.
+    pub clear_before: usize,
+    pub trim: bool,
+}
+
+impl View<'_> {
+    pub fn start(&self) -> usize {
+        self.compaction.map_or(0, |c| c.at)
+    }
+}
+
+/// Estimated tokens per part of the request, for the context menu.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ContextInfo {
+    /// System prompt and tool definitions.
+    pub system: u64,
+    /// Summary, ledger and restored files of the compaction in effect.
+    pub memory: u64,
+    pub conversation: u64,
+    pub tool_outputs: u64,
+    pub trimmed: bool,
+    pub cleared: bool,
+}
+
+/// Tokens for `chars` characters at `ratio` tokens per character.
+pub fn tokens_at(chars: usize, ratio: f64) -> u64 {
+    (chars as f64 * ratio).ceil() as u64
+}
+
+pub fn default_ratio() -> f64 {
+    1.0 / CHARS_PER_TOKEN
+}
+
+/// Tokens per character measured on a request the server counted.
+pub fn calibrate(prompt_tokens: u64, sent_chars: usize) -> Option<f64> {
+    (sent_chars > 2000 && prompt_tokens > 0)
+        .then(|| (prompt_tokens as f64 / sent_chars as f64).clamp(0.15, 0.65))
 }
 
 /// Rough context cost of one image, in characters of text (about 1200 tokens).
@@ -55,52 +148,294 @@ pub fn messages_chars(ms: &[ChatMessage]) -> usize {
     ms.iter().map(message_chars).sum()
 }
 
-/// The system prompt, extended with the latest summary if there is one.
+/// The system prompt, extended with a note about the summary if there is one.
 pub fn system_with_summary(system: &str, compaction: Option<&Compaction>) -> String {
     match compaction {
         Some(_) => format!(
-            "{system}\n\n# Earlier conversation\nThe conversation grew too long for the context window, so its earlier part was replaced by a summary at the start of the conversation. That summary is your memory of it: rely on it, and continue the work from where it left off without repeating finished steps.\n"
+            "{system}\n\n# Earlier conversation\nThe conversation grew too long for the context window, so its earlier part was replaced by a summary at the start of the conversation. That summary is your memory of it: rely on it, and continue the work from where it left off without repeating finished steps. Exact earlier details (old messages, full tool outputs) can be looked up with the History tool.\n"
         ),
         None => system.to_string(),
     }
 }
 
-/// The summary as the model sees it, at the top of the first user turn. Small
+/// The compaction as the model sees it, at the top of the first user turn. Small
 /// models pay far more attention to the conversation than to the system prompt.
-fn summary_preamble(summary: &str) -> String {
-    format!(
+pub fn summary_preamble(c: &Compaction) -> String {
+    let mut s = format!(
         "This session continues an earlier conversation that grew too long for the context window. \
 Here is a summary of everything before this point; treat it as your own memory of the conversation, \
 including anything the user told you.\n\n<summary>\n{}\n</summary>",
-        summary.trim()
+        c.summary.trim()
+    );
+    if !c.ledger.trim().is_empty() {
+        s.push_str(&format!(
+            "\n\n<recorded-state>\nRecorded by the app (exact, not a summary):\n\n{}\n</recorded-state>",
+            c.ledger.trim()
+        ));
+    }
+    if !c.restored.is_empty() {
+        s.push_str("\n\nFiles edited earlier, as they were when the conversation was compacted:");
+        for f in &c.restored {
+            s.push_str(&format!(
+                "\n<file path=\"{}\">\n{}\n</file>",
+                f.path,
+                f.content.trim_end()
+            ));
+        }
+    }
+    s.push_str(
+        "\n\nThe full earlier conversation, with complete tool outputs, can be searched and read with the History tool.",
+    );
+    s
+}
+
+/// Tool name and arguments of every tool call, by call id.
+fn calls_by_id(messages: &[ChatMessage]) -> std::collections::HashMap<&str, (&str, Value)> {
+    messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .map(|t| {
+            let args = crate::tools::parse_args(&t.function.arguments).unwrap_or(Value::Null);
+            (t.id.as_str(), (t.function.name.as_str(), args))
+        })
+        .collect()
+}
+
+/// Short description of a tool call's main argument, for stubs.
+fn call_brief(args: &Value) -> String {
+    let main = [
+        "file_path",
+        "command",
+        "pattern",
+        "path",
+        "query",
+        "task_id",
+    ]
+    .iter()
+    .find_map(|k| args.get(k).and_then(Value::as_str))
+    .unwrap_or("");
+    let one_line = main.lines().next().unwrap_or("");
+    let mut b: String = one_line.chars().take(100).collect();
+    if b.len() < main.len() {
+        b.push('…');
+    }
+    b
+}
+
+fn head_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+fn tail_chars(s: &str, n: usize) -> &str {
+    let count = s.chars().count();
+    if count <= n {
+        return s;
+    }
+    match s.char_indices().nth(count - n) {
+        Some((i, _)) => &s[i..],
+        None => s,
+    }
+}
+
+fn looks_like_error(line: &str) -> bool {
+    let l = line.to_lowercase();
+    [
+        "error",
+        "warning",
+        "fail",
+        "panicked",
+        "exception",
+        "traceback",
+        "fatal",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
+}
+
+/// One-line replacement for a cleared tool output.
+pub fn stub_tool_output(name: &str, args: &Value, content: &str, index: usize) -> String {
+    let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let first: String = first.chars().take(120).collect();
+    let brief = call_brief(args);
+    let what = if brief.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} {brief}")
+    };
+    format!(
+        "[{what}: output cleared from context to save space (it began: \"{first}\"). Full output: History(message={index})]"
     )
 }
 
-/// Messages to send to the model (without the system prompt): everything from
-/// `start` on, with old tool outputs shortened when `trim` is set. The compaction
-/// summary, if any, opens the first user turn (a user turn is inserted when the
-/// kept part doesn't start with one, so chat templates always see a user first).
-pub fn build_context(
-    messages: &[ChatMessage],
-    start: usize,
-    trim: bool,
-    summary: Option<&str>,
-) -> Vec<ChatMessage> {
-    let start = start.min(messages.len());
-    let mut out: Vec<ChatMessage> = messages[start..].to_vec();
-    match (summary, out.first_mut()) {
-        (Some(s), Some(first)) if first.role == "user" => {
-            let text = first.content.take().unwrap_or_default();
-            first.content = Some(format!(
-                "{}\n\n---\n\n{text}",
-                summary_preamble(s)
-            ));
+/// Shortened version of an old tool output, chosen by tool. `None` = keep as is.
+/// `superseded` marks a Read of a file that was read again later.
+pub fn compress_tool_output(
+    name: &str,
+    args: &Value,
+    content: &str,
+    index: usize,
+    superseded: bool,
+) -> Option<String> {
+    let total = content.chars().count();
+    let full = format!("Full output: History(message={index})");
+    match name {
+        "Read" => {
+            if total <= TRIMMED_TOOL_CHARS && !(superseded && total > 300) {
+                return None;
+            }
+            let path = args.get("file_path").and_then(Value::as_str).unwrap_or("?");
+            let lines = content.lines().filter(|l| l.contains('\t')).count();
+            let why = if superseded {
+                "it was read again later"
+            } else {
+                "old file contents are cleared to save space"
+            };
+            Some(format!(
+                "[Read {path}: {lines} lines, cleared from context ({why}). Read the file again if you need it; it may have changed since. {full}]"
+            ))
         }
-        (Some(s), _) => out.insert(
+        "Bash" | "TaskOutput" => {
+            if total <= TRIMMED_TOOL_CHARS {
+                return None;
+            }
+            let head = head_chars(content, 300);
+            let tail = tail_chars(content, 900);
+            let middle_start = head.len();
+            let middle_end = content.len() - tail.len();
+            let mut errs: Vec<String> = Vec::new();
+            if middle_end > middle_start {
+                for l in content[middle_start..middle_end].lines() {
+                    if errs.len() >= 20 {
+                        break;
+                    }
+                    if looks_like_error(l) {
+                        let l: String = l.trim_end().chars().take(200).collect();
+                        if !errs.contains(&l) {
+                            errs.push(l);
+                        }
+                    }
+                }
+            }
+            let mut s = format!("{head}\n[... output shortened to save context; {full}]\n");
+            if !errs.is_empty() {
+                s.push_str("[lines in the omitted part that look like errors or warnings:]\n");
+                s.push_str(&errs.join("\n"));
+                s.push_str("\n[...]\n");
+            }
+            s.push_str(tail);
+            Some(s)
+        }
+        "Grep" | "Glob" | "LS" => {
+            let lines: Vec<&str> = content.lines().collect();
+            if lines.len() <= 40 && total <= TRIMMED_TOOL_CHARS * 2 {
+                return None;
+            }
+            let shown: Vec<String> = lines
+                .iter()
+                .take(40)
+                .map(|l| l.chars().take(200).collect())
+                .collect();
+            Some(format!(
+                "{}\n[... {} more lines omitted to save context; {full}]",
+                shown.join("\n"),
+                lines.len().saturating_sub(40)
+            ))
+        }
+        _ => {
+            if total <= TRIMMED_TOOL_CHARS {
+                return None;
+            }
+            Some(format!(
+                "{}\n[... older output shortened to save context; {} more characters omitted. {full}]",
+                head_chars(content, TRIMMED_TOOL_CHARS),
+                total - TRIMMED_TOOL_CHARS
+            ))
+        }
+    }
+}
+
+/// Messages to send to the model (without the system prompt): everything from
+/// the compaction point on, with old tool outputs cleared or shortened as `view`
+/// says. The compaction summary, if any, opens the first user turn (a user turn
+/// is inserted when the kept part doesn't start with one, so chat templates
+/// always see a user first).
+pub fn build_context(messages: &[ChatMessage], view: &View) -> Vec<ChatMessage> {
+    let start = view.start().min(messages.len());
+    let mut out: Vec<ChatMessage> = messages[start..].to_vec();
+    let calls = calls_by_id(messages);
+    let tool_idx: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "tool")
+        .map(|(i, _)| i)
+        .collect();
+    let keep_from = tool_idx.len().saturating_sub(KEEP_RECENT_TOOL_RESULTS);
+    // Read arguments of each tool message, to spot files read again later.
+    let read_key = |m: &ChatMessage| -> Option<String> {
+        let (name, args) = calls.get(m.tool_call_id.as_deref()?)?;
+        (*name == "Read").then(|| {
+            format!(
+                "{}|{}|{}",
+                args.get("file_path").and_then(Value::as_str).unwrap_or(""),
+                args.get("offset")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                args.get("limit").map(|v| v.to_string()).unwrap_or_default()
+            )
+        })
+    };
+    let keys: Vec<Option<String>> = tool_idx.iter().map(|&i| read_key(&out[i])).collect();
+    for (n, &i) in tool_idx.iter().enumerate() {
+        let index = start + i;
+        let (name, args) = out[i]
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| calls.get(id))
+            .map(|(n, a)| (*n, a.clone()))
+            .unwrap_or(("tool", Value::Null));
+        let content = out[i].content.clone().unwrap_or_default();
+        let cleared = index < view.clear_before;
+        let superseded =
+            view.trim && keys[n].is_some() && keys[n + 1..].iter().any(|k| k == &keys[n]);
+        let replacement = if cleared {
+            Some(stub_tool_output(name, &args, &content, index))
+        } else if view.trim && (n < keep_from || superseded) {
+            compress_tool_output(name, &args, &content, index, superseded)
+        } else {
+            None
+        };
+        if (cleared || (view.trim && n < keep_from)) && !out[i].images.is_empty() {
+            out[i].images.clear();
+            if replacement.is_none() {
+                out[i].content = Some(format!(
+                    "{content}\n[image removed from context to save space; Read it again to look at it]"
+                ));
+            }
+        }
+        if let Some(r) = replacement {
+            out[i].content = Some(r);
+        }
+    }
+    if view.trim {
+        // Reasoning from older turns is not needed to continue.
+        let last_user = out.iter().rposition(|m| m.role == "user").unwrap_or(0);
+        for m in out.iter_mut().take(last_user) {
+            m.reasoning_content = None;
+        }
+    }
+    match (view.compaction, out.first_mut()) {
+        (Some(c), Some(first)) if first.role == "user" => {
+            let text = first.content.take().unwrap_or_default();
+            first.content = Some(format!("{}\n\n---\n\n{text}", summary_preamble(c)));
+        }
+        (Some(c), _) => out.insert(
             0,
             ChatMessage::user(format!(
                 "{}\n\nContinue the task from where it left off.",
-                summary_preamble(s)
+                summary_preamble(c)
             )),
         ),
         (None, Some(first)) if first.role != "user" => out.insert(
@@ -109,39 +444,57 @@ pub fn build_context(
         ),
         (None, _) => {}
     }
-    if trim {
-        let tool_idx: Vec<usize> = out
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.role == "tool")
-            .map(|(i, _)| i)
-            .collect();
-        let keep_from = tool_idx.len().saturating_sub(KEEP_RECENT_TOOL_RESULTS);
-        for &i in &tool_idx[..keep_from] {
-            if !out[i].images.is_empty() {
-                out[i].images.clear();
-                if let Some(c) = out[i].content.as_mut() {
-                    c.push_str("\n[image removed from context to save space; Read it again to look at it]");
-                }
-            }
-            if let Some(c) = out[i].content.as_mut()
-                && c.chars().count() > TRIMMED_TOOL_CHARS
-            {
-                let total = c.chars().count();
-                let head: String = c.chars().take(TRIMMED_TOOL_CHARS).collect();
-                *c = format!(
-                    "{head}\n[... older output shortened to save context; {} more characters omitted]",
-                    total - TRIMMED_TOOL_CHARS
-                );
-            }
-        }
-        // Reasoning from older turns is not needed to continue.
-        let last_user = out.iter().rposition(|m| m.role == "user").unwrap_or(0);
-        for m in out.iter_mut().take(last_user) {
-            m.reasoning_content = None;
-        }
-    }
     out
+}
+
+/// The whole request: system prompt (with the summary note) and the context.
+pub fn request_messages(system: &str, messages: &[ChatMessage], view: &View) -> Vec<ChatMessage> {
+    let mut all = vec![ChatMessage::system(system_with_summary(
+        system,
+        view.compaction,
+    ))];
+    all.extend(build_context(messages, view));
+    all
+}
+
+/// Characters of a request, plus `overhead` (the tool definitions).
+pub fn request_chars(all: &[ChatMessage], overhead: usize) -> usize {
+    messages_chars(all) + overhead
+}
+
+/// Estimated tokens per part of a request built by [`request_messages`].
+pub fn context_info(all: &[ChatMessage], overhead: usize, ratio: f64, view: &View) -> ContextInfo {
+    let system = all
+        .first()
+        .filter(|m| m.role == "system")
+        .map_or(0, message_chars)
+        + overhead;
+    let memory = view.compaction.map_or(0, |c| summary_preamble(c).len());
+    let tools: usize = all
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(message_chars)
+        .sum();
+    let rest = messages_chars(all) + overhead - system - tools;
+    ContextInfo {
+        system: tokens_at(system, ratio),
+        memory: tokens_at(memory, ratio),
+        conversation: tokens_at(rest.saturating_sub(memory), ratio),
+        tool_outputs: tokens_at(tools, ratio),
+        trimmed: view.trim,
+        cleared: view.clear_before > view.start(),
+    }
+}
+
+/// Where tool outputs would be cleared from to keep only the newest few: the
+/// index of the oldest kept tool message. `None` if that wouldn't clear more.
+pub fn next_clear_point(messages: &[ChatMessage], view: &View) -> Option<usize> {
+    let tools: Vec<usize> = (view.start()..messages.len())
+        .filter(|&i| messages[i].role == "tool")
+        .collect();
+    let at = *tools.get(tools.len().checked_sub(KEEP_RECENT_TOOL_RESULTS)?)?;
+    (at > view.clear_before && tools.iter().any(|&i| i >= view.clear_before && i < at))
+        .then_some(at)
 }
 
 /// Where the verbatim tail should start after compacting: the earliest turn
@@ -169,6 +522,11 @@ pub fn split_point(messages: &[ChatMessage], start: usize, keep_chars: usize) ->
         .copied()
         .or(users.last().copied())
         .filter(|&i| i > start)
+}
+
+/// Placeholder summary of the reserved size, for planning a compaction.
+pub fn reserve_summary() -> String {
+    "x".repeat((SUMMARY_RESERVE_TOKENS as f64 * CHARS_PER_TOKEN) as usize)
 }
 
 /// Plain-text transcript for the summarizer, fitted to `max_chars`.
@@ -238,25 +596,71 @@ pub fn transcript(messages: &[ChatMessage], previous: Option<&str>, max_chars: u
 const SUMMARY_SYSTEM: &str = "You write handoff summaries of coding sessions between a user and an AI coding agent. \
 The summary replaces the conversation in the agent's context, so it must contain everything needed to continue the work without re-reading the conversation. Be specific and factual; never invent anything.";
 
+/// Section headings the summary must use (checked loosely by [`valid_summary`]).
+const SUMMARY_SECTIONS: &[&str] = &[
+    "goal",
+    "key facts",
+    "files",
+    "errors",
+    "failed attempts",
+    "open questions",
+    "current state",
+    "next steps",
+];
+
 const SUMMARY_INSTRUCTIONS: &str = "Write the summary with these sections (markdown headings):
-1. **Goal** – what the user asked for, including their exact requirements and any later changes.
-2. **User messages** – every user message, quoted or closely paraphrased, in order.
-3. **Key facts** – technical details learned: project layout, commands that work, APIs, constraints, decisions made.
-4. **Files** – each file read, created or edited, with its path and what matters about it (include short code snippets for important changes).
-5. **Errors and fixes** – problems hit and how they were resolved.
-6. **Current state** – what is done and verified, what is in progress right now.
-7. **Next steps** – the remaining work, in order, starting with what the agent was doing at the end.
+1. **Goal** – what the user asked for, including their exact requirements, constraints and any later changes.
+2. **Key facts** – confirmed technical details: project layout, commands that work, APIs, decisions made and why.
+3. **Files** – what matters about each file read, created or edited (include short code snippets for important changes).
+4. **Errors and fixes** – problems hit and how they were resolved.
+5. **Failed attempts** – approaches that were tried and did not work, and why, so they are not tried again.
+6. **Open questions** – assumptions not yet verified and questions still open. Keep these apart from confirmed facts.
+7. **Current state** – what is done and verified, what is in progress right now.
+8. **Next steps** – the remaining work, in order, starting with what the agent was doing at the end.
 Rules:
+- The app separately records the user's messages word for word, the files changed and the commands run, so you don't need to list those; spend the words on what was learned, decided and why.
 - Tool outputs may be shortened in this transcript, but the assistant saw them in full. Treat results the assistant stated (values, findings, conclusions) as established facts; never claim something was not seen just because it is shortened here.
 - Include every concrete value, number, name, path and result found so far — anything left out is lost for good.
-Keep it under about 1200 words. Output only the summary.";
+Keep it under about 1000 words. Output only the summary.";
 
-/// Ask the model for a summary of `messages` (optionally building on a previous one).
+/// Does this look like a summary in the requested format, of an acceptable size?
+pub fn valid_summary(summary: &str, max_chars: usize) -> Result<(), String> {
+    if summary.len() < 40 {
+        return Err("the model returned an empty summary".into());
+    }
+    if summary.len() > max_chars {
+        return Err(format!(
+            "the summary is too long ({} characters, at most {max_chars})",
+            summary.len()
+        ));
+    }
+    let lower = summary.to_lowercase();
+    let found = SUMMARY_SECTIONS
+        .iter()
+        .filter(|s| lower.contains(*s))
+        .count();
+    if found < 3 {
+        return Err("the summary doesn't follow the requested sections".into());
+    }
+    Ok(())
+}
+
+/// Drop thinking the server didn't split off.
+fn strip_thinking(text: &str) -> &str {
+    match text.rfind("</think>") {
+        Some(i) => &text[i + "</think>".len()..],
+        None => text,
+    }
+}
+
+/// Ask the model for a summary of `messages` (optionally building on a previous
+/// one). A summary that is malformed or too long is asked for once more.
 pub async fn summarize(
     base_url: &str,
     messages: &[ChatMessage],
     previous: Option<&str>,
     n_ctx: u64,
+    focus: Option<&str>,
     template_kwargs: Option<serde_json::Value>,
     cancel: &CancellationToken,
 ) -> Result<String> {
@@ -264,32 +668,49 @@ pub async fn summarize(
     let budget_tokens = (n_ctx as f64 * 0.75) as u64 - 2_500.min(n_ctx / 4);
     let max_chars = (budget_tokens as f64 * CHARS_PER_TOKEN) as usize;
     let text = transcript(messages, previous, max_chars.max(2_000));
-    let req = vec![
-        ChatMessage::system(SUMMARY_SYSTEM),
-        ChatMessage::user(format!(
-            "<conversation>\n{text}\n</conversation>\n\n{SUMMARY_INSTRUCTIONS}"
-        )),
-    ];
-    let (msg, _, _) = client::stream_chat(
-        base_url,
-        ChatRequest {
-            messages: &req,
-            tools: &[],
-            sampling: &crate::config::Sampling {
-                temperature: Some(0.3),
-                ..Default::default()
-            },
-            template_kwargs,
-        },
-        cancel,
-        |_| {},
-    )
-    .await?;
-    let summary = msg.content.unwrap_or_default().trim().to_string();
-    if summary.len() < 40 {
-        bail!("the model returned an empty summary");
+    let max_summary = ((n_ctx as f64 * 0.15 * CHARS_PER_TOKEN) as usize).max(3_000);
+    let mut instructions = SUMMARY_INSTRUCTIONS.to_string();
+    if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
+        instructions.push_str(&format!(
+            "\nThe user asked the summary to focus on: {f}\nKeep everything about that in full detail; other topics can be shorter."
+        ));
     }
-    Ok(summary)
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let mut ins = instructions.clone();
+        if attempt > 0 {
+            ins.push_str(&format!(
+                "\nYour previous answer was rejected because {last_err}. Use exactly the 8 headings above and stay short."
+            ));
+        }
+        let req = vec![
+            ChatMessage::system(SUMMARY_SYSTEM),
+            ChatMessage::user(format!("<conversation>\n{text}\n</conversation>\n\n{ins}")),
+        ];
+        let (msg, _, _) = client::stream_chat(
+            base_url,
+            ChatRequest {
+                messages: &req,
+                tools: &[],
+                sampling: &crate::config::Sampling {
+                    temperature: Some(0.3),
+                    ..Default::default()
+                },
+                template_kwargs: template_kwargs.clone(),
+            },
+            cancel,
+            |_| {},
+        )
+        .await?;
+        let summary = strip_thinking(msg.content.as_deref().unwrap_or(""))
+            .trim()
+            .to_string();
+        match valid_summary(&summary, max_summary) {
+            Ok(()) => return Ok(summary),
+            Err(e) => last_err = e,
+        }
+    }
+    bail!("{last_err}")
 }
 
 /// Is this server error a context-overflow error?
@@ -306,19 +727,23 @@ mod tests {
     use super::*;
     use crate::llama::client::{FunctionCall, ToolCall};
 
-    fn assistant_call(id: &str) -> ChatMessage {
+    fn call(id: &str, name: &str, args: &str) -> ChatMessage {
         ChatMessage {
             role: "assistant".into(),
             tool_calls: Some(vec![ToolCall {
                 id: id.into(),
                 kind: "function".into(),
                 function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: r#"{"file_path":"a.rs"}"#.into(),
+                    name: name.into(),
+                    arguments: args.into(),
                 },
             }]),
             ..Default::default()
         }
+    }
+
+    fn assistant_call(id: &str) -> ChatMessage {
+        call(id, "Read", r#"{"file_path":"a.rs"}"#)
     }
 
     fn convo() -> Vec<ChatMessage> {
@@ -337,6 +762,19 @@ mod tests {
             assistant_call("c"),                      // 7
             ChatMessage::tool("c", "z".repeat(200)),  // 8
         ]
+    }
+
+    fn compaction(at: usize, summary: &str) -> Compaction {
+        Compaction {
+            at,
+            summary: summary.into(),
+            tokens_before: 0,
+            tokens_after: 0,
+            manual: false,
+            ledger: String::new(),
+            restored: Vec::new(),
+            focus: None,
+        }
     }
 
     #[test]
@@ -358,15 +796,23 @@ mod tests {
     fn context_starts_with_user_and_trims_old_tools() {
         let mut m = convo();
         for i in 0..8 {
-            m.push(assistant_call(&format!("t{i}")));
+            m.push(call(&format!("t{i}"), "Bash", r#"{"command":"make"}"#));
             m.push(ChatMessage::tool(format!("t{i}"), "w".repeat(3000)));
         }
-        let ctx = build_context(&m, 5, true, None);
+        let c = compaction(5, "S");
+        let ctx = build_context(
+            &m,
+            &View {
+                compaction: Some(&c),
+                trim: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(ctx[0].role, "user", "synthetic user turn inserted");
         let tools: Vec<&ChatMessage> = ctx.iter().filter(|m| m.role == "tool").collect();
         let shortened = tools
             .iter()
-            .filter(|t| t.content.as_ref().unwrap().contains("shortened"))
+            .filter(|t| t.content.as_ref().unwrap().contains("History(message="))
             .count();
         // 10 tool results; the 3 newest are kept, of the 7 older ones 6 are long.
         assert_eq!(tools.len(), 10);
@@ -376,7 +822,7 @@ mod tests {
             "recent results untouched"
         );
         // Without trimming nothing changes.
-        assert_eq!(build_context(&m, 0, false, None), m);
+        assert_eq!(build_context(&m, &View::default()), m);
     }
 
     #[test]
@@ -384,16 +830,208 @@ mod tests {
         let m = convo();
         // Kept part starts with a user message: the summary is merged into it.
         let user_at = m.iter().rposition(|x| x.role == "user").unwrap();
-        let ctx = build_context(&m, user_at, false, Some("Code word is PELICAN-42."));
+        let mut c = compaction(user_at, "Code word is PELICAN-42.");
+        c.ledger = "## User messages\n- LEDGER-LINE".into();
+        let view = View {
+            compaction: Some(&c),
+            ..Default::default()
+        };
+        let ctx = build_context(&m, &view);
         assert_eq!(ctx.len(), m.len() - user_at, "no extra turn");
         let first = ctx[0].content.as_deref().unwrap();
-        assert!(first.contains("PELICAN-42"));
+        assert!(first.contains("PELICAN-42") && first.contains("LEDGER-LINE"));
+        assert!(first.contains("History tool"));
         assert!(first.ends_with(m[user_at].content.as_deref().unwrap()));
         // Kept part starts mid-task: a user turn carrying the summary is inserted.
-        let ctx = build_context(&m, user_at + 1, false, Some("Code word is PELICAN-42."));
+        let c = compaction(user_at + 1, "Code word is PELICAN-42.");
+        let ctx = build_context(
+            &m,
+            &View {
+                compaction: Some(&c),
+                ..Default::default()
+            },
+        );
         assert_eq!(ctx[0].role, "user");
         assert!(ctx[0].content.as_deref().unwrap().contains("PELICAN-42"));
         assert_eq!(ctx.len(), m.len() - user_at);
+    }
+
+    #[test]
+    fn bash_output_keeps_command_end_and_error_lines() {
+        let mut out = String::from("Compiling foo v0.1\n");
+        for i in 0..200 {
+            out.push_str(&format!("   compiling dep{i}\n"));
+            if i == 100 {
+                out.push_str("error[E0308]: mismatched types in src/lib.rs:42\n");
+            }
+        }
+        out.push_str("test result: FAILED. 3 passed; 1 failed\n");
+        let args = serde_json::json!({"command": "cargo test"});
+        let s = compress_tool_output("Bash", &args, &out, 17, false).unwrap();
+        assert!(s.starts_with("Compiling foo"));
+        assert!(s.contains("error[E0308]: mismatched types"), "{s}");
+        assert!(s.trim_end().ends_with("1 failed"));
+        assert!(s.contains("History(message=17)"));
+        assert!(s.len() < 2000);
+        assert_eq!(compress_tool_output("Bash", &args, "ok", 1, false), None);
+    }
+
+    #[test]
+    fn old_reads_are_cleared_and_repeated_reads_superseded() {
+        let args = serde_json::json!({"file_path": "src/a.rs"});
+        let body: String = (1..300).map(|i| format!("{i}\tline {i}\n")).collect();
+        let s = compress_tool_output("Read", &args, &body, 3, false).unwrap();
+        assert!(
+            s.contains("src/a.rs") && s.contains("299 lines") && s.contains("Read the file again")
+        );
+        // A small file read twice: the older read is cleared only when superseded.
+        let small: String = (1..30).map(|i| format!("{i}\tline {i}\n")).collect();
+        assert_eq!(compress_tool_output("Read", &args, &small, 3, false), None);
+        assert!(
+            compress_tool_output("Read", &args, &small, 3, true)
+                .unwrap()
+                .contains("read again later")
+        );
+
+        let m = vec![
+            ChatMessage::user("look"),
+            call("r1", "Read", r#"{"file_path":"src/a.rs"}"#),
+            ChatMessage::tool("r1", small.clone()),
+            call("r2", "Read", r#"{"file_path":"src/a.rs"}"#),
+            ChatMessage::tool("r2", small.clone()),
+        ];
+        let trimmed = View {
+            trim: true,
+            ..Default::default()
+        };
+        let ctx = build_context(&m, &trimmed);
+        assert!(
+            ctx[2]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("read again later")
+        );
+        assert_eq!(ctx[4].content, Some(small.clone()), "latest read kept");
+        // Untrimmed: duplicates stay (the prompt only changes once trimming starts).
+        assert_eq!(build_context(&m, &View::default())[2].content, Some(small));
+    }
+
+    #[test]
+    fn listings_keep_first_lines() {
+        let out: String = (0..120).map(|i| format!("src/file{i}.rs\n")).collect();
+        let s = compress_tool_output(
+            "Glob",
+            &serde_json::json!({"pattern":"**/*.rs"}),
+            &out,
+            9,
+            false,
+        )
+        .unwrap();
+        assert!(s.contains("src/file39.rs") && !s.contains("src/file40.rs"));
+        assert!(s.contains("80 more lines"));
+    }
+
+    #[test]
+    fn cleared_outputs_become_stubs() {
+        let mut m = vec![ChatMessage::user("go")];
+        for i in 0..6 {
+            m.push(call(
+                &format!("t{i}"),
+                "Bash",
+                &format!(r#"{{"command":"step {i}"}}"#),
+            ));
+            m.push(ChatMessage::tool(
+                format!("t{i}"),
+                format!("RESULT-{i}\n{}", "o".repeat(500)),
+            ));
+        }
+        let view = View::default();
+        let at = next_clear_point(&m, &view).unwrap();
+        assert_eq!(at, 8, "the 3 newest tool results stay");
+        let cleared = View {
+            clear_before: at,
+            ..Default::default()
+        };
+        let ctx = build_context(&m, &cleared);
+        let c2 = ctx[2].content.as_deref().unwrap();
+        assert!(
+            c2.contains("Bash step 0")
+                && c2.contains("RESULT-0")
+                && c2.contains("History(message=2)")
+        );
+        assert!(c2.len() < 300);
+        assert!(ctx[8].content.as_deref().unwrap().len() > 500);
+        // Nothing more to clear once only the newest remain.
+        assert_eq!(next_clear_point(&m, &cleared), None);
+    }
+
+    #[test]
+    fn calibration_is_clamped_and_needs_a_real_request() {
+        assert_eq!(calibrate(100, 500), None);
+        assert!((calibrate(2500, 10_000).unwrap() - 0.25).abs() < 1e-9);
+        assert_eq!(calibrate(100_000, 10_000), Some(0.65));
+    }
+
+    #[test]
+    fn trimming_decision_does_not_flip_flop() {
+        // The decision is made on the untrimmed size, which doesn't shrink when
+        // trimming makes the request smaller.
+        let mut m = vec![ChatMessage::user("go")];
+        for i in 0..10 {
+            m.push(call(&format!("t{i}"), "Bash", r#"{"command":"make"}"#));
+            m.push(ChatMessage::tool(format!("t{i}"), "q".repeat(3000)));
+        }
+        let size = |trim| {
+            request_chars(
+                &request_messages(
+                    "SYS",
+                    &m,
+                    &View {
+                        trim,
+                        ..Default::default()
+                    },
+                ),
+                0,
+            )
+        };
+        let untrimmed = size(false);
+        let trimmed = size(true);
+        assert!(trimmed < untrimmed * 3 / 4);
+        let n_ctx = (untrimmed as f64 * default_ratio() / 0.7) as u64; // 70% full
+        let est = tokens_at(untrimmed, default_ratio());
+        assert!(est as f64 > trim_at() * n_ctx as f64);
+        // After a trimmed request the next decision still uses the untrimmed size.
+        assert_eq!(tokens_at(size(false), default_ratio()), est);
+    }
+
+    #[test]
+    fn summary_validation() {
+        let good = "## Goal\nDo it.\n## Key facts\nx\n## Current state\ny\n## Next steps\nz";
+        assert!(valid_summary(good, 10_000).is_ok());
+        assert!(valid_summary("ok", 10_000).is_err());
+        assert!(
+            valid_summary(&"word ".repeat(100), 10_000).is_err(),
+            "no sections"
+        );
+        assert!(valid_summary(good, 30).is_err(), "too long");
+        assert_eq!(strip_thinking("<think>hmm</think>\n## Goal"), "\n## Goal");
+    }
+
+    #[test]
+    fn context_info_splits_parts() {
+        let m = convo();
+        let c = compaction(4, "SUMMARY");
+        let view = View {
+            compaction: Some(&c),
+            ..Default::default()
+        };
+        let all = request_messages("SYSTEM PROMPT", &m, &view);
+        let info = context_info(&all, 1000, default_ratio(), &view);
+        assert!(info.system > 300 && info.memory > 0 && info.tool_outputs > 900);
+        let total = info.system + info.memory + info.conversation + info.tool_outputs;
+        let real = tokens_at(request_chars(&all, 1000), default_ratio());
+        assert!(total.abs_diff(real) <= 4, "{total} vs {real}");
     }
 
     #[test]

@@ -43,6 +43,15 @@ pub struct Session {
     /// Model calls made so far to write a title.
     #[serde(default)]
     pub title_attempts: u8,
+    /// Tool outputs of messages before this index are cleared from the context.
+    #[serde(default)]
+    pub clear_before: usize,
+    /// Tokens per character measured by the server (for context estimates).
+    #[serde(default)]
+    pub token_ratio: Option<f64>,
+    /// What the last request was made of (estimated), for the context menu.
+    #[serde(default)]
+    pub context: Option<crate::agent::compact::ContextInfo>,
 }
 
 /// Where a session's title came from.
@@ -86,6 +95,9 @@ impl Session {
             pinned: false,
             title_kind: TitleKind::FirstMessage,
             title_attempts: 0,
+            clear_before: 0,
+            token_ratio: None,
+            context: None,
         }
     }
 

@@ -27,6 +27,10 @@ struct Opts {
     mode: &'static str,
     with_model: bool,
     check_updates: bool,
+    /// Extra environment variables for the app.
+    env: &'static [(&'static str, &'static str)],
+    /// Use the coding model (see `coding_model`) instead of the small test model.
+    coding_model: bool,
 }
 
 impl Default for Opts {
@@ -35,6 +39,8 @@ impl Default for Opts {
             mode: "ask",
             with_model: false,
             check_updates: false,
+            env: &[],
+            coding_model: false,
         }
     }
 }
@@ -52,6 +58,7 @@ struct Harness {
     project: PathBuf,
     log: PathBuf,
     model: Option<PathBuf>,
+    env: &'static [(&'static str, &'static str)],
 }
 
 fn free_port() -> u16 {
@@ -116,6 +123,16 @@ fn test_model() -> Option<PathBuf> {
     found.into_iter().next().or_else(user_model)
 }
 
+/// Model for tests of long-session behaviour (compaction), where a small model's
+/// mistakes would hide the app's: `LLAMA_CODE_COMPACT_TEST_MODEL`, else the model
+/// the user codes with (their configured one), else the test model.
+fn coding_model() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("LLAMA_CODE_COMPACT_TEST_MODEL").map(PathBuf::from) {
+        return p.is_file().then_some(p);
+    }
+    user_model().or_else(test_model)
+}
+
 /// llama-server arguments from the user's config (e.g. "-ub 128" for big models).
 fn user_extra_args() -> String {
     let Some(cfg) = dirs::config_dir().map(|d| d.join("llama_code/config.toml")) else {
@@ -161,7 +178,11 @@ fn remote_sha() -> String {
 
 impl Harness {
     fn start(name: &str, opts: Opts) -> Option<Harness> {
-        let model = test_model();
+        let model = if opts.coding_model {
+            coding_model()
+        } else {
+            test_model()
+        };
         if opts.with_model && model.is_none() {
             eprintln!("skipping {name}: no model configured");
             return None;
@@ -256,6 +277,7 @@ impl Harness {
             project,
             log,
             model: model.clone(),
+            env: opts.env,
         };
         h.launch_app();
         Some(h)
@@ -271,6 +293,9 @@ impl Harness {
             .env("LLAMA_CODE_CONFIG_DIR", self.cfg_file.parent().unwrap())
             .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
             .env("LLAMA_CODE_AUTOMATION_PORT", self.port.to_string());
+        for (k, v) in self.env {
+            c.env(k, v);
+        }
         c
     }
 
@@ -1092,6 +1117,7 @@ fn update_llama_cpp_from_banner() {
             mode: "bypass",
             with_model: true,
             check_updates: true,
+            ..Default::default()
         },
     ) else {
         return;
@@ -1178,6 +1204,7 @@ fn compact_command_keeps_earlier_facts() {
         Opts {
             mode: "bypass",
             with_model: true,
+            coding_model: true,
             ..Default::default()
         },
     ) else {
@@ -1216,6 +1243,10 @@ fn compact_command_keeps_earlier_facts() {
         h.js_bool("document.querySelector('.compact-summary').textContent.includes('PELICAN-42')"),
         "summary should keep the secret word"
     );
+    assert!(
+        h.js_bool("document.querySelector('.compact-summary').textContent.includes('Recorded state')"),
+        "the app's ledger is shown under the summary"
+    );
     h.screenshot("divider");
 
     // After compaction the model still knows it (only via the summary).
@@ -1226,12 +1257,185 @@ fn compact_command_keeps_earlier_facts() {
         "[...document.querySelectorAll('.md')].pop()?.textContent.includes('PELICAN-42')",
         10,
     );
+
+    // The context menu breaks the context down.
+    h.click(".ctx-ring");
+    h.wait_js(
+        "context breakdown",
+        "!!document.querySelector('.ctx-rows') && document.querySelector('.ctx-rows').textContent.includes('System and tools') && document.querySelector('.ctx-rows').textContent.includes('Summary and notes')",
+        5,
+    );
+    assert!(h.js_bool("document.body.innerText.includes('Compacted 1 time')"));
+    h.screenshot("context-menu");
+    h.key("Escape");
+
+    // A focus can be given after /compact.
+    h.send_prompt("/compact the deploy target");
+    h.wait_js(
+        "second divider",
+        "document.querySelectorAll('.compact-divider').length === 2",
+        300,
+    );
+    h.wait_idle(60);
+    let dividers = "document.querySelectorAll('.compact-line')";
+    h.js(&format!("{dividers}[{dividers}.length - 1].click(); return true;"));
+    h.wait_js(
+        "focused summary",
+        "[...document.querySelectorAll('.compact-summary')].some(e => e.textContent.includes('Focus: the deploy target'))",
+        5,
+    );
+    assert!(
+        h.js_bool("document.querySelectorAll('.user-bubble').length === 3"),
+        "/compact with a focus must not be sent as a message"
+    );
     h.screenshot("done");
     let mut h = h;
     h.kill_app_and_check_server_exits();
 }
 
+/// Log lines with one marker line, for the auto-compaction test.
+fn log_text(marker: &str, at: usize) -> String {
+    (1..=180)
+        .map(|i| {
+            if i == at {
+                format!("2026-01-01 12:{:02}:{:02} {marker} worker {i} stopped\n", i / 60, i % 60)
+            } else {
+                format!(
+                    "2026-01-01 12:{:02}:{:02} INFO worker {i} processed batch {}\n",
+                    i / 60,
+                    i % 60,
+                    i * 7
+                )
+            }
+        })
+        .collect()
+}
+
+/// `text` as the Read tool returns it (`N\tline`).
+fn numbered(text: &str) -> String {
+    text.lines()
+        .enumerate()
+        .map(|(i, l)| format!("{}\t{l}\n", i + 1))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn auto_compaction_mid_task() {
+    // Compact at 60% of the 16k window. The session starts from a saved history
+    // with two long file reads (about 70% of the window, but only two tool
+    // outputs, so clearing them can't help): the first request of the next task
+    // must be preceded by a model summary, whatever tools the model picks.
+    let Some(mut h) = Harness::start(
+        "autocompact",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            coding_model: true,
+            env: &[("LLAMA_CODE_COMPACT_AT", "0.6")],
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let log1 = log_text("ERROR-CODE", 137);
+    let log2 = log_text("WARN-CODE", 58);
+    std::fs::write(h.project.join("big_log.txt"), &log1).unwrap();
+    std::fs::write(h.project.join("big_log2.txt"), &log2).unwrap();
+    let read = |id: &str, file: &str| {
+        serde_json::json!({"role": "assistant", "tool_calls": [{"id": id, "type": "function",
+            "function": {"name": "Read", "arguments": format!("{{\"file_path\":\"{file}\"}}")}}]})
+    };
+    let reply = |t: &str| serde_json::json!({"role": "assistant", "content": t});
+    let messages = serde_json::json!([
+        {"role": "user", "content": "Session rule: every file you create must begin with the exact line `# owner: team-heron`. First task: read big_log.txt and tell me the line number of the line that contains ERROR-CODE. Reply with just the number."},
+        read("r1", "big_log.txt"),
+        {"role": "tool", "tool_call_id": "r1", "content": numbered(&log1)},
+        reply("137"),
+        {"role": "user", "content": "Now read big_log2.txt and tell me the line number of the line that contains WARN-CODE. Reply with just the number."},
+        read("r2", "big_log2.txt"),
+        {"role": "tool", "tool_call_id": "r2", "content": numbered(&log2)},
+        reply("58"),
+    ]);
+    h.open_saved_session("autocompact-session", "Log line numbers", messages);
+
+    h.send_prompt(
+        "Create the file report.py: a Python script that prints the two line numbers you found, one per line. Then run it with python3 and show me the output.",
+    );
+    h.wait_js(
+        "automatic compaction",
+        "[...document.querySelectorAll('.compact-label')].some(e => e.textContent.includes('automatically'))",
+        300,
+    );
+    h.wait_idle(400);
+    let report = std::fs::read_to_string(h.project.join("report.py")).expect("report.py written");
+    // What the compaction kept, for failures.
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(h.sessions.join("autocompact-session.json")).unwrap(),
+    )
+    .unwrap();
+    let diag = saved["compactions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| format!("--- compaction at {} ---\n{}\n{}", c["at"], c["summary"], c["ledger"]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(saved["compactions"][0]["at"], 8, "summarized up to the new task\n{diag}");
+    assert!(
+        report.trim_start().starts_with("# owner: team-heron"),
+        "the session rule from the first message survives compaction:\n{report}\n{diag}"
+    );
+    assert!(report.contains("137") && report.contains("58"), "{report}\n{diag}");
+
+    h.send_prompt(
+        "Without using any tools: what rule did I give you for files you create? Reply in one short sentence.",
+    );
+    h.wait_idle(300);
+    h.wait_js(
+        "rule remembered",
+        "[...document.querySelectorAll('.transcript .md')].pop()?.textContent.includes('team-heron')",
+        10,
+    );
+    // The divider shows what the app recorded.
+    h.js("document.querySelector('.compact-line').click(); return true;");
+    h.wait_js(
+        "ledger quotes the rule",
+        "[...document.querySelectorAll('.compact-summary')].some(e => e.textContent.includes('Recorded state') && e.textContent.includes('team-heron'))",
+        5,
+    );
+    h.screenshot("done");
+    h.kill_app_and_check_server_exits();
+}
+
 impl Harness {
+    /// Save a session with these messages and restart the app on it.
+    fn open_saved_session(&mut self, id: &str, title: &str, messages: Value) {
+        let session = serde_json::json!({
+            "id": id,
+            "title": title,
+            "project": self.project,
+            "created": "2026-11-24T10:00:00+00:00",
+            "updated": "2026-11-24T10:00:00+00:00",
+            "messages": messages,
+        });
+        std::fs::write(self.sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+        self.stop_app();
+        let cfg: String = std::fs::read_to_string(&self.cfg_file)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("last_session"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&self.cfg_file, format!("last_session = \"{id}\"\n{cfg}\n")).unwrap();
+        self.launch_app();
+        self.wait_js(
+            "saved session open",
+            &format!("!!document.querySelector('.user-bubble') && document.title !== '' && document.body.innerText.includes({title:?})"),
+            30,
+        );
+    }
+
     fn config(&self) -> toml::Value {
         toml::from_str(&std::fs::read_to_string(&self.cfg_file).unwrap()).unwrap()
     }
