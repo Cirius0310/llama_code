@@ -9,6 +9,10 @@
 
 const HOST = 'com.llama_code.browser';
 const VERSION = chrome.runtime.getManifest().version;
+// The version of this code. Chrome can go on running an older copy of the code
+// after the extension's files were updated (it reads the new manifest when it
+// starts, but keeps the code it had): the app checks this and has it reload.
+const CODE = '1.5.2';
 
 let port = null;
 
@@ -25,7 +29,7 @@ function connect() {
     void chrome.runtime.lastError;
     port = null;
   });
-  port.postMessage({ type: 'hello', version: VERSION, userAgent: navigator.userAgent });
+  port.postMessage({ type: 'hello', version: VERSION, code: CODE, userAgent: navigator.userAgent });
 }
 
 // The host can be missing (the app isn't set up yet) or exit; keep trying.
@@ -40,9 +44,24 @@ function reply(msg) {
   if (port) port.postMessage(msg);
 }
 
+// Every request gets an answer, also when something in here fails.
 async function onMessage(msg) {
+  try {
+    await handle(msg);
+  } catch (e) {
+    if (msg.id !== undefined) reply({ id: msg.id, ok: false, error: String((e && e.message) || e) });
+  }
+}
+
+// A window call that may never finish (seen on Wayland) must not hold up an
+// answer: `null` after `ms`.
+function within(ms, promise) {
+  return Promise.race([promise, new Promise((r) => setTimeout(() => r(null), ms))]);
+}
+
+async function handle(msg) {
   if (msg.type === 'ping') {
-    reply({ id: msg.id, ok: true, version: VERSION, userAgent: navigator.userAgent });
+    reply({ id: msg.id, ok: true, version: VERSION, code: CODE, userAgent: navigator.userAgent });
   } else if (msg.type === 'reload') {
     // The app updated the extension's files: load them.
     reply({ id: msg.id, ok: true });
@@ -50,10 +69,12 @@ async function onMessage(msg) {
   } else if (msg.type === 'adopt') {
     await adopt();
   } else if (msg.type === 'used') {
-    // Also any window of the user's showing now: this worker may have started
-    // after they used Chrome (the extension reloaded after an update).
-    const showing = (await chrome.windows.getAll()).some((w) => !ours.has(w.id) && w.state !== 'minimized');
-    reply({ id: msg.id, ok: true, used: used || showing });
+    // From what the user did, not from window states: on Wayland a minimized
+    // window can still say "maximized".
+    const all = await within(2000, chrome.windows.getAll());
+    // How the windows look, for diagnosis (no addresses or titles).
+    const windows = (all || []).map((w) => ({ state: w.state, type: w.type, focused: w.focused, ours: ours.has(w.id) }));
+    reply({ id: msg.id, ok: true, used, windows });
   } else if (msg.type === 'load') {
     try {
       reply({ id: msg.id, ok: true, ...(await load(msg.url, msg)) });
@@ -67,32 +88,44 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // The windows pages are loading in right now.
 const ours = new Set();
+// The title of page.html, which every page window shows first.
+const PAGE_TITLE = 'Llama Code: loading a page';
 
 // ---- a Chrome the app opened for its pages: its first windows are minimized,
 // and the app closes it again later unless the user used it meanwhile.
 
 let adoptUntil = 0;
 let used = false;
+// The windows Chrome opened at its start, kept minimized for a few seconds.
+const startup = new Set();
+// Page windows being created: Chrome reports them before `create` returns.
+let creating = 0;
 
 async function adopt() {
-  // Windows Chrome opens while starting up can come a moment after this.
-  adoptUntil = Date.now() + 4000;
-  for (const w of await chrome.windows.getAll()) {
-    if (!ours.has(w.id) && w.state !== 'minimized') {
-      await chrome.windows.update(w.id, { state: 'minimized' }).catch(() => {});
-    }
+  adoptUntil = Date.now() + 6000;
+  for (const w of (await within(2000, chrome.windows.getAll())) || []) {
+    if (!ours.has(w.id)) startup.add(w.id);
+  }
+  // On Wayland, a window minimized before the compositor shows it stays up:
+  // ask a few times while Chrome starts.
+  for (const delay of [0, 500, 1000, 2000, 3000, 4500, 6000]) {
+    setTimeout(() => {
+      for (const id of startup) chrome.windows.update(id, { state: 'minimized' }).catch(() => {});
+    }, delay);
   }
 }
 
 chrome.windows.onCreated.addListener((w) => {
-  // The app's page windows are created minimized.
-  if (w.state === 'minimized' || ours.has(w.id)) return;
+  if (creating > 0 || ours.has(w.id)) return;
   if (Date.now() < adoptUntil) {
+    startup.add(w.id);
     chrome.windows.update(w.id, { state: 'minimized' }).catch(() => {});
   } else {
     used = true;
   }
 });
+
+chrome.windows.onRemoved.addListener((id) => startup.delete(id));
 
 chrome.windows.onFocusChanged.addListener((id) => {
   if (id !== chrome.windows.WINDOW_ID_NONE && !ours.has(id) && Date.now() >= adoptUntil) used = true;
@@ -154,14 +187,30 @@ async function load(url, opts) {
   };
   chrome.webNavigation.onErrorOccurred.addListener(onError);
   try {
-    const w = await chrome.windows.create({
-      url: 'about:blank',
-      focused: false,
-      state: opts.windowState || 'minimized',
-    });
+    creating += 1;
+    let w;
+    try {
+      // First a page of ours, whose title the desktop (KWin) keeps minimized:
+      // Chrome can't minimize its windows on Wayland.
+      w = await chrome.windows.create({
+        url: chrome.runtime.getURL('page.html'),
+        focused: false,
+        state: opts.windowState || 'minimized',
+      });
+    } finally {
+      creating -= 1;
+    }
     windowId = w.id;
     ours.add(windowId);
     tabId = w.tabs[0].id;
+    // Let the window show that page's title first (the desktop knows it by it),
+    // and give the desktop a moment.
+    for (let i = 0; i < 20; i++) {
+      const t = await chrome.tabs.get(tabId).catch(() => null);
+      if (t && t.status === 'complete' && t.title === PAGE_TITLE) break;
+      await sleep(50);
+    }
+    await sleep(100);
     await chrome.tabs.update(tabId, { url });
     let last = -1;
     let steady = 0;
@@ -188,6 +237,9 @@ async function load(url, opts) {
         if (!raised && Date.now() - checkSince > 3000) {
           raised = true;
           await chrome.windows.update(windowId, { state: 'normal', focused: false }).catch(() => {});
+          // On KDE, KWin brings it up (the host asks it).
+          const tab = await chrome.tabs.get(tabId).catch(() => null);
+          if (port && tab && tab.title) port.postMessage({ type: 'raise', title: tab.title });
           checkTimeout = Math.max(checkTimeout, 25000);
           pageTimeout += 10000;
         }

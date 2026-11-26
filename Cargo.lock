@@ -3152,6 +3152,7 @@ dependencies = [
  "encoding_rs",
  "futures",
  "gdk",
+ "gio",
  "glib",
  "globset",
  "gtk",

@@ -27,11 +27,20 @@ with an NVIDIA GPU.
   key fixes its id; one minimized normal window per page (an active tab would un-minimize a
   shared one; no tab groups: Chrome saves them to the bookmarks bar; visits stay in the
   history, the user wants them); when Chrome is closed the app opens it normally and writes
-  its pid to `started-chrome` next to the socket; the host in that Chrome has the extension
-  minimize its windows ("adopt") and closes it (SIGTERM) after `LLAMA_CODE_CHROME_IDLE_SECS`
-  unless the extension reports the user used it ("used": a window of theirs created or
-  focused). Not `--no-startup-window`: started that way Chrome never loads the profile, so
-  the extension never runs; `llama_code native-host` is Chrome's native messaging host, relaying
+  its pid to `started-chrome` next to the socket; the host in that Chrome (if it starts
+  within a minute of that) has its windows minimized ("adopt") and closes it (SIGTERM) after
+  `LLAMA_CODE_CHROME_IDLE_SECS` unless the extension reports the user used it ("used": a
+  window of theirs created or focused; not window states, which lie on Wayland). Not
+  `--no-startup-window`: started that way Chrome never loads the profile, so the extension
+  never runs. Chrome can't minimize its windows on Wayland (`chrome.windows` minimized is a
+  no-op on the user's KDE), so `kwin.rs` has KWin do it over D-Bus: the host loads a KWin
+  script that minimizes that Chrome's windows titled `kwin::PAGE_TITLE` (each page window
+  opens `page.html` first and waits for its title) and, when adopting, all its windows for
+  6 s; bot checks raise their window through a one-off script (`LLAMA_CODE_NO_KWIN` turns
+  this off; the GUI tests set it). Chrome can keep running an extension's old code after its
+  files change (it reads the new manifest at start but not the code), so the code carries
+  its own version (`CODE` in background.js, checked against the manifest in a unit test)
+  and the app reloads the extension when "ping" reports another; `llama_code native-host` is Chrome's native messaging host, relaying
   between the extension (stdin/stdout frames) and app clients on a Unix socket; the app
   rewrites the extension's files at start and asks it to reload when its version differs;
   `setup-chrome`, Settings → Web and `install` write the files and the host manifest),

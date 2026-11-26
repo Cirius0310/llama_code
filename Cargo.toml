@@ -46,6 +46,8 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 glib = "0.18"
 gtk = "0.18"
 gdk = "0.18"
+# D-Bus to KWin: minimizing the windows Chrome opens for pages (Chrome can't on Wayland).
+gio = "0.18"
 
 [dev-dependencies]
 tempfile = "3"

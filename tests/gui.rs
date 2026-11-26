@@ -449,6 +449,8 @@ impl Harness {
             ("LLAMA_CODE_CHROME_SOCKET", root.join("chrome.sock")),
             // A Chrome the app starts uses the test's throwaway profile.
             ("LLAMA_CODE_CHROME_USER_DATA", root.join("chrome-user")),
+            // Its native host must not script the user's KWin (it shares their D-Bus).
+            ("LLAMA_CODE_NO_KWIN", PathBuf::from("1")),
         ]
     }
 
@@ -1523,8 +1525,9 @@ impl TestChrome {
             .arg("about:blank")
             .env_remove("WAYLAND_DISPLAY")
             .env("DISPLAY", &h.display)
-            // The native host Chrome starts finds the test's socket.
+            // The native host Chrome starts finds the test's socket, and leaves KWin be.
             .env("LLAMA_CODE_CHROME_SOCKET", &env["LLAMA_CODE_CHROME_SOCKET"])
+            .env("LLAMA_CODE_NO_KWIN", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1803,9 +1806,10 @@ fn your_chrome_opens_minimized_and_closes_when_idle() {
     wait_until("the socket to go", 5, &|| !env["LLAMA_CODE_CHROME_SOCKET"].exists());
 
     // Opened again, and this time the user opens a window of their own: it stays.
-    let out = fetch("12");
+    let out = fetch("14");
     assert!(out.contains("Loaded in: the user's own Chrome"), "{out}");
-    sleep(Duration::from_secs(5));
+    // After the first seconds, in which Chrome's own startup windows are minimized.
+    sleep(Duration::from_secs(8));
     let opened = Command::new(&wrapper)
         .arg(format!("--user-data-dir={}", user_dir.display()))
         .arg("about:blank")

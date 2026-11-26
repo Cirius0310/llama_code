@@ -86,8 +86,10 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
     extension and registers the host; then in Chrome open `chrome://extensions`, turn on
     Developer mode and **Load unpacked** `~/.local/share/llama_code/browser/extension`.
     `llama_code setup-chrome` says whether it is connected. When Chrome is closed, the app
-    opens it as usual and the extension minimizes it at once; the native host closes it
-    again after 5 idle minutes, unless you used it meanwhile (opened or focused a window).
+    opens it as usual and minimizes it at once; the native host closes it again after 5 idle
+    minutes, unless you used it meanwhile (opened or focused a window). Chrome can't minimize
+    its own windows on Wayland, so on KDE Plasma the host has KWin do it (a small KWin script
+    while the host runs: page windows open on a page titled "Llama Code: loading a page").
     If the extension doesn't connect, that Chrome is closed again, the separate Chrome stands
     in, and the app doesn't try again for 10 minutes.
   - **Separate**: a hidden headless Chrome of the app's own with a fresh profile (no logins),

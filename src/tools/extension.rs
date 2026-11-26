@@ -28,6 +28,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use super::chrome::{self, Rendered};
+use super::kwin;
 
 pub const HOST_NAME: &str = "com.llama_code.browser";
 /// Fixed by the public key in the extension's manifest.
@@ -35,6 +36,7 @@ pub const EXTENSION_ID: &str = "epgljopfbmecbooldgjbfnknbkkoepja";
 
 const MANIFEST: &str = include_str!("../../assets/chrome-extension/manifest.json");
 const BACKGROUND: &str = include_str!("../../assets/chrome-extension/background.js");
+const PAGE: &str = include_str!("../../assets/chrome-extension/page.html");
 const ICONS: &[(&str, &[u8])] = &[
     ("icon16.png", include_bytes!("../../assets/icons/llama-code-16.png")),
     ("icon48.png", include_bytes!("../../assets/icons/llama-code-48.png")),
@@ -103,6 +105,7 @@ pub fn write_extension() -> io::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("manifest.json"), MANIFEST)?;
     std::fs::write(dir.join("background.js"), BACKGROUND)?;
+    std::fs::write(dir.join("page.html"), PAGE)?;
     for (name, bytes) in ICONS {
         std::fs::write(dir.join(name), bytes)?;
     }
@@ -230,23 +233,50 @@ pub async fn run_host() -> anyhow::Result<()> {
     // A Chrome the app opened: minimized at once, closed again when idle. Only
     // just after it opened: a host started later (the extension reloaded after an
     // update) must not minimize windows the user may be using by then.
+    // Closing it is for this host only: one started later doesn't know what the
+    // user did before it (the extension forgets on reload), so it leaves Chrome be.
     let marker = std::fs::read_to_string(started_marker()).unwrap_or_default();
-    let mut idle_quit = started_by_app(&marker, std::os::unix::process::parent_id())
-        .then(|| IdleQuit::new(idle_limit()));
     let marker_age = std::fs::metadata(started_marker())
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok());
-    if idle_quit.is_some() && marker_age.is_some_and(|a| a < Duration::from_secs(60)) {
+    let adopt = started_by_app(&marker, std::os::unix::process::parent_id())
+        && marker_age.is_some_and(|a| a < Duration::from_secs(60));
+    let mut idle_quit = adopt.then(|| IdleQuit::new(idle_limit()));
+    if adopt {
         let _ = to_chrome.send(json!({ "type": "adopt" }));
+    }
+    // On KDE, KWin keeps the page windows minimized (Chrome can't on Wayland).
+    let chrome_pid = std::os::unix::process::parent_id();
+    // Named for this host too: one exiting while the next starts (the extension
+    // reloading) must not unload the next one's script.
+    let script = format!("llama-code-{chrome_pid}-{}", std::process::id());
+    let scripts_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    {
+        let (name, dir) = (script.clone(), scripts_dir.clone());
+        tokio::task::spawn_blocking(move || {
+            kwin::run_script(&dir, &name, &kwin::keep_minimized_script(chrome_pid, adopt))
+        });
     }
     let mut from_chrome = {
         let (waiters, hello) = (waiters.clone(), hello.clone());
+        let scripts_dir_for_raise = path.parent().map(Path::to_path_buf).unwrap_or_default();
         tokio::spawn(async move {
             let mut stdin = tokio::io::stdin();
             while let Ok(Some(mut m)) = read_frame(&mut stdin).await {
                 if m["type"] == "hello" {
                     *hello.lock().unwrap() = m;
+                    continue;
+                }
+                // A page window with a bot check that wants the user: up with it.
+                if m["type"] == "raise" {
+                    let title = m["title"].as_str().unwrap_or("").to_string();
+                    let (dir, pid) = (scripts_dir_for_raise.clone(), std::os::unix::process::parent_id());
+                    if !title.is_empty() {
+                        tokio::task::spawn_blocking(move || {
+                            kwin::run_once(&dir, &format!("llama-code-raise-{pid}"), &kwin::raise_script(pid, &title))
+                        });
+                    }
                     continue;
                 }
                 let Some(id) = m["id"].as_u64() else { continue };
@@ -295,6 +325,7 @@ pub async fn run_host() -> anyhow::Result<()> {
             }
         }
     }
+    let _ = tokio::task::spawn_blocking(move || kwin::stop_script(&scripts_dir, &script)).await;
     // Chrome closed the connection (it quit, or the extension reloaded). A new
     // host may already have taken the socket's place.
     if std::fs::metadata(&path).map(|m| m.ino()).ok() == ours {
@@ -488,18 +519,26 @@ pub fn chrome_version(user_agent: &str) -> Option<&str> {
 
 static CURRENT: AtomicBool = AtomicBool::new(false);
 
-/// Make sure the extension running in Chrome is the one this app ships (its
-/// files were rewritten on update; Chrome loads them when it reloads).
+/// The version of the code the extension runs, asked of the code itself: Chrome
+/// can go on running an older copy after the files were updated (it reads the
+/// new manifest at start but keeps the code), and older code doesn't say.
+async fn running_code() -> Result<String, Error> {
+    let v = request(json!({ "id": 1, "type": "ping" }), Duration::from_secs(5)).await?;
+    Ok(v["code"].as_str().unwrap_or("").to_string())
+}
+
+/// Make sure the extension code running in Chrome is the one this app ships
+/// (its files were rewritten on update; Chrome loads them when it reloads).
 async fn ensure_current() -> Result<(), Error> {
     if CURRENT.load(Ordering::SeqCst) {
         return Ok(());
     }
-    if status().await?.version != version() {
+    if running_code().await? != version() {
         let _ = request(json!({ "id": 1, "type": "reload" }), Duration::from_secs(5)).await;
         let t = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            if status().await.is_ok_and(|s| s.version == version()) {
+            if running_code().await.is_ok_and(|c| c == version()) {
                 break;
             }
             if t.elapsed() > Duration::from_secs(20) {
@@ -661,6 +700,8 @@ mod tests {
         assert_eq!(id, EXTENSION_ID);
         assert_eq!(m["manifest_version"], 3);
         assert_eq!(version(), m["version"].as_str().unwrap());
+        // The code says its own version, which must be the manifest's.
+        assert!(BACKGROUND.contains(&format!("const CODE = '{}';", version())), "bump CODE in background.js with the manifest version");
     }
 
     #[test]
@@ -672,6 +713,9 @@ mod tests {
         assert_eq!(m["allowed_origins"], json!([format!("chrome-extension://{EXTENSION_ID}/")]));
         // The extension connects to this name.
         assert!(BACKGROUND.contains(&format!("'{HOST_NAME}'")));
+        // Page windows open on the page KWin knows them by.
+        assert!(BACKGROUND.contains("getURL('page.html')"));
+        assert!(PAGE.contains(&format!("<title>{}</title>", kwin::PAGE_TITLE)));
     }
 
     #[tokio::test]

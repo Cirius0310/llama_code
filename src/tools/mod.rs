@@ -4,6 +4,7 @@ pub mod bash;
 pub mod chrome;
 pub mod extension;
 pub mod fs;
+pub mod kwin;
 pub mod search;
 pub mod tasks;
 pub mod web;
