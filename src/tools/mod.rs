@@ -1,9 +1,10 @@
-//! Tools exposed to the model: file ops, shell, search, and a task list.
+//! Tools exposed to the model: file ops, shell, search, web pages, and a task list.
 
 pub mod bash;
 pub mod fs;
 pub mod search;
 pub mod tasks;
+pub mod web;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -223,6 +224,14 @@ pub fn definitions() -> Vec<Value> {
             }}),
         ),
         tool(
+            "WebFetch",
+            "Fetch web pages (http/https) and read their content: the main text of HTML pages as Markdown (menus, ads and scripts left out), plain text, JSON, the text of PDFs, or an image for you to look at. Requests look like a normal Chrome browser. Long pages are cut: call again with `offset` to read on. Pages that only show content with JavaScript, or that are behind a bot check (CAPTCHA), can't be read; look for the information elsewhere then. Pages are cached for 15 minutes.",
+            json!({"type":"object","properties":{
+                "urls":{"type":"array","items":{"type":"string"},"description":"One or more URLs (at most 10), fetched in parallel"},
+                "offset":{"type":"integer","description":"Character offset to continue a long page from (the number the previous call gave)"}
+            },"required":["urls"]}),
+        ),
+        tool(
             "TodoWrite",
             "Create or update the task list for the current work. Send the whole list each time. Use it for multi-step tasks; keep exactly one item in_progress.",
             json!({"type":"object","properties":{
@@ -281,6 +290,15 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
             if p.is_empty() { ".".into() } else { p }
         }
         "TaskOutput" | "TaskStop" => s(args, "task_id").to_string(),
+        "WebFetch" => match web::urls(args).as_slice() {
+            [] => String::new(),
+            [one] => one.clone(),
+            many => format!(
+                "{} pages: {}",
+                many.len(),
+                many.iter().map(|u| web::host_of(u)).collect::<Vec<_>>().join(", ")
+            ),
+        },
         "History" => match args.get("message").filter(|v| !v.is_null()) {
             Some(m) => format!("message {}", m.as_str().map_or_else(|| m.to_string(), str::to_string)),
             None => s(args, "query").to_string(),
@@ -314,8 +332,9 @@ pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutpu
         "TodoWrite" => todo_write(&args, ctx),
         "TaskOutput" => bash::task_output(&args, ctx).await,
         "TaskStop" => bash::task_stop(&args, ctx).await,
+        "WebFetch" => web::run(&args, ctx).await,
         other => ToolOutput::err(format!(
-            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, TodoWrite, History"
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, TodoWrite, History"
         )),
     };
     ToolOutput {

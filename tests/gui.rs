@@ -1317,6 +1317,137 @@ fn permission_prompt_allow_and_deny() {
     h.screenshot("done");
 }
 
+/// A small HTTP server for WebFetch tests. Serves `pages` (path, content type,
+/// body) and keeps the head of every request it gets.
+fn serve_pages(pages: Vec<(&'static str, &'static str, String)>) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_string();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            seen.lock().unwrap().push(head);
+            let (status, ctype, body) = match pages.iter().find(|p| p.0 == path) {
+                Some((_, ctype, body)) => ("200 OK", *ctype, body.clone()),
+                None => ("404 Not Found", "text/plain", "not found".to_string()),
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (port, log)
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn web_fetch_asks_per_site_and_reads_pages() {
+    let Some(h) = Harness::start(
+        "webfetch",
+        Opts {
+            mode: "ask",
+            ..Opts::model()
+        },
+    ) else {
+        return;
+    };
+    let article = "<html><head><title>Field notes</title></head><body>\
+        <nav><a href=\"/\">Home</a> <a href=\"/about\">About</a></nav>\
+        <article><h1>Field notes</h1>\
+        <p>We walked along the shore of the lake in the early morning and counted the birds that were feeding in the shallow water near the reeds.</p>\
+        <p>Most of them were herons, standing still for minutes at a time before striking at the fish. The secret code word is PELICAN-7.</p>\
+        <p>Later the wind picked up and most of the birds moved to the far side of the lake, where the water is calmer and the reeds are taller.</p>\
+        </article><footer>Copyright notice</footer></body></html>";
+    let (port, log) = serve_pages(vec![
+        ("/notes", "text/html; charset=utf-8", article.to_string()),
+        ("/count", "text/plain", "There are 4182 herons on the lake.".to_string()),
+    ]);
+
+    // Ask mode: the first fetch from a site asks, naming the site.
+    h.send_prompt(&format!(
+        "Use the WebFetch tool to read http://127.0.0.1:{port}/notes and reply with only the secret code word written on that page."
+    ));
+    h.wait_js(
+        "permission card for WebFetch",
+        "document.querySelector('.perm-card .perm-q')?.textContent === 'Allow fetching 127.0.0.1?'",
+        240,
+    );
+    assert!(h.js_bool(&format!(
+        "document.querySelector('.perm-card .perm-urls').textContent.includes('127.0.0.1:{port}/notes')"
+    )));
+    assert!(log.lock().unwrap().is_empty(), "fetched before permission was granted");
+    h.screenshot("permission");
+    h.click_text(".perm-actions .btn", "Always allow 127.0.0.1");
+    h.wait_idle(240);
+    h.wait_js(
+        "answer from the page",
+        "[...document.querySelectorAll('.transcript .md')].pop()?.textContent.includes('PELICAN-7')",
+        10,
+    );
+    // The request went out looking like Chrome.
+    let first = log.lock().unwrap().first().cloned().expect("the page was requested");
+    assert!(first.contains("Chrome/"), "user agent: {first}");
+    assert!(first.to_ascii_lowercase().contains("sec-ch-ua"), "headers: {first}");
+    // The tool line names the site.
+    h.wait_js(
+        "group summary",
+        "[...document.querySelectorAll('.tg-text')].some(t => /fetched 127\\.0\\.0\\.1/i.test(t.textContent))",
+        10,
+    );
+    assert!(h.js_bool("[...document.querySelectorAll('.tg-name')].some(n => n.textContent === '127.0.0.1')"));
+
+    // The site is allowed for the rest of the session: no second prompt.
+    h.send_prompt(&format!(
+        "Use WebFetch to read http://127.0.0.1:{port}/count and reply with only the number of herons."
+    ));
+    let t = Instant::now();
+    while !h.js_bool("!!document.querySelector('.cmp-icon.stop')") && t.elapsed() < Duration::from_secs(10) {
+        sleep(Duration::from_millis(100));
+    }
+    while h.js_bool("!!document.querySelector('.cmp-icon.stop')") && t.elapsed() < Duration::from_secs(240) {
+        assert!(
+            !h.js_bool("!!document.querySelector('.perm-card')"),
+            "asked again for an allowed site"
+        );
+        sleep(Duration::from_millis(200));
+    }
+    h.wait_idle(60);
+    h.wait_js(
+        "second answer",
+        "[...document.querySelectorAll('.transcript .md')].pop()?.textContent.includes('4182')",
+        10,
+    );
+    assert!(log.lock().unwrap().iter().any(|r| r.starts_with("GET /count")));
+    // Expanded, the first fetch is titled by its site and opens to the page text.
+    h.click(".tool-group > .muted-line");
+    h.wait_js("steps listed", "document.querySelectorAll('.tg-panel .step').length >= 1", 5);
+    h.click_text(".tg-panel .step-head", "Fetched 127.0.0.1");
+    h.wait_js(
+        "page text shown",
+        "[...document.querySelectorAll('.tg-panel .step-output')].some(o => o.textContent.includes('PELICAN-7') && o.textContent.includes('Title: Field notes'))",
+        5,
+    );
+    assert!(
+        !h.js_bool("[...document.querySelectorAll('.tg-panel .step-output')].some(o => o.textContent.includes('Copyright notice'))"),
+        "the footer is left out"
+    );
+    h.screenshot("done");
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
 fn queued_message_is_sent_after_current_run() {

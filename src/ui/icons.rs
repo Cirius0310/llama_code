@@ -69,6 +69,9 @@ fn path_for(name: &str) -> &'static str {
         "enter" => r#"<path d="M20 5v7a3 3 0 0 1-3 3H5"/><path d="m9 10-5 5 5 5"/>"#,
         "code" => r#"<path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/>"#,
         "outline" => r#"<path d="M4 6h16M8 12h12M8 18h12"/>"#,
+        "globe" => {
+            r#"<circle cx="12" cy="12" r="9"/><path d="M12 3a13 13 0 0 0 0 18 13 13 0 0 0 0-18M3 12h18"/>"#
+        }
         "tasks" => r#"<path d="M12 2.5 21.5 12 12 21.5 2.5 12Z"/><path d="M12 8v4l2 2"/>"#,
         _ => r#"<circle cx="12" cy="12" r="8"/>"#,
     }

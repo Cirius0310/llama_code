@@ -87,6 +87,16 @@ pub enum Command {
         #[arg(long)]
         model: Option<PathBuf>,
     },
+    /// Fetch web pages the way the WebFetch tool does and print what the model sees.
+    Fetch {
+        urls: Vec<String>,
+        /// Character offset into long pages.
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        /// Print the response as it came (status, headers, body) instead.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Show what the app reads from a model file (effort levels, sampling defaults, vision).
     Info {
         /// Model path (default: the configured model).
@@ -135,6 +145,35 @@ pub async fn main(cmd: Command) -> Result<()> {
                     m.path.display(),
                     m.source
                 );
+            }
+            Ok(())
+        }
+        Command::Fetch { urls, raw: true, .. } => {
+            for u in urls {
+                let url = tools::web::parse_url(&u).map_err(|e| anyhow!(e))?;
+                match tools::web::fetch_raw(&url).await {
+                    Ok(r) => {
+                        println!("HTTP {} {}", r.status, r.url);
+                        for (k, v) in &r.headers {
+                            println!("{k}: {}", v.to_str().unwrap_or("?"));
+                        }
+                        println!("\n{}", String::from_utf8_lossy(&r.body));
+                    }
+                    Err(e) => println!("{u}: {e:?}"),
+                }
+            }
+            Ok(())
+        }
+        Command::Fetch { urls, offset, .. } => {
+            let ctx = tools::ToolContext::new(std::env::current_dir()?);
+            let args = serde_json::json!({ "urls": urls, "offset": offset });
+            let out = tools::execute("WebFetch", &args.to_string(), &ctx).await;
+            println!("{}", out.content);
+            if !out.images.is_empty() {
+                println!("[{} image(s) attached]", out.images.len());
+            }
+            if out.is_error {
+                std::process::exit(1);
             }
             Ok(())
         }

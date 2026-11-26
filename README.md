@@ -63,8 +63,17 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
 - OpenAI-style tool calling via `llama-server --jinja` with the tools `Read`, `Write`, `Edit`,
   `LS`, `Glob`, `Grep`, `Bash` (persistent working directory, timeouts, `run_in_background`
   for servers and long jobs), `TaskOutput` / `TaskStop` (check on or stop a background
-  command), `TodoWrite` and `History` (search and read the full conversation, including what
-  compaction took out of the prompt).
+  command), `WebFetch` (below), `TodoWrite` and `History` (search and read the full
+  conversation, including what compaction took out of the prompt).
+- **WebFetch** reads web pages: requests carry Chrome's TLS and HTTP/2 fingerprint and headers
+  ([wreq](https://github.com/0x676e67/wreq)), which gets past the passive checks that turn away
+  ordinary HTTP clients. HTML is cut down to its main content (Mozilla Readability's method,
+  via `dom_smoothie`) and returned as Markdown with shortened links; it also reads text, JSON,
+  PDFs (with `pdftotext`) and images. Pages behind an active bot check (Cloudflare's "Just a
+  moment…", CAPTCHAs, Reddit's JavaScript check) or rendered by JavaScript are reported as such,
+  so the model looks elsewhere. Long pages come in parts (`offset`), with the full text saved
+  for Read/Grep. `llama_code fetch <url>` prints what the model would get (`--raw`: the
+  response itself).
 - Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`. The system
   prompt is built once per session, so editing them (or the date changing) doesn't make
   llama-server reprocess the conversation.
@@ -92,7 +101,8 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   `/compact` (or the context ring menu) compacts on demand, optionally with a focus
   (`/compact the parser work`); the context menu also breaks down what the context is made of.
 - **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session "always
-  allow" rules (per tool, or per program for Bash).
+  allow" rules (per tool, per program for Bash, per site for WebFetch). Plan mode asks before
+  fetching pages instead of refusing.
 
 ### Models and llama.cpp
 
@@ -122,7 +132,9 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
 
 ## Requirements
 
-- Rust (stable), `git`, `cmake`, a C/C++ compiler (`ninja` optional)
+- Rust (stable), `git`, `cmake`, a C/C++ compiler (`ninja` optional), libclang (BoringSSL's
+  bindings for WebFetch; Debian: `libclang1-19 libclang-common-19-dev` or `libclang-dev`)
+- `libssl-dev` (OpenSSL, which the webview's WebSocket code links); `poppler-utils` for PDFs
 - Linux WebView deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev`
 - For GPU: CUDA toolkit (`/usr/local/cuda/bin/nvcc` is found automatically) or Vulkan SDK
 

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tools::{is_edit, is_read_only};
+use crate::tools::{is_edit, is_read_only, web};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +71,22 @@ pub fn rule_key(tool: &str, args: &Value) -> String {
     }
 }
 
+/// The rules a call needs to run without asking: one per site for WebFetch
+/// (`WebFetch(docs.rs)`), else the single `rule_key`.
+pub fn rule_keys(tool: &str, args: &Value) -> Vec<String> {
+    if tool != "WebFetch" {
+        return vec![rule_key(tool, args)];
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for u in web::urls(args) {
+        let k = format!("WebFetch({})", web::host_of(&u));
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
 pub fn decide(
     mode: PermissionMode,
     tool: &str,
@@ -82,7 +98,8 @@ pub fn decide(
     }
     match mode {
         PermissionMode::Bypass => Decision::Allow,
-        PermissionMode::Plan => Decision::Deny(
+        // Reading web pages changes nothing, so plan mode asks for it like ask mode.
+        PermissionMode::Plan if tool != "WebFetch" => Decision::Deny(
             "Plan mode is read-only: describe the changes you would make instead of making them."
                 .into(),
         ),
@@ -94,7 +111,8 @@ pub fn decide(
                     .get("command")
                     .and_then(|c| c.as_str())
                     .is_some_and(|c| c.contains([';', '&', '|', '`', '$', '>', '<', '\n']));
-            if !compound && always.contains(&rule_key(tool, args)) {
+            let keys = rule_keys(tool, args);
+            if !compound && !keys.is_empty() && keys.iter().all(|k| always.contains(k)) {
                 Decision::Allow
             } else {
                 Decision::Ask
@@ -136,6 +154,27 @@ mod tests {
             decide(PermissionMode::Bypass, "Bash", &bash, &none),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn web_fetch_is_allowed_per_site() {
+        let none = HashSet::new();
+        let one = json!({"urls": ["https://docs.rs/wreq"]});
+        let two = json!({"urls": ["https://www.docs.rs/a", "github.com/o/r"]});
+        assert_eq!(rule_keys("WebFetch", &one), ["WebFetch(docs.rs)"]);
+        assert_eq!(rule_keys("WebFetch", &two), ["WebFetch(docs.rs)", "WebFetch(github.com)"]);
+        assert_eq!(decide(PermissionMode::Ask, "WebFetch", &one, &none), Decision::Ask);
+        // Plan mode asks instead of refusing: fetching changes nothing.
+        assert_eq!(decide(PermissionMode::Plan, "WebFetch", &one, &none), Decision::Ask);
+        assert_eq!(decide(PermissionMode::Bypass, "WebFetch", &two, &none), Decision::Allow);
+        let mut always = HashSet::new();
+        always.insert("WebFetch(docs.rs)".to_string());
+        assert_eq!(decide(PermissionMode::Ask, "WebFetch", &one, &always), Decision::Allow);
+        assert_eq!(decide(PermissionMode::Plan, "WebFetch", &one, &always), Decision::Allow);
+        // Every site in the call must be allowed.
+        assert_eq!(decide(PermissionMode::Ask, "WebFetch", &two, &always), Decision::Ask);
+        always.insert("WebFetch(github.com)".to_string());
+        assert_eq!(decide(PermissionMode::Ask, "WebFetch", &two, &always), Decision::Allow);
     }
 
     #[test]

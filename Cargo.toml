@@ -30,6 +30,14 @@ libc = "0.2"
 sha2 = "0.10"
 shlex = "2"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+# WebFetch: Chrome's TLS/HTTP2 fingerprint (BoringSSL), readable-content extraction.
+# wreq 6 is only out as release candidates; pinned exactly. prefix-symbols: BoringSSL is
+# linked statically next to the system OpenSSL (dioxus -> native-tls); same SSL_* names.
+wreq = { version = "=6.0.0-rc.31", features = ["gzip", "brotli", "deflate", "zstd", "cookies", "stream", "prefix-symbols"] }
+wreq-util = "=3.0.0-rc.14"
+dom_smoothie = "0.20"
+url = "2"
+encoding_rs = "0.8"
 
 # Same versions tao uses: naming the app for the window manager, and frame pacing
 # (src/ui/frameclock.rs).

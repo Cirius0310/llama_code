@@ -49,6 +49,16 @@ pub fn PermissionCard() -> Element {
             format!("Allow writing {summary}?"),
             "Allow all edits this session".to_string(),
         ),
+        "WebFetch" => match tools::web::urls(&args).as_slice() {
+            [one] => {
+                let host = tools::web::host_of(one);
+                (format!("Allow fetching {host}?"), format!("Always allow {host}"))
+            }
+            _ => (
+                "Allow fetching these pages?".to_string(),
+                "Always allow these sites".to_string(),
+            ),
+        },
         _ => (format!("Allow {name}?"), format!("Always allow {name}")),
     };
     let preview: Element = match name.as_str() {
@@ -77,6 +87,10 @@ pub fn PermissionCard() -> Element {
                 }
             }
         }
+        "WebFetch" => {
+            let list = tools::web::urls(&args).join("\n");
+            rsx! { div { class: "code-block perm-urls", pre { "{list}" } } }
+        }
         _ => {
             let json = serde_json::to_string_pretty(&args).unwrap_or_default();
             rsx! { div { class: "code-block", pre { "{json}" } } }
@@ -91,7 +105,7 @@ pub fn PermissionCard() -> Element {
     rsx! {
         div { class: "perm-card",
             div { class: "perm-head",
-                Icon { name: if name == "Bash" { "terminal" } else { "file" }, size: 17 }
+                Icon { name: match name.as_str() { "Bash" => "terminal", "WebFetch" => "globe", _ => "file" }, size: 17 }
                 span { class: "perm-q", "{question}" }
             }
             {preview}

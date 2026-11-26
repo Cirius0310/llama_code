@@ -16,7 +16,12 @@ with an NVIDIA GPU.
   run inside the agent loop).
 - `src/tools/`: tools the model gets (`definitions()` in `mod.rs`): `fs.rs` (Read/Write/Edit/LS),
   `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
-  tasks with live output; background tasks are reported to the model once, as `<task-notification>`).
+  tasks with live output; background tasks are reported to the model once, as `<task-notification>`),
+  `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,
+  Readability → Markdown, link shortening; per-site permission rules `WebFetch(host)`;
+  `llama_code fetch [--raw] <url>` to try it). `wreq` statically links BoringSSL with prefixed
+  symbols, and `build.rs` names the system `libssl.so`/`libcrypto.so` so Dioxus's OpenSSL
+  doesn't resolve to BoringSSL's archives; building needs libclang.
 - `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server; `tuning_args`:
   `-c` or automatic context via `--fit` (ctx 0), `-np 1` (one slot: hybrid models keep a recurrent
   state per slot), KV cache type, `--spec-type draft-mtp` plus `--spec-draft-n-ubatch 64` for GGUFs

@@ -232,6 +232,7 @@ fn calls_by_id(messages: &[ChatMessage]) -> std::collections::HashMap<&str, (&st
 
 /// Short description of a tool call's main argument, for stubs.
 fn call_brief(args: &Value) -> String {
+    let urls = crate::tools::web::urls(args).join(" ");
     let main = [
         "file_path",
         "command",
@@ -242,7 +243,7 @@ fn call_brief(args: &Value) -> String {
     ]
     .iter()
     .find_map(|k| args.get(k).and_then(Value::as_str))
-    .unwrap_or("");
+    .unwrap_or(&urls);
     let one_line = main.lines().next().unwrap_or("");
     let mut b: String = one_line.chars().take(100).collect();
     if b.len() < main.len() {

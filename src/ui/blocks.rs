@@ -122,6 +122,22 @@ impl Step {
         p.rsplit('/').next().unwrap_or(p).to_string()
     }
 
+    /// Sites a WebFetch step reads, one entry per URL.
+    pub fn web_hosts(&self) -> Vec<String> {
+        tools::web::urls(&self.args)
+            .iter()
+            .map(|u| tools::web::host_of(u))
+            .collect()
+    }
+
+    /// "docs.rs" for one page, "3 pages" for more.
+    fn pages(&self) -> String {
+        match self.web_hosts().as_slice() {
+            [one] => one.clone(),
+            many => format!("{} pages", many.len()),
+        }
+    }
+
     /// Title of the step when the group is expanded.
     pub fn title(&self) -> String {
         let done = matches!(self.state, StepState::Done | StepState::Error);
@@ -130,6 +146,7 @@ impl Step {
                 "Read" => return format!("Read {}", self.file_name()),
                 "Write" => return format!("Write {}", self.file_name()),
                 "Edit" => return format!("Edit {}", self.file_name()),
+                "WebFetch" => return format!("Fetching {}", self.pages()),
                 _ => {}
             }
         }
@@ -166,6 +183,7 @@ impl Step {
                 }
             }
             "TodoWrite" => "Updated tasks".into(),
+            "WebFetch" => format!("Fetched {}", self.pages()),
             "TaskOutput" => format!("Checked task {}", self.arg("task_id")),
             "TaskStop" => format!("Stopped task {}", self.arg("task_id")),
             "History" => {
@@ -413,6 +431,8 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
     let mut created: Vec<String> = Vec::new();
     let (mut commands, mut searches, mut lists, mut todos, mut tasks, mut other) = (0, 0, 0, 0, 0, 0);
     let mut history = 0;
+    // One host per page fetched.
+    let mut pages: Vec<String> = Vec::new();
     // Categories in the order they first happen.
     let mut order: Vec<&str> = Vec::new();
     for s in steps {
@@ -432,6 +452,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "TodoWrite" => "todos",
             "TaskOutput" | "TaskStop" => "tasks",
             "History" => "history",
+            "WebFetch" => "fetched",
             _ => "other",
         };
         if !order.contains(&cat) {
@@ -466,6 +487,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "TodoWrite" => todos += 1,
             "TaskOutput" | "TaskStop" => tasks += 1,
             "History" => history += 1,
+            "WebFetch" => pages.extend(s.web_hosts()),
             _ => other += 1,
         }
     }
@@ -488,6 +510,11 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "listed" => plain(lists, format!("listed {}", plural(lists, "a directory", "directories"))),
             "todos" => plain(todos, "updated tasks".into()),
             "history" => plain(history, "looked back in the conversation".into()),
+            "fetched" => match pages.as_slice() {
+                [] => Vec::new(),
+                [one] => vec![("fetched ".into(), false), (one.clone(), true)],
+                many => vec![(format!("fetched {} pages", many.len()), false)],
+            },
             "tasks" => plain(
                 tasks,
                 format!("checked {}", plural(tasks, "a background task", "background tasks")),
@@ -794,6 +821,26 @@ mod tests {
         w.result = Some(ToolOutput::ok("Created new.txt (1 lines)"));
         let e = mk("Edit", r#"{"file_path":"new.txt"}"#);
         assert_eq!(summarize(&[w, e]), "Created new.txt");
+        // Web pages: the site when there is one, else a count.
+        let one = mk("WebFetch", r#"{"urls":["https://www.docs.rs/wreq/latest"]}"#);
+        assert_eq!(one.title(), "Fetched docs.rs");
+        assert_eq!(
+            summary_parts(&[mk("Read", r#"{"file_path":"a.rs"}"#), one.clone()]),
+            [
+                ("Read ".to_string(), false),
+                ("a.rs".into(), true),
+                (", ".into(), false),
+                ("fetched ".into(), false),
+                ("docs.rs".into(), true)
+            ]
+        );
+        let two = mk("WebFetch", r#"{"urls":["a.org","b.org/x"]}"#);
+        assert_eq!(summarize(&[one, two.clone()]), "Fetched 3 pages");
+        let running = Step {
+            state: StepState::Running,
+            ..two
+        };
+        assert_eq!(running.title(), "Fetching 2 pages");
         // File names are marked for emphasis; a lone described command reads as its description.
         let mixed = vec![
             mk("Bash", r#"{"command":"make"}"#),
