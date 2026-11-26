@@ -100,6 +100,16 @@ pub enum Command {
         #[arg(long)]
         browser: bool,
     },
+    /// Set up the Llama Code extension, which lets WebFetch load pages in your own
+    /// Chrome, and say whether it is connected.
+    SetupChrome,
+    /// Run as Chrome's native messaging host for the extension (Chrome starts it).
+    #[command(hide = true)]
+    NativeHost {
+        /// What Chrome passes (the extension's origin).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Show what the app reads from a model file (effort levels, sampling defaults, vision).
     Info {
         /// Model path (default: the configured model).
@@ -163,6 +173,26 @@ pub async fn main(cmd: Command) -> Result<()> {
                         println!("\n{}", String::from_utf8_lossy(&r.body));
                     }
                     Err(e) => println!("{u}: {e:?}"),
+                }
+            }
+            Ok(())
+        }
+        Command::NativeHost { .. } => tools::extension::run_host().await,
+        Command::SetupChrome => {
+            let dir = tools::extension::set_up(&std::env::current_exe()?)?;
+            match tools::extension::status().await {
+                Ok(s) => println!(
+                    "The Llama Code extension is connected (Chrome {}).",
+                    tools::extension::chrome_version(&s.user_agent).unwrap_or("?")
+                ),
+                Err(e) => {
+                    let why = match e {
+                        tools::extension::Error::NotConnected(w) | tools::extension::Error::Failed(w) => w,
+                    };
+                    println!("Not connected yet: {why}.\n");
+                    println!("1. In Chrome, open chrome://extensions and turn on Developer mode (top right).");
+                    println!("2. Click Load unpacked and choose this folder:\n   {}", dir.display());
+                    println!("3. Run this command again to check.");
                 }
             }
             Ok(())

@@ -20,13 +20,17 @@ with an NVIDIA GPU.
   `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,
   Readability → Markdown, link shortening; per-site permission rules `WebFetch(host)`;
   blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer);
-  `llama_code fetch [--raw|--browser] <url>` to try it), `chrome.rs` (headless Chrome over
-  raw CDP: no `Runtime.enable` or injected scripts, user agent and client hints of the normal
-  browser per tab (hints read on chrome://version: about:blank isn't a secure context);
-  `BrowserMode` in config: a copy of the user's cookies + Local Storage (Chrome refuses CDP on
-  its default folder) or a fresh separate profile each start; idle stop after 5 min,
-  PDEATHSIG; whether a page still shows a bot check is judged in the page (`PROBE`), since
-  normal pages carry the checks' scripts too). `wreq` statically links BoringSSL with prefixed
+  `llama_code fetch [--raw|--browser] <url>` to try it), `extension.rs` ("Your Chrome":
+  the user's running Chrome through the extension in `assets/chrome-extension`, whose manifest
+  key fixes its id; `llama_code native-host` is Chrome's native messaging host, relaying
+  between the extension (stdin/stdout frames) and app clients on a Unix socket; the app
+  rewrites the extension's files at start and asks it to reload when its version differs;
+  `setup-chrome`, Settings → Web and `install` write the files and the host manifest),
+  `chrome.rs` (the separate headless Chrome, also the stand-in while the user's Chrome isn't
+  connected: raw CDP, no `Runtime.enable` or injected scripts, normal user agent and client
+  hints per tab (hints read on chrome://version), GPU and 1920x1080 screen, a fresh profile
+  each start, idle stop after 5 min, PDEATHSIG). Whether a page still shows a bot check is
+  judged in the page (the probe in both), since normal pages carry the checks' scripts too. `wreq` statically links BoringSSL with prefixed
   symbols, and `build.rs` names the system `libssl.so`/`libcrypto.so` so Dioxus's OpenSSL
   doesn't resolve to BoringSSL's archives; building needs libclang.
 - `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server; `tuning_args`:
@@ -89,9 +93,14 @@ reinstall the release build so the KDE menu launcher runs the new version.
 - Wait for state with `wait_js` rather than sleeping: it polls every 40 ms at first. Type only
   into inputs that have focus (e.g. `term_type` waits for the terminal prompt).
 - Add or update a GUI test for every user-visible change; add unit tests for pure logic.
-- WebFetch's Chrome folders live under `<data>/browser`; GUI tests move them with
-  `LLAMA_CODE_BROWSER_DIR` and use `web_browser = "separate"`, so no test copies the user's
-  logins. Bot checks on real sites also judge this IP: many test visits in a row get it
+- WebFetch's browser things live under `<data>/browser`, Chrome's native host manifests in
+  its `NativeMessagingHosts` folder, the host's socket in `$XDG_RUNTIME_DIR/llama_code`. GUI
+  tests move all three (`LLAMA_CODE_BROWSER_DIR`, `LLAMA_CODE_NATIVE_HOSTS_DIR`,
+  `LLAMA_CODE_CHROME_SOCKET`; see `Harness::web_env`) and use `web_browser = "separate"`, so no
+  test touches the user's Chrome. The "Your Chrome" test runs a throwaway Chrome on the test's
+  display and loads the extension with DevTools' `Extensions.loadUnpacked` (branded Chrome
+  ignores `--load-extension`; such an extension is dropped by `chrome.runtime.reload()`, unlike
+  a real "Load unpacked" one). Unix socket paths must stay under ~108 bytes. Bot checks on real sites also judge this IP: many test visits in a row get it
   flagged for a while (Zillow, Glassdoor, Google), so compare setups on the same run.
 - Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),

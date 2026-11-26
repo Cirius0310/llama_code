@@ -13,6 +13,12 @@ use clap::Parser;
 
 fn main() -> anyhow::Result<()> {
     let args = cli::Cli::parse();
+    if !matches!(args.command, Some(cli::Command::NativeHost { .. })) {
+        // An earlier version kept a copy of the user's cookies; keep the
+        // extension's files in step with this version.
+        tools::chrome::remove_old_profile_copy();
+        tools::extension::refresh();
+    }
     match args.command {
         Some(cmd) => tokio::runtime::Runtime::new()?.block_on(cli::main(cmd)),
         None => {

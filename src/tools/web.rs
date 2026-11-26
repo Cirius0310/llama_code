@@ -4,8 +4,10 @@
 //! which gets past the passive bot checks that turn away ordinary HTTP clients.
 //! Pages behind an active check (Cloudflare's "Just a moment…", CAPTCHAs), pages
 //! that refuse the request, and pages that only show content with JavaScript are
-//! loaded in Chrome instead (`chrome.rs`), with the user's logins when Settings
-//! say so. What is still blocked there is reported, so the model looks elsewhere.
+//! loaded in a browser instead: the user's own Chrome through the Llama Code
+//! extension (`extension.rs`), or a separate hidden one (`chrome.rs`), as
+//! Settings say. What is still blocked there is reported, so the model looks
+//! elsewhere.
 //! HTML is reduced to its readable part (Mozilla Readability's method, via
 //! `dom_smoothie`) and returned as Markdown.
 
@@ -22,7 +24,7 @@ use url::Url;
 use wreq::header::HeaderMap;
 use wreq_util::{Emulation, Platform, Profile};
 
-use super::{ToolContext, ToolOutput, chrome};
+use super::{ToolContext, ToolOutput, chrome, extension};
 use crate::config::BrowserMode;
 
 pub const MAX_URLS: usize = 10;
@@ -48,7 +50,7 @@ pub struct Page {
     /// An image, as a data URL for the model.
     pub image: Option<String>,
     /// Which browser loaded it ("" = plain HTTP).
-    pub via: &'static str,
+    pub via: String,
     /// Said after the text (e.g. why it is so short).
     pub note: Option<String>,
 }
@@ -176,7 +178,10 @@ pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
     if let Some(p) = cached(&key).filter(|p| !browser || !p.via.is_empty()) {
         return Ok(p);
     }
-    let first = if browser { None } else { Some(fetch_http(&url).await) };
+    let mode = crate::config::Config::load().web_browser;
+    // A plain request where it can't work only adds to what makes a site wary.
+    let plain = !browser && (mode == BrowserMode::Off || plain_first(&url));
+    let first = if plain { Some(fetch_http(&url).await) } else { None };
     match &first {
         Some(Ok(p)) if !p.needs_js => {
             let p = Arc::new(p.clone());
@@ -184,9 +189,13 @@ pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
             return Ok(p);
         }
         Some(Err(Failure::Other(e))) => return Err(Failure::Other(e.clone())),
+        Some(Err(Failure::Blocked(_))) => {
+            if let Some(host) = url.host_str() {
+                BLOCKED_HOSTS.lock().unwrap().insert(host.to_string());
+            }
+        }
         _ => {}
     }
-    let mode = crate::config::Config::load().web_browser;
     let second = if mode == BrowserMode::Off {
         Err(Failure::Other("loading pages in Chrome is turned off in Settings".into()))
     } else {
@@ -197,6 +206,18 @@ pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
         remember(key, p.clone());
     }
     result
+}
+
+/// Sites that blocked a plain request in this run: they get the browser at once.
+static BLOCKED_HOSTS: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Is a plain request worth trying first? Not for Google Search (it needs
+/// JavaScript, and each plain request counts as bot traffic), nor for sites that
+/// blocked one already.
+fn plain_first(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    let google = host == "google.com" || host.ends_with(".google.com") || host.contains(".google.");
+    !(google && url.path() == "/search") && !BLOCKED_HOSTS.lock().unwrap().contains(host)
 }
 
 /// The answer for a URL, from the plain request (`None` if it was skipped) and
@@ -225,7 +246,22 @@ fn settle(first: Option<Result<Page, Failure>>, chrome: Result<Page, Failure>) -
 
 /// Load a page in Chrome and read it like a fetched one.
 async fn from_chrome(url: &Url, mode: BrowserMode) -> Result<Page, Failure> {
-    let r = chrome::load(url.as_str(), mode).await.map_err(Failure::Other)?;
+    let separate = |why: Option<String>| async move {
+        let r = chrome::load(url.as_str()).await.map_err(Failure::Other)?;
+        let via = match why {
+            Some(why) => format!("a separate Chrome without the user's logins (the user's Chrome isn't connected: {why}; see Settings > Web)"),
+            None => "a separate Chrome without the user's logins".to_string(),
+        };
+        Ok::<_, Failure>((r, via))
+    };
+    let (r, via) = match mode {
+        BrowserMode::Yours => match extension::load(url.as_str()).await {
+            Ok(r) => (r, "the user's own Chrome (logged in as the user)".to_string()),
+            Err(extension::Error::NotConnected(why)) => separate(Some(why)).await?,
+            Err(extension::Error::Failed(e)) => return Err(Failure::Other(e)),
+        },
+        _ => separate(None).await?,
+    };
     let final_url = Url::parse(&r.url).unwrap_or_else(|_| url.clone());
     // Judged from what the page shows (`Rendered::challenge`): normal pages carry
     // the bot checks' scripts and styles too, so `detect_block` would misfire.
@@ -243,17 +279,13 @@ async fn from_chrome(url: &Url, mode: BrowserMode) -> Result<Page, Failure> {
         let e = format!("HTTP {}", r.status);
         return Err(if matches!(r.status, 401 | 403) { Failure::Denied(e) } else { Failure::Other(e) });
     }
-    let via = match mode {
-        BrowserMode::Profile => "Chrome, with the user's logins",
-        _ => "Chrome",
-    };
     let page = |title: String, text: String| Page {
         url: final_url.to_string(),
         title,
         text,
         needs_js: false,
         image: None,
-        via,
+        via: via.clone(),
         note: None,
     };
     if !is_html(&r.content_type) {
@@ -497,7 +529,7 @@ async fn to_page(url: Url, mime: &str, body: Vec<u8>, text: String) -> Result<Pa
         text,
         needs_js: false,
         image: None,
-        via: "",
+        via: String::new(),
         note: None,
     };
     let looks_html = mime.is_empty() && text.trim_start().starts_with('<');
@@ -1150,7 +1182,7 @@ mod tests {
             text: "x".repeat(50),
             needs_js: false,
             image: None,
-            via: "",
+            via: String::new(),
             note: None,
         };
         let first = render(&page, 0, 20, Some(Path::new("/tmp/long.md")));
@@ -1162,14 +1194,14 @@ mod tests {
         assert!(render(&page, 99, 20, None).contains("past the end"));
     }
 
-    fn page(text: &str, needs_js: bool, via: &'static str) -> Page {
+    fn page(text: &str, needs_js: bool, via: &str) -> Page {
         Page {
             url: "https://e.com/".into(),
             title: "E".into(),
             text: text.into(),
             needs_js,
             image: None,
-            via,
+            via: via.into(),
             note: None,
         }
     }
@@ -1205,7 +1237,17 @@ mod tests {
         // Asked for Chrome directly: its answer as it is.
         assert_eq!(settle(None, Err(Failure::Other("x".into()))).unwrap_err(), Failure::Other("x".into()));
         // The model is told where a page came from.
-        assert!(render(&page("t", false, "Chrome, with the user's logins"), 0, 100, None).contains("Loaded in: Chrome, with the user's logins\n"));
+        assert!(render(&page("t", false, "the user's own Chrome"), 0, 100, None).contains("Loaded in: the user's own Chrome\n"));
+    }
+
+    #[test]
+    fn plain_requests_skip_google_search_and_blocking_sites() {
+        assert!(plain_first(&url("https://docs.rs/wreq")));
+        assert!(!plain_first(&url("https://www.google.com/search?q=x")));
+        assert!(!plain_first(&url("https://www.google.com.br/search?q=x")));
+        assert!(plain_first(&url("https://www.google.com/maps")));
+        BLOCKED_HOSTS.lock().unwrap().insert("blocks.example".into());
+        assert!(!plain_first(&url("https://blocks.example/a")));
     }
 
     #[test]

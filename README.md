@@ -72,15 +72,27 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   PDFs (with `pdftotext`) and images. Long pages come in parts (`offset`), with the full text
   saved for Read/Grep.
 - Pages that turn plain requests away (Cloudflare's "Just a moment…", Reddit's JavaScript
-  check, a 401/403) or only show content with JavaScript are loaded in **Chrome** instead:
-  the installed Chrome or Chromium, run headless in the background over the DevTools
-  protocol, with the normal browser's user agent and client hints (headless Chrome names
-  itself), and stopped after 5 idle minutes. Settings → Web chooses the profile: **your
-  profile** (the default: cookies and site storage copied from your Chrome each time it
-  starts, so pages load logged in; never saved passwords), a **separate** fresh one, or
-  **off**. The model can also ask for Chrome directly (`browser: true`) for pages behind a
-  login. What is still blocked there (a CAPTCHA that wants a person) is reported, so the
-  model looks elsewhere. `llama_code fetch [--browser] <url>` prints what the model would get
+  check, a 401/403) or only show content with JavaScript load in a **browser** instead
+  (Google Search goes there directly, as do sites that already blocked a plain request).
+  Settings → Web chooses which:
+  - **Your Chrome** (the default): your own running Chrome, through the **Llama Code
+    extension**, so sites see the browser they already trust, logged in as you. Each page
+    opens in a minimized window, is read by a script pages can't see (no DevTools protocol),
+    and is closed, with its visits removed from your history. If a bot check stays up, the
+    window comes up so it can finish or you can solve it. The app talks to the extension
+    through a native messaging host (`llama_code native-host`, started by Chrome) and a
+    private socket. Set up: `llama_code install` (or Settings → Web → Set up) writes the
+    extension and registers the host; then in Chrome open `chrome://extensions`, turn on
+    Developer mode and **Load unpacked** `~/.local/share/llama_code/browser/extension`.
+    `llama_code setup-chrome` says whether it is connected. While your Chrome isn't
+    running, the separate one stands in.
+  - **Separate**: a hidden headless Chrome of the app's own with a fresh profile (no logins),
+    the normal browser's user agent and client hints, the GPU and a 1920×1080 screen.
+  - **Off**: such pages are reported as blocked.
+
+  The model can also ask for the browser directly (`browser: true`) for pages behind a
+  login. What is still blocked (a CAPTCHA that wants a person) is reported, so the model
+  looks elsewhere. `llama_code fetch [--browser] <url>` prints what the model would get
   (`--raw`: the plain response itself).
 - Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`. The system
   prompt is built once per session, so editing them (or the date changing) doesn't make

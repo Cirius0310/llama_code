@@ -16,7 +16,8 @@ use crate::config::{
 use crate::llama::build::{self, short};
 use crate::models::download::find_mmproj;
 use crate::models::gguf;
-use crate::tools::chrome;
+use crate::tools::{chrome, extension};
+use super::transcript::CopyButton;
 
 pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("general", "General", "settings"),
@@ -527,31 +528,57 @@ fn WebSection(q: String) -> Element {
     let mut config = app.config;
     let cfg = config.read().clone();
     let install = use_hook(chrome::find);
-    let (profiles, last) = install
-        .as_ref()
-        .map(|i| chrome::profiles(&i.user_data))
-        .unwrap_or_default();
+    // The extension's state, checked every 2 s while this is shown.
+    let mut ext = use_signal(|| None::<Result<extension::Status, extension::Error>>);
+    let mut set_up = use_signal(extension::is_set_up);
+    let mut setup_error = use_signal(|| None::<String>);
+    use_future(move || async move {
+        loop {
+            let s = extension::status().await;
+            if ext.peek().as_ref() != Some(&s) {
+                ext.set(Some(s));
+            }
+            let up = extension::is_set_up();
+            if *set_up.peek() != up {
+                set_up.set(up);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
     let mut set_mode = move |m: BrowserMode| {
         config.write().web_browser = m;
         app.save_config();
-        // The next page starts Chrome the new way; the copy of the user's logins
-        // goes when they stop using it.
-        spawn_forever(async move {
-            if m == BrowserMode::Profile {
-                chrome::shutdown().await;
-            } else {
-                chrome::forget_profile_copy().await;
-            }
-        });
+        if m == BrowserMode::Off {
+            spawn_forever(chrome::shutdown());
+        }
     };
-    let chosen = cfg.chrome_profile.clone().or(last).unwrap_or_else(|| "Default".into());
+    let folder = extension::extension_dir().display().to_string();
+    let state = ext.read().clone();
+    let (status, desc) = match &state {
+        Some(Ok(s)) => (
+            "connected",
+            format!(
+                "Connected to Chrome {}. Pages open in a minimized window of your Chrome and close once read.",
+                extension::chrome_version(&s.user_agent).unwrap_or("")
+            ),
+        ),
+        Some(Err(extension::Error::NotConnected(why))) if set_up() => (
+            "waiting",
+            format!("Not connected: {why}. Until it is, pages load in the separate Chrome."),
+        ),
+        _ if !set_up() => (
+            "off",
+            "Lets your Chrome load pages for the app: writes the extension's files and registers the app with Chrome.".to_string(),
+        ),
+        _ => ("waiting", "Checking…".to_string()),
+    };
     rsx! {
         Heading { title: "Web", q: q.clone() }
-        Row { title: "Load pages in Chrome",
-            desc: "When a page turns away plain requests or only works with JavaScript, WebFetch loads it in Chrome, hidden in the background. With your profile, pages load logged in, as in your own Chrome: its cookies and site storage are copied each time Chrome starts here (never saved passwords). A separate profile starts fresh, without your logins.",
+        Row { title: "Load pages in a browser",
+            desc: "When a page turns away plain requests or only works with JavaScript, WebFetch loads it in a browser. Your Chrome: your own Chrome, through the Llama Code extension, so pages see the browser you use, logged in. Separate: a hidden Chrome with a fresh profile, without your logins (also used while your Chrome isn't connected).",
             q: q.clone(),
             div { class: "segmented", id: "web-browser",
-                for (m, label) in [(BrowserMode::Profile, "Your profile"), (BrowserMode::Separate, "Separate"), (BrowserMode::Off, "Off")] {
+                for (m, label) in [(BrowserMode::Yours, "Your Chrome"), (BrowserMode::Separate, "Separate"), (BrowserMode::Off, "Off")] {
                     button { key: "{label}", class: if cfg.web_browser == m { "on" } else { "" },
                         onclick: move |_| set_mode(m),
                         "{label}"
@@ -564,18 +591,39 @@ fn WebSection(q: String) -> Element {
                 desc: "Install Google Chrome or Chromium for pages that need a browser; until then they are reported as blocked.",
                 q: q.clone(),
             }
-        } else if cfg.web_browser == BrowserMode::Profile && profiles.len() > 1 {
-            Row { title: "Chrome profile", desc: "Whose logins WebFetch uses.", q: q.clone(),
-                div { class: "segmented", id: "chrome-profile",
-                    for p in profiles {
-                        button { key: "{p.dir}", class: if chosen == p.dir { "on" } else { "" },
-                            onclick: move |_| {
-                                config.write().chrome_profile = Some(p.dir.clone());
-                                app.save_config();
-                                spawn_forever(chrome::shutdown());
-                            },
-                            "{p.name}"
+        } else if cfg.web_browser == BrowserMode::Yours {
+            Row { title: "Llama Code extension", desc: desc.clone(), q: q.clone(),
+                if status == "connected" {
+                    span { class: "ext-status", id: "ext-status", span { class: "dot dot-ok" } "Connected" }
+                } else if set_up() {
+                    span { class: "ext-status", id: "ext-status", span { class: "dot dot-idle" } "Not connected" }
+                } else {
+                    button { class: "btn", id: "ext-setup",
+                        onclick: move |_| {
+                            ext.set(None);
+                            let r = std::env::current_exe().and_then(|exe| extension::set_up(&exe));
+                            setup_error.set(r.err().map(|e| e.to_string()));
+                            set_up.set(extension::is_set_up());
+                        },
+                        "Set up"
+                    }
+                }
+            }
+            if let Some(e) = setup_error() {
+                p { class: "set-note err", "Setting up failed: {e}" }
+            }
+            if set_up() && status != "connected" && q.is_empty() {
+                div { class: "set-steps", id: "ext-steps",
+                    ol {
+                        li { "In Chrome, open " code { "chrome://extensions" } " and turn on " b { "Developer mode" } " (top right)." }
+                        li {
+                            "Click " b { "Load unpacked" } " and choose this folder:"
+                            div { class: "code-block set-path",
+                                CopyButton { text: folder.clone() }
+                                pre { "{folder}" }
+                            }
                         }
+                        li { "It connects within a few seconds; this page says so." }
                     }
                 }
             }

@@ -439,6 +439,29 @@ impl Harness {
         self.log.with_file_name("automation-port")
     }
 
+    /// Where WebFetch keeps its browser things in this test: the separate Chrome
+    /// and the extension's files, Chrome's native host manifests, the host's socket.
+    fn web_env(&self) -> Vec<(&'static str, PathBuf)> {
+        let root = self.sessions.parent().unwrap();
+        vec![
+            ("LLAMA_CODE_BROWSER_DIR", root.join("browser")),
+            ("LLAMA_CODE_NATIVE_HOSTS_DIR", root.join("chrome-user/NativeMessagingHosts")),
+            ("LLAMA_CODE_CHROME_SOCKET", root.join("chrome.sock")),
+        ]
+    }
+
+    /// Run the app's CLI with this test's config and browser folders.
+    fn cli(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_llama_code"))
+            .args(args)
+            .envs(self.web_env())
+            .env("LLAMA_CODE_CONFIG_DIR", self.cfg_file.parent().unwrap())
+            .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
+            .output()
+            .expect("running llama_code");
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+    }
+
     /// The app's command line, with this harness's display, config and sessions.
     fn app_command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_llama_code"));
@@ -448,8 +471,8 @@ impl Harness {
             .env("GDK_BACKEND", "x11")
             .env("LLAMA_CODE_CONFIG_DIR", self.cfg_file.parent().unwrap())
             .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
-            // WebFetch's Chrome folders: never the user's (nor a copy of their logins).
-            .env("LLAMA_CODE_BROWSER_DIR", self.sessions.with_file_name("browser"))
+            // WebFetch's browsers: never the user's Chrome folders or its extension's socket.
+            .envs(self.web_env())
             // A free port, written to a file (no race over a port picked here).
             .env("LLAMA_CODE_AUTOMATION_PORT", "0")
             .env("LLAMA_CODE_AUTOMATION_PORT_FILE", self.port_file());
@@ -1392,7 +1415,7 @@ fn web_fetch_loads_blocked_pages_in_chrome() {
     let Some(mut h) = Harness::start("webchrome", Opts::model()) else {
         return;
     };
-    let filler = "The survey ran from dawn until noon, and every bird was counted twice by separate teams. ".repeat(6);
+    let filler = "The survey ran from dawn until noon along the reed beds and the stony beach to the east. ".repeat(6);
     // A page whose text only JavaScript puts there.
     let app = format!(
         "<html><head><title>Heron census</title></head><body><div id=\"root\"></div><script>\
@@ -1444,7 +1467,7 @@ fn web_fetch_loads_blocked_pages_in_chrome() {
     h.click_text(".tg-panel .step-head", "Fetched 2 pages");
     h.wait_js(
         "loaded in Chrome",
-        "[...document.querySelectorAll('.tg-panel .step-output')].some(o => o.textContent.includes('Loaded in: Chrome') && o.textContent.includes('OSPREY-9'))",
+        "[...document.querySelectorAll('.tg-panel .step-output')].some(o => o.textContent.includes('Loaded in: a separate Chrome') && o.textContent.includes('OSPREY-9'))",
         5,
     );
     h.screenshot("done");
@@ -1459,9 +1482,199 @@ fn web_fetch_loads_blocked_pages_in_chrome() {
     assert_eq!(chrome_on(&browser), 0, "Chrome outlived the app");
 }
 
+fn chrome_exe() -> Option<String> {
+    ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+        .iter()
+        .find(|b| Command::new("sh").args(["-c", &format!("command -v {b}")]).output().is_ok_and(|o| o.status.success()))
+        .map(|b| b.to_string())
+}
+
+/// A throwaway Chrome standing in for the user's: its own profile, a window on
+/// the test's display, the extension loaded over DevTools (branded Chrome ignores
+/// --load-extension). Killed when dropped.
+struct TestChrome {
+    child: Child,
+    user_dir: PathBuf,
+}
+
+impl TestChrome {
+    fn start(h: &Harness) -> TestChrome {
+        use std::os::unix::process::CommandExt;
+        let env: std::collections::HashMap<_, _> = h.web_env().into_iter().collect();
+        let user_dir = env["LLAMA_CODE_NATIVE_HOSTS_DIR"].parent().unwrap().to_path_buf();
+        let child = Command::new(chrome_exe().unwrap())
+            .args([
+                "--ozone-platform=x11",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--enable-unsafe-extension-debugging",
+                "--remote-debugging-port=0",
+            ])
+            .arg(format!("--user-data-dir={}", user_dir.display()))
+            .arg("about:blank")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("DISPLAY", &h.display)
+            // The native host Chrome starts finds the test's socket.
+            .env("LLAMA_CODE_CHROME_SOCKET", &env["LLAMA_CODE_CHROME_SOCKET"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("starting Chrome");
+        let c = TestChrome { child, user_dir };
+        let t = Instant::now();
+        while c.devtools().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(20), "Chrome didn't start");
+            sleep(Duration::from_millis(100));
+        }
+        c
+    }
+
+    fn devtools(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.user_dir.join("DevToolsActivePort")).ok()?;
+        let mut l = text.lines();
+        Some(format!("ws://127.0.0.1:{}{}", l.next()?, l.next()?))
+    }
+
+    /// Load an unpacked extension; returns its id.
+    fn load_extension(&self, dir: &Path) -> String {
+        use tokio_tungstenite::tungstenite::{Message, connect};
+        let (mut ws, _) = connect(self.devtools().unwrap()).expect("DevTools connection");
+        let req = serde_json::json!({"id": 1, "method": "Extensions.loadUnpacked", "params": {"path": dir}});
+        ws.send(Message::text(req.to_string())).unwrap();
+        loop {
+            let Message::Text(t) = ws.read().unwrap() else { continue };
+            let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            if v["id"] == 1 {
+                return v["result"]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+            }
+        }
+    }
+}
+
+impl TestChrome {
+    /// Quit as a user would (SIGTERM: Chrome closes windows and its hosts' pipes).
+    fn quit(&mut self) {
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        }
+        let t = Instant::now();
+        while self.child.try_wait().ok().flatten().is_none() && t.elapsed() < Duration::from_secs(10) {
+            sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for TestChrome {
+    fn drop(&mut self) {
+        unsafe {
+            libc::killpg(self.child.id() as i32, libc::SIGKILL);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn your_chrome_extension_loads_pages() {
+    if chrome_exe().is_none() {
+        eprintln!("skipping: no Chrome or Chromium installed");
+        return;
+    }
+    let Some(h) = Harness::start("yourchrome", Opts::default()) else {
+        return;
+    };
+    // Your Chrome, chosen in Settings (the app owns its config file).
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Web");
+    h.click_text("#web-browser button", "Your Chrome");
+    h.wait_js("yours", "document.querySelector('#web-browser button.on')?.textContent === 'Your Chrome'", 5);
+    assert!(std::fs::read_to_string(&h.cfg_file).unwrap().contains("web_browser = \"yours\""));
+    let filler = "The survey ran from dawn until noon along the reed beds and the stony beach to the east. ".repeat(6);
+    let app = format!(
+        "<html><head><title>Heron census</title></head><body><div id=\"root\"></div><script>\
+         document.getElementById('root').innerHTML = '<article><h1>Heron census</h1><p>This year the volunteers counted ' + (4000 + 182) + ' grey herons along the northern shore. {filler}</p></article>';\
+         </script></body></html>"
+    );
+    let (port, log) = serve_http(move |path, head| {
+        let html = ("Content-Type", "text/html; charset=utf-8".to_string());
+        match path {
+            "/app" => ("200 OK", vec![html], app.clone()),
+            "/plain" => ("200 OK", vec![html], format!("<html><head><title>Plain</title></head><body><article><p>A plain page about the lake. {filler}</p></article></body></html>")),
+            "/guarded" if head.to_ascii_lowercase().contains("llama_pass=1") => (
+                "200 OK",
+                vec![html],
+                "<html><head><title>Gatehouse</title></head><body><article><h1>Gatehouse</h1><p>The guard's password today is OSPREY-9. It changes every morning at six, and only the guard on duty knows the next one. Visitors sign the book at the gate and wait for an escort before they walk down to the boathouse by the water.</p></article></body></html>".into(),
+            ),
+            "/guarded" => (
+                "403 Forbidden",
+                vec![html, ("Server", "cloudflare".into()), ("cf-mitigated", "challenge".into())],
+                "<html><head><title>Just a moment...</title></head><body>Checking your browser.<script>setTimeout(() => { document.cookie = 'llama_pass=1; path=/'; location.reload(); }, 800);</script></body></html>".into(),
+            ),
+            _ => ("404 Not Found", vec![], "not found".into()),
+        }
+    });
+    let url = |p: &str| format!("http://127.0.0.1:{port}{p}");
+
+    // Not set up yet: the separate Chrome stands in, and the page says why.
+    let out = h.cli(&["fetch", "--browser", &url("/plain")]);
+    assert!(out.contains("Loaded in: a separate Chrome") && out.contains("isn't set up"), "{out}");
+
+    // Set up, then the extension in "the user's" Chrome connects.
+    let out = h.cli(&["setup-chrome"]);
+    assert!(out.contains("Load unpacked"), "{out}");
+    let chrome = TestChrome::start(&h);
+    let env: std::collections::HashMap<_, _> = h.web_env().into_iter().collect();
+    let id = chrome.load_extension(&env["LLAMA_CODE_BROWSER_DIR"].join("extension"));
+    assert_eq!(id, "epgljopfbmecbooldgjbfnknbkkoepja", "the extension's key fixes its id");
+    let t = Instant::now();
+    while !h.cli(&["setup-chrome"]).contains("is connected") {
+        assert!(t.elapsed() < Duration::from_secs(20), "the extension didn't connect");
+        sleep(Duration::from_millis(300));
+    }
+
+    // A JavaScript-only page and one behind a check a real browser passes.
+    let out = h.cli(&["fetch", &url("/app"), &url("/guarded")]);
+    assert_eq!(out.matches("Loaded in: the user's own Chrome").count(), 2, "{out}");
+    assert!(out.contains("4182") && out.contains("OSPREY-9"), "{out}");
+    let requests = log.lock().unwrap().clone();
+    let passed = requests
+        .iter()
+        .find(|r| r.starts_with("GET /guarded") && r.contains("llama_pass=1"))
+        .expect("Chrome got past the check");
+    assert!(!passed.to_ascii_lowercase().contains("headless"), "{passed}");
+
+    // Settings say it is connected.
+    h.wait_js(
+        "connected",
+        "document.getElementById('ext-status')?.textContent.includes('Connected')",
+        10,
+    );
+    h.screenshot("connected");
+
+    // Chrome quits: its native host goes, and so does the socket.
+    let mut chrome = chrome;
+    chrome.quit();
+    let socket = &env["LLAMA_CODE_CHROME_SOCKET"];
+    let t = Instant::now();
+    while socket.exists() && t.elapsed() < Duration::from_secs(10) {
+        sleep(Duration::from_millis(100));
+    }
+    assert!(!socket.exists(), "the native host outlived Chrome");
+    drop(chrome);
+    let out = h.cli(&["fetch", "--browser", &url("/plain")]);
+    assert!(out.contains("Loaded in: a separate Chrome") && out.contains("isn't connected"), "{out}");
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
 fn settings_web_browser_choice() {
+    if !has_chrome() {
+        eprintln!("skipping: no Chrome or Chromium installed");
+        return;
+    }
     let Some(h) = Harness::start("webset", Opts::default()) else {
         return;
     };
@@ -1470,19 +1683,37 @@ fn settings_web_browser_choice() {
     h.click_text(".settings-nav-item", "Web");
     h.wait_js(
         "web section",
-        "document.querySelector('.settings-content').textContent.includes('Load pages in Chrome')",
+        "document.querySelector('.settings-content').textContent.includes('Load pages in a browser')",
         5,
     );
-    // The tests' config uses a separate profile.
+    // The tests' config uses the separate Chrome.
     assert!(h.js_bool("document.querySelector('#web-browser button.on').textContent === 'Separate'"));
-    h.screenshot("web");
     let saved = || std::fs::read_to_string(&h.cfg_file).unwrap();
     h.click_text("#web-browser button", "Off");
     h.wait_js("off", "document.querySelector('#web-browser button.on').textContent === 'Off'", 5);
     assert!(saved().contains("web_browser = \"off\""), "{}", saved());
-    h.click_text("#web-browser button", "Your profile");
-    h.wait_js("profile", "document.querySelector('#web-browser button.on').textContent === 'Your profile'", 5);
-    assert!(saved().contains("web_browser = \"profile\""), "{}", saved());
+    // Your Chrome: set up the extension, then the steps to load it.
+    h.click_text("#web-browser button", "Your Chrome");
+    h.wait_js("yours", "document.querySelector('#web-browser button.on').textContent === 'Your Chrome'", 5);
+    assert!(saved().contains("web_browser = \"yours\""), "{}", saved());
+    h.wait_js("set-up button", "!!document.getElementById('ext-setup')", 5);
+    h.screenshot("not-set-up");
+    h.click("#ext-setup");
+    let env: std::collections::HashMap<_, _> = h.web_env().into_iter().collect();
+    let ext = env["LLAMA_CODE_BROWSER_DIR"].join("extension");
+    h.wait_js(
+        "steps",
+        &format!("document.getElementById('ext-steps')?.textContent.includes({:?})", ext.display().to_string()),
+        5,
+    );
+    assert!(h.js_bool("document.getElementById('ext-status').textContent.includes('Not connected')"));
+    assert!(ext.join("manifest.json").is_file() && ext.join("background.js").is_file());
+    let host: Value = serde_json::from_str(
+        &std::fs::read_to_string(env["LLAMA_CODE_NATIVE_HOSTS_DIR"].join("com.llama_code.browser.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(host["allowed_origins"][0], "chrome-extension://epgljopfbmecbooldgjbfnknbkkoepja/");
+    h.screenshot("steps");
     // Search finds it.
     h.click("#settings-search");
     h.type_text("chrome");

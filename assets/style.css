@@ -469,6 +469,14 @@ select.input { appearance: none; -webkit-appearance: none; }
 .set-heading { font-size: 16.5px; font-weight: 500; margin: 10px 0 8px; }
 .set-heading:not(:first-child) { margin-top: 30px; }
 .set-note { color: var(--muted); font-size: 13.5px; margin: 0 0 6px; }
+.set-note.err { color: var(--red); margin-top: 8px; }
+.ext-status { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; color: var(--text-2); }
+.set-steps { margin: 10px 0 4px; padding: 12px 16px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--raised); font-size: 13.5px; color: var(--text-2); line-height: 1.5; }
+.set-steps ol { margin: 0; padding-left: 20px; }
+.set-steps li { margin: 5px 0; }
+.set-steps code { background: var(--code); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; font-size: 12.5px; }
+.set-steps .set-path { margin-top: 6px; }
+.set-steps .set-path pre { padding: 8px 44px 8px 12px; font-size: 12.5px; }
 .set-row { display: flex; align-items: center; gap: 24px; padding: 14px 0; border-bottom: 1px solid var(--line); }
 .set-text { flex: 1; min-width: 0; }
 .set-title { font-size: 15px; color: var(--text); overflow-wrap: anywhere; }

@@ -1,17 +1,14 @@
-//! Chrome for WebFetch: pages that turn away plain HTTP requests (bot checks) or
-//! that only show content with JavaScript are loaded in Chrome, run headless in
-//! the background and driven over the DevTools protocol.
+//! The separate Chrome for WebFetch: pages that turn away plain HTTP requests
+//! (bot checks) or that only show content with JavaScript, when the user's own
+//! Chrome isn't used (`extension.rs`), load in a Chrome of the app's own, run
+//! headless in the background with a fresh profile and driven over the DevTools
+//! protocol.
 //!
-//! Headless Chrome names itself "HeadlessChrome" in its user agent and client
-//! hints, which bot checks look for; every tab gets the identity of the normal
-//! browser instead. Nothing else is changed, and none of the automation helpers
-//! (`--enable-automation`, `Runtime.enable`, injected scripts) are used.
-//!
-//! With `BrowserMode::Profile` the user's cookies and site storage are copied from
-//! their Chrome profile into the app's own Chrome folder each time Chrome starts
-//! (Chrome doesn't allow remote control of its default folder, and the user's
-//! Chrome may be running on it). Saved passwords, payment data and history are
-//! never copied.
+//! Headless Chrome gives itself away: "HeadlessChrome" in its user agent and
+//! client hints, software WebGL, an 800x600 screen. Each tab gets the normal
+//! browser's identity, and Chrome runs on the GPU with a 1920x1080 screen. None of
+//! the automation helpers (`--enable-automation`, `Runtime.enable`, injected
+//! scripts) are used.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,8 +22,6 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::config::BrowserMode;
-
 /// Chrome is stopped after this long without a page to load.
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// Longest wait for one page to settle.
@@ -36,8 +31,6 @@ const SETTLE_MAX: Duration = Duration::from_secs(4);
 /// Longest wait for a bot check to solve itself (Cloudflare's usually take a few
 /// seconds; ones that want a person never do).
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
-/// From the user's profile: cookies (logins) and site storage, nothing else.
-const COPIED: &[&str] = &["Cookies", "Cookies-journal", "Local Storage"];
 
 /// A Chromium-based browser installed on this machine.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,103 +69,28 @@ pub fn find() -> Option<Install> {
     })
 }
 
-/// A profile in the user's browser.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChromeProfile {
-    /// Folder name ("Default", "Profile 1").
-    pub dir: String,
-    /// Name shown in Chrome.
-    pub name: String,
-}
-
-/// The user's profiles (from "Local State") and the one used last.
-pub fn profiles(user_data: &Path) -> (Vec<ChromeProfile>, Option<String>) {
-    let Some(state) = std::fs::read_to_string(user_data.join("Local State"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    else {
-        return (Vec::new(), None);
-    };
-    let mut list: Vec<ChromeProfile> = state["profile"]["info_cache"]
-        .as_object()
-        .map(|m| {
-            m.iter()
-                .filter(|(dir, _)| user_data.join(dir).is_dir())
-                .map(|(dir, v)| ChromeProfile {
-                    dir: dir.clone(),
-                    name: v["name"].as_str().unwrap_or(dir).to_string(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    list.sort_by(|a, b| (a.dir != "Default", &a.dir).cmp(&(b.dir != "Default", &b.dir)));
-    let last = state["profile"]["last_used"].as_str().map(str::to_string);
-    (list, last)
-}
-
-/// The app's Chrome folder for a mode (`LLAMA_CODE_BROWSER_DIR` moves them).
-pub fn browser_dir(mode: BrowserMode) -> PathBuf {
-    let root = std::env::var_os("LLAMA_CODE_BROWSER_DIR")
+/// The app's browser folders: the separate Chrome's profile, the extension's
+/// files (`LLAMA_CODE_BROWSER_DIR` moves them).
+pub fn browser_root() -> PathBuf {
+    std::env::var_os("LLAMA_CODE_BROWSER_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| crate::config::data_dir().join("browser"));
-    root.join(match mode {
-        BrowserMode::Profile => "profile",
-        _ => "separate",
-    })
+        .unwrap_or_else(|| crate::config::data_dir().join("browser"))
 }
 
-/// Copy the user's logins (cookies, site storage) from `profile` in `src_root`
-/// into the app's Chrome folder `dst_root`, replacing the previous copy.
-pub fn copy_profile(src_root: &Path, profile: &str, dst_root: &Path) -> std::io::Result<()> {
-    let dst = dst_root.join("Default");
-    std::fs::create_dir_all(&dst)?;
-    private(dst_root);
-    // Chrome's settings for the whole folder, including how cookies are encrypted.
-    let state = src_root.join("Local State");
-    if state.is_file() {
-        std::fs::copy(&state, dst_root.join("Local State"))?;
-    }
-    for name in COPIED {
-        let (from, to) = (src_root.join(profile).join(name), dst.join(name));
-        if to.is_dir() {
-            std::fs::remove_dir_all(&to)?;
-        } else if to.exists() {
-            std::fs::remove_file(&to)?;
-        }
-        if from.is_dir() {
-            copy_dir(&from, &to)?;
-        } else if from.is_file() {
-            std::fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
+/// The separate Chrome's profile folder.
+pub fn separate_dir() -> PathBuf {
+    browser_root().join("separate")
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let t = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir(&e.path(), &t)?;
-        } else {
-            std::fs::copy(e.path(), t)?;
-        }
-    }
-    Ok(())
+/// Earlier versions kept a copy of the user's cookies here; it goes.
+pub fn remove_old_profile_copy() {
+    let _ = std::fs::remove_dir_all(browser_root().join("profile"));
 }
 
-/// Only the user may read a folder that holds their cookies.
-fn private(dir: &Path) {
+/// Only the user may read the folder (it holds cookies).
+pub fn private(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-}
-
-/// Remove the copy of the user's logins (when they stop using their profile).
-/// Stops Chrome first if it is running on it.
-pub async fn forget_profile_copy() {
-    shutdown().await;
-    let _ = std::fs::remove_dir_all(browser_dir(BrowserMode::Profile));
 }
 
 /// The normal browser's user agent for a version ("158.0.8127.88"); headless
@@ -327,7 +245,6 @@ impl Cdp {
 
 /// A running Chrome.
 struct Browser {
-    mode: BrowserMode,
     cdp: Arc<Cdp>,
     /// `None` when another llama_code process started it (that one stops it).
     child: StdMutex<Option<tokio::process::Child>>,
@@ -369,18 +286,18 @@ pub async fn shutdown() {
     }
 }
 
-/// The running Chrome for `mode`, started if needed.
-async fn ensure(mode: BrowserMode) -> Result<Arc<Browser>, String> {
+/// The running Chrome, started if needed.
+async fn ensure() -> Result<Arc<Browser>, String> {
     let mut slot = BROWSER.lock().await;
     if let Some(b) = slot.as_ref() {
-        if b.mode == mode && b.alive() {
+        if b.alive() {
             *b.last_used.lock().unwrap() = Instant::now();
             return Ok(b.clone());
         }
         b.kill();
         *slot = None;
     }
-    let b = Arc::new(start(mode).await?);
+    let b = Arc::new(start().await?);
     *slot = Some(b.clone());
     // Stop it once it has been idle for a while.
     let weak = Arc::downgrade(&b);
@@ -415,9 +332,9 @@ async fn running_in(dir: &Path) -> Option<String> {
     ok.then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
-async fn start(mode: BrowserMode) -> Result<Browser, String> {
+async fn start() -> Result<Browser, String> {
     let install = find().ok_or("no Chrome or Chromium is installed")?;
-    let dir = browser_dir(mode);
+    let dir = separate_dir();
     let version = tokio::process::Command::new(&install.exe)
         .arg("--version")
         .output()
@@ -434,17 +351,9 @@ async fn start(mode: BrowserMode) -> Result<Browser, String> {
     let (ws, child) = match running_in(&dir).await {
         Some(ws) => (ws, None),
         None => {
-            if mode == BrowserMode::Profile {
-                let cfg = crate::config::Config::load();
-                let (_, last) = profiles(&install.user_data);
-                let profile = cfg.chrome_profile.or(last).unwrap_or_else(|| "Default".into());
-                copy_profile(&install.user_data, &profile, &dir)
-                    .map_err(|e| format!("copying your Chrome profile failed: {e}"))?;
-            } else {
-                // A fresh profile each time: a cookie a bot check once set on a
-                // failed visit would otherwise keep the site closed.
-                let _ = std::fs::remove_dir_all(&dir);
-            }
+            // A fresh profile each time: a cookie a bot check once set on a
+            // failed visit would otherwise keep the site closed.
+            let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             private(&dir);
             let _ = std::fs::remove_file(dir.join("DevToolsActivePort"));
@@ -472,7 +381,6 @@ async fn start(mode: BrowserMode) -> Result<Browser, String> {
         }
     };
     let browser = Browser {
-        mode,
         cdp,
         child: StdMutex::new(child),
         user_agent,
@@ -495,6 +403,9 @@ fn launch(install: &Install, dir: &Path, user_agent: &str) -> Result<tokio::proc
         "--no-first-run",
         "--no-default-browser-check",
         "--window-size=1920,1080",
+        // Not 800x600 and software WebGL, as headless Chrome has by default.
+        "--screen-info={1920x1080}",
+        "--enable-gpu",
         "--mute-audio",
         "--disk-cache-size=104857600",
     ])
@@ -629,8 +540,8 @@ const SNAPSHOT: &str = r#"(() => ({
 /// Load `url` in Chrome and return the page once it has settled: loaded, its
 /// text no longer growing, and no bot check showing (they often solve
 /// themselves in a real browser and then reload).
-pub async fn load(url: &str, mode: BrowserMode) -> Result<Rendered, String> {
-    let b = ensure(mode).await?;
+pub async fn load(url: &str) -> Result<Rendered, String> {
+    let b = ensure().await?;
     let cdp = b.cdp.clone();
     let tab = Tab::open(&cdp, "about:blank").await?;
     let _close = CloseOnDrop(cdp.clone(), tab.target.clone());
@@ -727,36 +638,5 @@ mod tests {
         assert_eq!(chromium["brands"][0]["brand"], "Chromium");
         // Unknown: none at all rather than an empty list.
         assert_eq!(client_hints(&Value::Null, Some("Google Chrome")), Value::Null);
-    }
-
-    #[test]
-    fn profile_copy_takes_logins_only() {
-        let src = tempfile::tempdir().unwrap();
-        let dst = tempfile::tempdir().unwrap();
-        let p = src.path().join("Profile 1");
-        std::fs::create_dir_all(p.join("Local Storage/leveldb")).unwrap();
-        std::fs::write(src.path().join("Local State"), r#"{"profile":{"last_used":"Profile 1","info_cache":{"Profile 1":{"name":"Work"},"Gone":{"name":"Deleted"}}}}"#).unwrap();
-        for f in ["Cookies", "Login Data", "Web Data", "History"] {
-            std::fs::write(p.join(f), f).unwrap();
-        }
-        std::fs::write(p.join("Local Storage/leveldb/000003.log"), "ls").unwrap();
-        let out = dst.path().join("profile");
-        copy_profile(src.path(), "Profile 1", &out).unwrap();
-        assert_eq!(std::fs::read_to_string(out.join("Default/Cookies")).unwrap(), "Cookies");
-        assert!(out.join("Default/Local Storage/leveldb/000003.log").is_file());
-        assert!(out.join("Local State").is_file());
-        for never in ["Login Data", "Web Data", "History"] {
-            assert!(!out.join("Default").join(never).exists(), "{never} was copied");
-        }
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o700);
-        // Copying again replaces the old copy (a logout in Chrome carries over).
-        std::fs::remove_file(p.join("Cookies")).unwrap();
-        copy_profile(src.path(), "Profile 1", &out).unwrap();
-        assert!(!out.join("Default/Cookies").exists());
-        // Profiles that still have a folder, by name.
-        let (list, last) = profiles(src.path());
-        assert_eq!(list, [ChromeProfile { dir: "Profile 1".into(), name: "Work".into() }]);
-        assert_eq!(last.as_deref(), Some("Profile 1"));
     }
 }

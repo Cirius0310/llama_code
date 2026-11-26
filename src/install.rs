@@ -132,8 +132,16 @@ fn refresh_caches(t: &Targets) {
 pub fn install() -> Result<()> {
     let t = Targets::user()?;
     let exe = std::env::current_exe()?;
-    let written = install_to(&exe, &t)?;
+    let mut written = install_to(&exe, &t)?;
     refresh_caches(&t);
+    // Chrome's side of "Your Chrome" (Settings > Web): the extension's files and
+    // the native host, run from the installed binary.
+    if crate::tools::chrome::find().is_some() {
+        match crate::tools::extension::set_up(&t.binary()) {
+            Ok(dir) => written.push(dir),
+            Err(e) => eprintln!("warning: setting up the Chrome extension failed: {e}"),
+        }
+    }
     println!("Installed Llama Code:");
     for p in &written {
         println!("  {}", p.display());
@@ -152,7 +160,8 @@ pub fn install() -> Result<()> {
 
 pub fn uninstall() -> Result<()> {
     let t = Targets::user()?;
-    let removed = uninstall_from(&t);
+    let mut removed = uninstall_from(&t);
+    removed.extend(crate::tools::extension::remove());
     refresh_caches(&t);
     if removed.is_empty() {
         println!("Nothing to remove.");
