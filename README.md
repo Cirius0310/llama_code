@@ -5,66 +5,117 @@ A local coding agent for the desktop, written in Rust. It runs open models throu
 latest upstream commit, downloads GGUF models from Hugging Face, and gives the model a
 set of coding tools to work on a project folder — all on your machine.
 
-## Features (v1)
+## Features
 
-- **Desktop app** (Dioxus), laid out like the Claude Code desktop app: frameless window with
-  its own title bar, sessions sidebar grouped by project (search, rename, delete), streaming
-  transcript where tool calls collapse into one summary line per run and expand into steps
-  (highlighted `$ command` blocks, line-numbered diffs, copy buttons), permission prompts,
-  message queue while the agent works, model / permission / context controls under the input,
-  and right-hand panes for session details, changes (git diff), a terminal and a file browser.
-  - Hovering a message shows when it was sent ("5 minutes ago", full date on hover) with
-    **Copy**, **Edit** (saving resends it and restarts the conversation from there) and
-    **Rewind to here** (takes it and everything after it out); replies show Copy and the time.
-  - **Session details**: environment, context use, the files the agent changed, the working
-    tree's `+added −removed`, and **background tasks**: running commands with their time and a
-    ■ stop button, plus a count of finished and failed ones.
-  - **Background tasks panel** (click a task, or ⋯ › Background tasks): every command the
-    agent ran in the session, running ones first, each expandable to its command and live
-    output; stop running ones, clear finished ones.
-  - **Terminal**: tabs (＋ for another shell, each with its own directory), a shell-style
-    `user@host:path$` prompt, live output, Up/Down history, Ctrl+C to stop, Ctrl+L to clear.
-  - **Files**: open files in tabs next to the project tree; Markdown is rendered with an
-    outline (toggle to source), other files are highlighted. The filter box narrows the tree
-    by name, or searches file contents when it starts with `?`.
-- **llama.cpp auto-build**: on launch it compares the installed build with `master`
-  (`git ls-remote`) and offers to build the update. Builds use CUDA (GPU arch detected via
-  `nvidia-smi`), Vulkan or CPU, install to `builds/<commit>/`, and keep the previous build
-  as a fallback. The server restarts with the new binary on the next message.
-- **Model manager**: Hugging Face GGUF search, quantization list with sizes and a VRAM-fit
-  hint, resumable downloads (split GGUFs supported), and discovery of GGUFs already in the
-  Hugging Face / llama.cpp caches.
-- **Agent harness**: OpenAI-style tool calling via `llama-server --jinja` with tools
-  `Read`, `Write`, `Edit`, `Bash` (persistent cwd, timeouts, `run_in_background` for servers
-  and long jobs), `TaskOutput` / `TaskStop` (check on or stop a background command), `Glob`,
-  `Grep`, `LS`, `TodoWrite`. Background commands are stopped when the app quits.
+### Desktop app
+
+A Dioxus app laid out like the Claude Code desktop app: frameless window with its own title
+bar, a sessions sidebar grouped by project, a streaming transcript, permission prompts, a
+message queue while the agent works, model / permission / context controls under the input,
+and right-hand panes for session details, changes (git diff), a terminal and a file browser.
+
+- **Transcript**: each run of tool calls collapses into one summary line in the order things
+  happened ("Ran 2 commands, read notes.txt"), with thinking kept inside the group. Expanded,
+  it lists the steps: commands (collapsed to their description until opened), highlighted
+  `$ command` blocks, line-numbered diffs, copy buttons. While the model reasons, the
+  collapsed "Thinking" row previews its latest line. The view follows new output until you
+  scroll up; a button jumps back down.
+- **Messages**: hovering one shows when it was sent ("5 minutes ago", full date on hover)
+  with **Copy**, **Edit** (saving resends it and restarts the conversation from there) and
+  **Rewind to here** (takes it and everything after it out); replies show Copy and the time.
+  **Stop** keeps the text streamed so far, marked as interrupted.
+- **Composer**: grows with the text; Enter sends, Shift+Enter adds a line. Typing `/` lists
+  the commands: `/compact [focus]` and `/clear` (new session in the same folder).
+- **Sessions**: saved as JSON and reopened on the next launch. The model names each session
+  once there is a task (greetings alone don't count; Settings → General turns it off, and a
+  title you renamed is never replaced). The "…" menu on a session: **Pin** (a Pinned group at
+  the top), **Rename**, **Fork** (a copy to try something else) and **Delete** (asks first);
+  each has a key (P, R, F, D). Sessions can be searched.
+- **Session details pane**: environment, git branch, model and llama.cpp build, context use,
+  generation speed (with multi-token prediction, the share of drafted tokens accepted), the
+  files the agent changed, the working tree's `+added −removed`, and **background tasks**:
+  running commands with their time and a ■ stop button, plus a count of finished and failed
+  ones.
+- **Background tasks panel** (click a task, or ⋯ › Background tasks): every command the agent
+  ran in the session, running ones first, each expandable to its command and live output;
+  stop running ones, clear finished ones.
+- **Terminal**: tabs (＋ for another shell, each with its own directory), a shell-style
+  `user@host:path$` prompt, live output, Up/Down history, Ctrl+C to stop, Ctrl+L to clear.
+  Commands keep running while another pane is shown; quitting the app stops them.
+- **Files**: open files in tabs next to the project tree; Markdown is rendered with an
+  outline (toggle to source), other files are highlighted. The filter box narrows the tree by
+  name, or searches file contents when it starts with `?`.
+- **Images**: for models with a vision projector (`mmproj`), attach images with the `+` menu,
+  paste, or drag and drop. The agent's Read tool also opens image files (png, jpg, webp, gif,
+  bmp) for the model. Images show as thumbnails with a hover preview; click one for a
+  full-screen viewer that pages through every image in the conversation (arrow keys, Esc).
+  The model can show images in its replies with markdown (`![caption](shots/chart.png)`):
+  local files are displayed inline (and reloaded when the file changes); remote images are
+  never loaded.
+- **Smooth on high refresh rates**: on Wayland the app draws natively with WebKit's GPU
+  buffers and paces frames to the display (steady 120 fps on a 4K 120 Hz screen with an NVIDIA
+  GPU). `LLAMA_CODE_LEGACY_DISPLAY=1` goes back to XWayland with CPU painting.
+- One window: launching the app again brings the open window to the front. It reopens the
+  session you had open and its last window size.
+
+### Agent
+
+- OpenAI-style tool calling via `llama-server --jinja` with the tools `Read`, `Write`, `Edit`,
+  `LS`, `Glob`, `Grep`, `Bash` (persistent working directory, timeouts, `run_in_background`
+  for servers and long jobs), `TaskOutput` / `TaskStop` (check on or stop a background
+  command), `TodoWrite` and `History` (search and read the full conversation, including what
+  compaction took out of the prompt).
+- Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`. The system
+  prompt is built once per session, so editing them (or the date changing) doesn't make
+  llama-server reprocess the conversation.
+- Python packages go into a project virtual environment: the model is told to reuse or create
+  one, and never to use `sudo pip`, `--user` or `--break-system-packages`.
 - **Background task notifications** (as in Claude Code): when a background command exits, the
-  model gets a `<task-notification>` with its status, exit code and the end of its output, once
-  per task. If the agent is still working, it arrives with the next request. If the agent is
-  idle, it is woken up and carries on by itself (the transcript shows a notice you can click to
-  see the output). So the model can start a build, keep writing code, or end its turn, without
-  polling. Tasks you stop yourself are reported but don't wake it; `TaskOutput` with `wait_ms`
-  still blocks when the result is needed right away. `llama_code run` (CLI) waits for running
-  background commands and continues the same way before exiting. Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`.
-- **Context compaction**: above 60% of the context window old tool outputs are shortened;
-  above 80% (or if the server reports the context is full) older turns are summarized by the
-  model and replaced in the prompt, keeping the latest turns verbatim. The full history stays
-  visible with a "Context compacted" divider. `/compact` (or the context ring menu) compacts
-  on demand; `/clear` starts a new session.
-- **Per-model settings**: sampling (temperature, top-p/k, min-p, penalties, max output tokens —
-  no cap by default), reasoning effort for chat templates that support it (picked from the
-  model menu, like Claude's), context size, GPU layers and llama-server arguments. Vendor
-  presets for known families; empty fields fall back to the defaults stored in the GGUF.
-- **Image input** for models with a vision projector (`mmproj`): attach with the `+` menu,
-  paste, or drag and drop. "Add vision" on the Models page (or `download <repo> --mmproj`)
-  fetches the projector. The agent's Read tool also opens image files (png, jpg, webp, gif,
-  bmp) and hands them to the model. Images show as thumbnails with a hover preview; click one
-  for a full-screen viewer that pages through every image in the conversation (arrow keys, Esc).
-  The model can also show images in its replies with markdown (`![caption](shots/chart.png)`):
-  local image files are displayed inline; remote images are never loaded.
-- **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session
-  "always allow" rules (per tool, or per program for Bash).
-- **Sessions** persisted as JSON and reloadable.
+  model gets a `<task-notification>` with its status, exit code and the end of its output,
+  once per task. If the agent is still working, it arrives with the next request. If the
+  agent is idle, it is woken up and carries on by itself (the transcript shows a notice you
+  can click to see the output). So the model can start a build, keep writing code, or end its
+  turn, without polling. Tasks you stop yourself are reported but don't wake it. Background
+  commands are stopped when the app quits; `llama_code run` (CLI) waits for them before
+  exiting.
+- **Context compaction**: above 60% of the context window, old tool outputs are shortened per
+  tool (a command keeps its start, error lines and end; old or repeated reads are cleared),
+  each pointing to `History`. At 80% (or when the server reports the context is full), the
+  app first tries clearing all but the newest tool outputs; if that isn't enough, the model
+  summarizes the older turns. Next to the summary the app keeps its own record: your messages
+  word for word with the final reply to each, files changed, commands run, the task list and
+  running background tasks. Recently edited files are re-read after compacting. The full
+  history stays visible with a "Context compacted" divider that shows what was kept.
+  `/compact` (or the context ring menu) compacts on demand, optionally with a focus
+  (`/compact the parser work`); the context menu also breaks down what the context is made of.
+- **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session "always
+  allow" rules (per tool, or per program for Bash).
+
+### Models and llama.cpp
+
+- **llama.cpp auto-build**: on launch the app compares the installed build with `master`
+  (`git ls-remote`) and offers to build the update. Builds use CUDA (GPU arch detected via
+  `nvidia-smi`), Vulkan or CPU, install to `builds/<commit>/`, and keep the previous build as
+  a fallback. The server restarts with the new binary on the next message.
+- **Model manager**: Hugging Face GGUF search, quantization list with sizes and a VRAM-fit
+  hint, resumable downloads checked against the Hub's SHA-256 (split GGUFs supported),
+  "Add vision" to fetch a model's projector, and discovery of GGUFs already in the Hugging
+  Face / llama.cpp caches.
+- **Per-model settings** (Settings → Model and Sampling):
+  - context size, or 0 for automatic: llama.cpp picks the largest context that keeps the
+    model in VRAM (at least 16k). The default is 64k.
+  - KV cache type (f16 or q8_0), GPU layers, extra llama-server arguments.
+  - **Multi-token prediction**: GGUFs with an MTP head (e.g. Qwen3.8) draft tokens with it
+    (`--spec-type draft-mtp`), on by default.
+  - vision projector on or off, on the GPU or kept on the CPU, and the image token budget
+    (Qwen vision models get at least 1024 tokens per image automatically).
+  - sampling (temperature, top-p/k, min-p, penalties, max output tokens, no cap by default),
+    with vendor presets for known families; empty fields fall back to the GGUF's defaults.
+  - reasoning effort for chat templates that support it, also in the model menu under the
+    input (e.g. Off / Low / Medium / Extra high for Qwen3.8).
+- llama-server runs with one slot and `--cache-reuse`, so the conversation stays cached
+  between turns. Settings → llama.cpp shows its log, also while a model is loading, and
+  **Stop** works during a load too.
 
 ## Requirements
 
@@ -79,11 +130,9 @@ cargo build --release
 ./target/release/llama_code install     # ~/.local/bin/llama-code, icon, menu launcher
 ```
 
-Llama Code then shows up in the application menu (Development). Launching it again
-while it is open brings the existing window to the front instead of starting a second
-copy. It reopens the session you had open and its last window size.
-`llama-code uninstall` removes the binary, icon and launcher (settings, sessions and
-models stay). Re-run `install` after rebuilding to update.
+Llama Code then shows up in the application menu (Development). `llama-code uninstall`
+removes the binary, icon and launcher (settings, sessions and models stay). Re-run `install`
+after rebuilding to update.
 
 ## Usage
 
@@ -102,20 +151,28 @@ llama_code download unsloth/Qwen3.5-9B-GGUF                 # list quants
 llama_code download unsloth/Qwen3.5-9B-GGUF --quant Q8_0 --select
 llama_code download unsloth/Qwen3.5-9B-GGUF --mmproj        # vision projector
 llama_code models                                   # local GGUF models
-llama_code info                                     # effort levels, sampling defaults, vision of a model
+llama_code info                                     # effort levels, sampling defaults, MTP head, vision of a model
 llama_code run "what's in this?" --image shot.png --effort low
 llama_code run "fix the failing test" --cwd ./proj --mode ask   # headless agent
+llama_code serve --port 8080                        # llama-server for the configured model, with the app's arguments
 ```
+
+`serve` runs llama-server in the foreground for other clients. The app itself can use a
+server that is already running instead of starting its own: set
+`LLAMA_CODE_SERVER_URL=http://127.0.0.1:8080` (its own server settings then don't apply).
 
 ## Files
 
 - Data: `~/.local/share/llama_code/` — `llama.cpp/` checkout, `build/`, `builds/<sha>/`, `models/`, `sessions/`
-- Config: `~/.config/llama_code/config.toml`
-- Override with `LLAMA_CODE_DATA_DIR`, `LLAMA_CODE_CONFIG_DIR`, `LLAMA_CODE_SERVER_BIN`.
+- Config: `~/.config/llama_code/config.toml` (a file that fails to parse is moved to
+  `config.toml.bad` and reported, not overwritten)
+- Override with `LLAMA_CODE_DATA_DIR`, `LLAMA_CODE_CONFIG_DIR`, `LLAMA_CODE_SESSIONS_DIR`,
+  `LLAMA_CODE_SERVER_BIN`, `LLAMA_CODE_SERVER_URL`.
 
 ## Development
 
 ```bash
+cargo clippy --all-targets
 cargo test
 ```
 
@@ -125,17 +182,22 @@ bridge (`LLAMA_CODE_AUTOMATION_PORT`, localhost only). Config, sessions and the 
 project live in a temp dir. Needs `xvfb openbox xdotool imagemagick`.
 
 ```bash
-cargo test --test gui -- --ignored --test-threads=1 --skip update   # window, terminal, panes, permissions, queue
-cargo test --test gui -- --ignored --test-threads=1 update           # builds the latest llama.cpp via the banner
+cargo test --test gui -- --ignored --test-threads=4 --skip update_llama_cpp   # the suite, ~3 min
+cargo test --test gui -- --ignored <name>                                      # one test
+cargo test --test gui -- --ignored update_llama_cpp   # builds the latest llama.cpp via the banner (updates the real install)
 ```
 
-Tests use a small fast model with thinking and vision: `LLAMA_CODE_TEST_MODEL=<path.gguf>`,
-else a downloaded Qwen3.5 9B or 4B (`llama_code download unsloth/Qwen3.5-9B-GGUF --quant Q8_0`
-plus `--mmproj`), else the model in your config. Tests needing a model are skipped without one. Failure
-screenshots go to `target/tmp/gui-shots/`.
+Tests that need a model use `LLAMA_CODE_TEST_MODEL=<path.gguf>`, else the smallest
+downloaded Qwen3.8 27B GGUF (thinking, vision and an MTP head; it fits a 16 GB GPU with the
+tests' 16k context and q8_0 KV cache), and are skipped without one. They share one
+llama-server (`llama_code serve`, started on first use) and take turns on the GPU, while the
+tests that don't need a model run in parallel. Screenshots, including one for every failed
+wait, go to `target/tmp/gui-shots/`; the shared server's log to
+`target/tmp/gui-shared-server/server.log`. With `--nocapture` each test prints how long it
+took; `LLAMA_CODE_GUI_TRACE=1` also prints every wait and any slow step.
 
 Dev aids for smoke tests: `LLAMA_CODE_AUTOPROMPT="..."` sends a prompt on startup,
 `LLAMA_CODE_PANE=info|diff|terminal|files` opens a pane, `LLAMA_CODE_EXPAND_TOOLS=1` expands
-tool groups.
+tool groups, `LLAMA_CODE_COMPACT_AT=0.5` compacts earlier.
 
 Icons are adapted from [Lucide](https://lucide.dev) (ISC license).
