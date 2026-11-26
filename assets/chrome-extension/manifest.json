@@ -2,11 +2,11 @@
   "manifest_version": 3,
   "name": "Llama Code",
   "description": "Loads web pages for the Llama Code app's WebFetch tool in a minimized window of this browser, and closes them once read.",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnCAnqgkRe4brGpgNVh5b+drERD9mKok5O2zvT2NExp89BR88RwZjmCRHBXkB7Nrb1uiE4qnZLvcjaPO34oXaHUVGQkrXg6eZMyno1FjdVnPrlDrcRK+riPeimgO8nb69g+FPQZklt23te7kNLiBKrtekKnWA2uPWEpatnVQ+mTofUAvXtILcnTlrEL4GZLSXCLo/J0bEJl+fLyeTM+4PEzl3UIpgMRz86A+0S2ZWTEtMtuhoCA+VZ9G66H08kAEcolaCHo8jDsQB+r8ihLVatkKprwyBIqhP+rebtKdhWsY8RboRgqnX8A3iX26dlMsFTyGD9VuUDRrqeDGhTAabkwIDAQAB",
   "minimum_chrome_version": "116",
   "background": { "service_worker": "background.js" },
-  "permissions": ["nativeMessaging", "tabs", "scripting", "history", "webNavigation", "alarms"],
+  "permissions": ["nativeMessaging", "tabs", "scripting", "webNavigation", "alarms"],
   "host_permissions": ["<all_urls>"],
   "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" }
 }

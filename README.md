@@ -79,17 +79,17 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   - **Your Chrome** (the default): your own running Chrome, through the **Llama Code
     extension**, so sites see the browser they already trust, logged in as you. Each page
     opens in a minimized window of its own, is read by a script pages can't see (no DevTools
-    protocol), and is closed, with its visits removed from your history. If a bot check stays up, the
+    protocol), and is closed (its visits stay in your history). If a bot check stays up, the
     window comes up so it can finish or you can solve it. The app talks to the extension
     through a native messaging host (`llama_code native-host`, started by Chrome) and a
     private socket. Set up: `llama_code install` (or Settings → Web → Set up) writes the
     extension and registers the host; then in Chrome open `chrome://extensions`, turn on
     Developer mode and **Load unpacked** `~/.local/share/llama_code/browser/extension`.
     `llama_code setup-chrome` says whether it is connected. When Chrome is closed, the app
-    starts it without a window (your saved session is left alone; pages open in popup
-    windows, which Chrome doesn't restore) and the native host quits it again after 5 idle
-    minutes, unless you opened a window meanwhile. If the extension doesn't connect, the
-    separate Chrome stands in.
+    opens it as usual and the extension minimizes it at once; the native host closes it
+    again after 5 idle minutes, unless you used it meanwhile (opened or focused a window).
+    If the extension doesn't connect, that Chrome is closed again, the separate Chrome stands
+    in, and the app doesn't try again for 10 minutes.
   - **Separate**: a hidden headless Chrome of the app's own with a fresh profile (no logins),
     the normal browser's user agent and client hints, the GPU and a 1920×1080 screen.
   - **Off**: such pages are reported as blocked.

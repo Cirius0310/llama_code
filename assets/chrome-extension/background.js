@@ -4,8 +4,8 @@
 //
 // The app reaches it through a native messaging host (`llama_code native-host`).
 // It only does what the app asks: open a page in a minimized window of its own,
-// read it with a script in an isolated world (pages can't see it), close it, and
-// remove the visits it added to the history. No DevTools protocol is used.
+// read it with a script in an isolated world (pages can't see it), and close it.
+// No DevTools protocol is used.
 
 const HOST = 'com.llama_code.browser';
 const VERSION = chrome.runtime.getManifest().version;
@@ -47,10 +47,13 @@ async function onMessage(msg) {
     // The app updated the extension's files: load them.
     reply({ id: msg.id, ok: true });
     chrome.runtime.reload();
-  } else if (msg.type === 'windows') {
-    // Windows the user has open: the app quits a Chrome it started only if none.
-    const all = await chrome.windows.getAll();
-    reply({ id: msg.id, ok: true, windows: all.filter((w) => !ours.has(w.id)).length });
+  } else if (msg.type === 'adopt') {
+    await adopt();
+  } else if (msg.type === 'used') {
+    // Also any window of the user's showing now: this worker may have started
+    // after they used Chrome (the extension reloaded after an update).
+    const showing = (await chrome.windows.getAll()).some((w) => !ours.has(w.id) && w.state !== 'minimized');
+    reply({ id: msg.id, ok: true, used: used || showing });
   } else if (msg.type === 'load') {
     try {
       reply({ id: msg.id, ok: true, ...(await load(msg.url, msg)) });
@@ -62,13 +65,38 @@ async function onMessage(msg) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---- each page loads in a window of its own: minimized, not focused, closed
-// when read. (An active tab opened in a minimized window would bring it up.)
-// A popup window: Chrome leaves those out of the session it restores. No tab
-// group to label it: Chrome saves groups to the bookmarks bar.
-
 // The windows pages are loading in right now.
 const ours = new Set();
+
+// ---- a Chrome the app opened for its pages: its first windows are minimized,
+// and the app closes it again later unless the user used it meanwhile.
+
+let adoptUntil = 0;
+let used = false;
+
+async function adopt() {
+  // Windows Chrome opens while starting up can come a moment after this.
+  adoptUntil = Date.now() + 4000;
+  for (const w of await chrome.windows.getAll()) {
+    if (!ours.has(w.id) && w.state !== 'minimized') {
+      await chrome.windows.update(w.id, { state: 'minimized' }).catch(() => {});
+    }
+  }
+}
+
+chrome.windows.onCreated.addListener((w) => {
+  // The app's page windows are created minimized.
+  if (w.state === 'minimized' || ours.has(w.id)) return;
+  if (Date.now() < adoptUntil) {
+    chrome.windows.update(w.id, { state: 'minimized' }).catch(() => {});
+  } else {
+    used = true;
+  }
+});
+
+chrome.windows.onFocusChanged.addListener((id) => {
+  if (id !== chrome.windows.WINDOW_ID_NONE && !ours.has(id) && Date.now() >= adoptUntil) used = true;
+});
 
 // ---- reading a page (these run in the page, in an isolated world)
 
@@ -105,24 +133,13 @@ async function run(tabId, func) {
   return r.result;
 }
 
-// Remove the history entries this visit added (a page the user visited before
-// keeps its history: visits can't be removed one by one).
-async function forget(urls, since) {
-  for (const url of new Set(urls.filter(Boolean))) {
-    try {
-      const visits = await chrome.history.getVisits({ url });
-      if (visits.length > 0 && visits.every((v) => v.visitTime >= since)) {
-        await chrome.history.deleteUrl({ url });
-      }
-    } catch {}
-  }
-}
-
-// Load `url` and return the page once it has settled: loaded, its text no
-// longer growing (or a few seconds after load, for pages with live parts), and
-// no bot check showing (they often solve themselves and reload). A check still
-// showing after a few seconds brings the window up, without focus: pages in a
-// minimized window may be throttled, and some checks want a person to click.
+// Load `url` in a window of its own (minimized, not focused; an active tab
+// opened in a minimized window would bring it up) and return the page once it
+// has settled: loaded, its text no longer growing (or a few seconds after load,
+// for pages with live parts), and no bot check showing (they often solve
+// themselves and reload). A check still showing after a few seconds brings the
+// window up, without focus: pages in a minimized window may be throttled, and
+// some checks want a person to click.
 async function load(url, opts) {
   let pageTimeout = opts.timeoutMs || 30000;
   let checkTimeout = opts.checkMs || 15000;
@@ -132,26 +149,13 @@ async function load(url, opts) {
   let windowId = null;
   let raised = false;
   let failed = null;
-  // Every address the tab showed (redirects, bot checks reloading, script
-  // navigation): their history entries go afterwards.
-  const visited = [url];
   const onError = (d) => {
     if (d.tabId === tabId && d.frameId === 0 && d.error !== 'net::ERR_ABORTED') failed = d.error;
   };
-  const onVisit = (d) => {
-    if (d.tabId === tabId && d.frameId === 0) visited.push(d.url);
-  };
-  const visits = [
-    chrome.webNavigation.onCommitted,
-    chrome.webNavigation.onHistoryStateUpdated,
-    chrome.webNavigation.onReferenceFragmentUpdated,
-  ];
   chrome.webNavigation.onErrorOccurred.addListener(onError);
-  for (const e of visits) e.addListener(onVisit);
   try {
     const w = await chrome.windows.create({
       url: 'about:blank',
-      type: 'popup',
       focused: false,
       state: opts.windowState || 'minimized',
     });
@@ -206,15 +210,12 @@ async function load(url, opts) {
       if (!s) await sleep(300);
     }
     if (!s) throw new Error("the page couldn't be read");
-    visited.push(s.url);
     return { ...s, challenge };
   } finally {
     chrome.webNavigation.onErrorOccurred.removeListener(onError);
-    for (const e of visits) e.removeListener(onVisit);
     if (windowId !== null) {
       await chrome.windows.remove(windowId).catch(() => {});
       ours.delete(windowId);
-      forget(visited, started);
     }
   }
 }

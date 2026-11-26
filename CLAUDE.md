@@ -24,11 +24,14 @@ with an NVIDIA GPU.
   blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer);
   `llama_code fetch [--raw|--browser] <url>` to try it), `extension.rs` ("Your Chrome":
   the user's running Chrome through the extension in `assets/chrome-extension`, whose manifest
-  key fixes its id; one minimized popup window per page (an active tab would un-minimize a
-  shared one; popups stay out of restored sessions; no tab groups: Chrome saves them to the
-  bookmarks bar); when Chrome is closed the app starts it with `--no-startup-window` (tested:
-  the saved session survives) and the host quits it after `LLAMA_CODE_CHROME_IDLE_SECS`
-  unless the extension reports a window of the user's; `llama_code native-host` is Chrome's native messaging host, relaying
+  key fixes its id; one minimized normal window per page (an active tab would un-minimize a
+  shared one; no tab groups: Chrome saves them to the bookmarks bar; visits stay in the
+  history, the user wants them); when Chrome is closed the app opens it normally and writes
+  its pid to `started-chrome` next to the socket; the host in that Chrome has the extension
+  minimize its windows ("adopt") and closes it (SIGTERM) after `LLAMA_CODE_CHROME_IDLE_SECS`
+  unless the extension reports the user used it ("used": a window of theirs created or
+  focused). Not `--no-startup-window`: started that way Chrome never loads the profile, so
+  the extension never runs; `llama_code native-host` is Chrome's native messaging host, relaying
   between the extension (stdin/stdout frames) and app clients on a Unix socket; the app
   rewrites the extension's files at start and asks it to reload when its version differs;
   `setup-chrome`, Settings → Web and `install` write the files and the host manifest),
@@ -104,10 +107,11 @@ reinstall the release build so the KDE menu launcher runs the new version.
   tests move all of them (`LLAMA_CODE_BROWSER_DIR`, `LLAMA_CODE_NATIVE_HOSTS_DIR`,
   `LLAMA_CODE_CHROME_SOCKET`, and `LLAMA_CODE_CHROME_USER_DATA` for a Chrome the app starts;
   see `Harness::web_env`, and run the CLI with `Harness::cli` for the test's display) and use `web_browser = "separate"`, so no
-  test touches the user's Chrome. The "Your Chrome" test runs a throwaway Chrome on the test's
-  display and loads the extension with DevTools' `Extensions.loadUnpacked` (branded Chrome
-  ignores `--load-extension`; such an extension is dropped by `chrome.runtime.reload()`, unlike
-  a real "Load unpacked" one). Unix socket paths must stay under ~108 bytes. Bot checks on real sites also judge this IP: many test visits in a row get it
+  test touches the user's Chrome. Branded Chrome ignores `--load-extension`, and an extension
+  loaded with DevTools' `Extensions.loadUnpacked` is gone after `chrome.runtime.reload()` or a
+  restart, unlike a real "Load unpacked" one. For a lasting install like the user's, write the
+  extension's entry into a throwaway profile's `Default/Preferences` before Chrome first runs
+  (`seed_extension` in the tests; Linux doesn't enforce the entry's MAC). Unix socket paths must stay under ~108 bytes. Bot checks on real sites also judge this IP: many test visits in a row get it
   flagged for a while (Zillow, Glassdoor, Google), so compare setups on the same run.
 - Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),

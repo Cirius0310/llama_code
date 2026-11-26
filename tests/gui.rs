@@ -1706,9 +1706,39 @@ fn your_chrome_extension_loads_pages() {
     assert!(chrome_browsers(user_dir).is_empty(), "the Chrome the app started was left running");
 }
 
+/// Install the extension in a throwaway profile the lasting way, as "Load
+/// unpacked" does: its entry in `Default/Preferences`, written before Chrome
+/// first runs (Chrome on Linux doesn't enforce the entry's MAC).
+fn seed_extension(user_dir: &Path, ext: &Path) {
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(ext.join("manifest.json")).unwrap()).unwrap();
+    let perms = serde_json::json!({
+        "api": manifest["permissions"], "explicit_host": ["<all_urls>"],
+        "manifest_permissions": [], "scriptable_host": [],
+    });
+    let prefs = serde_json::json!({"extensions": {
+        "settings": {"epgljopfbmecbooldgjbfnknbkkoepja": {
+            "location": 4, "path": ext, "creation_flags": 38, "from_webstore": false,
+            "granted_permissions": perms, "active_permissions": perms,
+        }},
+        "ui": {"developer_mode": true},
+    }});
+    std::fs::create_dir_all(user_dir.join("Default")).unwrap();
+    std::fs::write(user_dir.join("Default/Preferences"), prefs.to_string()).unwrap();
+}
+
+/// Chrome windows showing on a display (minimized ones are not).
+fn visible_chrome_windows(display: &str) -> usize {
+    let out = Command::new("xdotool")
+        .args(["search", "--onlyvisible", "--class", "chrome"])
+        .env("DISPLAY", display)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().count()
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
-fn your_chrome_starts_when_closed() {
+fn your_chrome_opens_minimized_and_closes_when_idle() {
     let Some(real) = chrome_exe() else {
         eprintln!("skipping: no Chrome or Chromium installed");
         return;
@@ -1724,53 +1754,30 @@ fn your_chrome_starts_when_closed() {
     h.cli(&["setup-chrome"]);
     let env: std::collections::HashMap<_, _> = h.web_env().into_iter().collect();
     let user_dir = env["LLAMA_CODE_CHROME_USER_DATA"].clone();
-    let ext = env["LLAMA_CODE_BROWSER_DIR"].join("extension");
-
-    // "The installed Chrome": the real one on the throwaway profile, open to
-    // DevTools so the test can load the extension whenever it starts.
+    // "The user's Chrome": the real one on a throwaway profile, with the
+    // extension installed for good, as after "Load unpacked".
+    seed_extension(&user_dir, &env["LLAMA_CODE_BROWSER_DIR"].join("extension"));
     let real = String::from_utf8(Command::new("sh").args(["-c", &format!("command -v {real}")]).output().unwrap().stdout).unwrap();
     let bin = user_dir.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let wrapper = bin.join("google-chrome");
     std::fs::write(
         &wrapper,
-        format!(
-            "#!/bin/sh\nexec {} --ozone-platform=x11 --no-first-run --no-default-browser-check --enable-unsafe-extension-debugging --remote-debugging-port=0 \"$@\"\n",
-            real.trim()
-        ),
+        format!("#!/bin/sh\nexec {} --ozone-platform=x11 --no-first-run --no-default-browser-check \"$@\"\n", real.trim()),
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watcher = {
-        let (stop, user_dir, ext) = (stop.clone(), user_dir.clone(), ext.clone());
-        std::thread::spawn(move || {
-            let mut loaded = String::new();
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                let port = std::fs::read_to_string(user_dir.join("DevToolsActivePort")).unwrap_or_default();
-                let mut l = port.lines();
-                if let (Some(p), Some(w)) = (l.next(), l.next())
-                    && port != loaded
-                    && std::net::TcpStream::connect(("127.0.0.1", p.parse::<u16>().unwrap_or(0))).is_ok()
-                {
-                    load_extension(&format!("ws://127.0.0.1:{p}{w}"), &ext);
-                    loaded = port.clone();
-                }
-                sleep(Duration::from_millis(100));
-            }
-        })
-    };
     let (port, _log) = serve_pages(vec![(
         "/plain",
         "text/html",
         "<html><head><title>Plain</title></head><body><article><p>A plain page about the lake and the herons that live along its northern shore, where the reeds grow tall and the water stays calm through the summer.</p></article></body></html>".into(),
     )]);
-    let fetch = || {
+    let fetch = |idle: &str| {
         h.cli_with(
             &["fetch", "--browser", &format!("http://127.0.0.1:{port}/plain")],
-            &[("PATH", &path), ("LLAMA_CODE_CHROME_IDLE_SECS", "3")],
+            &[("PATH", &path), ("LLAMA_CODE_CHROME_IDLE_SECS", idle)],
         )
     };
     let wait_until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
@@ -1781,20 +1788,24 @@ fn your_chrome_starts_when_closed() {
         }
     };
 
-    // Chrome is closed: the page starts it, without a window, and loads there.
+    // Chrome is closed: the page opens it (normally, not windowless), the
+    // extension minimizes it, and the page loads there.
     assert!(chrome_browsers(&user_dir).is_empty());
-    let out = fetch();
+    let out = fetch("3");
     assert!(out.contains("Loaded in: the user's own Chrome"), "{out}");
     let running = chrome_browsers(&user_dir);
     assert_eq!(running.len(), 1, "{running:?}");
-    assert!(running[0].contains("--no-startup-window"), "{running:?}");
-    // Nobody opened a window: it quits after its idle time, and its host with it.
-    wait_until("Chrome to quit when idle", 20, &|| chrome_browsers(&user_dir).is_empty());
+    assert!(!running[0].contains("--no-startup-window"), "{running:?}");
+    wait_until("Chrome's window to be minimized", 5, &|| visible_chrome_windows(&h.display) == 0);
+    h.screenshot("minimized");
+    // Nobody used it: it closes after its idle time, and its host with it.
+    wait_until("Chrome to close when idle", 20, &|| chrome_browsers(&user_dir).is_empty());
     wait_until("the socket to go", 5, &|| !env["LLAMA_CODE_CHROME_SOCKET"].exists());
 
-    // Started again, and this time the user opens a window: it stays.
-    let out = fetch();
+    // Opened again, and this time the user opens a window of their own: it stays.
+    let out = fetch("12");
     assert!(out.contains("Loaded in: the user's own Chrome"), "{out}");
+    sleep(Duration::from_secs(5));
     let opened = Command::new(&wrapper)
         .arg(format!("--user-data-dir={}", user_dir.display()))
         .arg("about:blank")
@@ -1805,13 +1816,11 @@ fn your_chrome_starts_when_closed() {
         .status()
         .unwrap();
     assert!(opened.success());
-    sleep(Duration::from_secs(8));
-    assert_eq!(chrome_browsers(&user_dir).len(), 1, "Chrome quit although the user had a window open");
+    wait_until("the user's window to show", 5, &|| visible_chrome_windows(&h.display) >= 1);
+    sleep(Duration::from_secs(16));
+    assert_eq!(chrome_browsers(&user_dir).len(), 1, "Chrome closed although the user used it");
     h.screenshot("user-window");
-
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = watcher.join();
-    let _ = Command::new("pkill").args(["-f", &format!("--user-data-dir={}", user_dir.display())]).status();
+    let _ = Command::new("pkill").args(["-f", "--", &format!("--user-data-dir={}", user_dir.display())]).status();
 }
 
 #[test]
