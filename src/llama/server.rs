@@ -183,13 +183,91 @@ pub fn split_args(extra: &str) -> Result<Vec<String>> {
     shlex::split(extra).with_context(|| format!("invalid quoting in extra arguments: {extra}"))
 }
 
+/// The llama-server command line for `spec`, listening on `port` (also used by
+/// `llama_code serve`).
+pub fn command(spec: &ServerSpec, port: u16) -> Result<std::process::Command> {
+    if !spec.binary.is_file() {
+        bail!("llama-server binary not found at {}", spec.binary.display());
+    }
+    if !spec.model.is_file() {
+        bail!("model file not found: {}", spec.model.display());
+    }
+    let mut cmd = std::process::Command::new(&spec.binary);
+    cmd.arg("-m")
+        .arg(&spec.model)
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .arg("--jinja")
+        .args(["--alias", &model_alias(&spec.model)]);
+    // A negative value leaves -ngl unset so llama.cpp fits the model to free VRAM
+    // itself (--fit), offloading MoE experts / layers to the CPU as needed.
+    if spec.n_gpu_layers >= 0 {
+        cmd.args(["-ngl", &spec.n_gpu_layers.to_string()]);
+    }
+    if let Some(mm) = &spec.mmproj {
+        cmd.arg("--mmproj").arg(mm);
+        if spec.mmproj_on_cpu {
+            cmd.arg("--no-mmproj-offload");
+        }
+        if let Some(n) = spec.image_min_tokens {
+            cmd.args(["--image-min-tokens", &n.to_string()]);
+        }
+        if let Some(n) = spec.image_max_tokens {
+            cmd.args(["--image-max-tokens", &n.to_string()]);
+        }
+    }
+    let extra = split_args(&spec.extra_args)?;
+    cmd.args(tuning_args(spec, &extra));
+    // Reuse cached chunks after an edit in the middle of the prompt (e.g. old tool
+    // outputs cleared) instead of reprocessing everything after it. llama-server
+    // turns this off by itself where it can't work (multimodal, hybrid models).
+    if !extra.iter().any(|a| a == "--cache-reuse") {
+        cmd.args(["--cache-reuse", "256"]);
+    }
+    cmd.args(extra);
+    Ok(cmd)
+}
+
+/// A llama-server that is already running, to use instead of starting one:
+/// `LLAMA_CODE_SERVER_URL`, e.g. `http://127.0.0.1:8080` from `llama_code serve
+/// --port 8080`. The GUI tests share one this way instead of loading the model
+/// for every test. The app's own server settings don't apply to it.
+pub fn external_url() -> Option<String> {
+    std::env::var("LLAMA_CODE_SERVER_URL")
+        .ok()
+        .map(|u| u.trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+}
+
+/// Poll `base`/health until the server answers, then read its /props.
+/// `check` is called between polls and can give up (e.g. the process exited).
+async fn wait_healthy(
+    base: &str,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<(Option<u64>, bool)> {
+    let client = reqwest::Client::new();
+    let health = format!("{base}/health");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
+    loop {
+        check()?;
+        if tokio::time::Instant::now() > deadline {
+            bail!("timed out waiting for llama-server to load the model");
+        }
+        if let Ok(resp) = client
+            .get(&health)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            return Ok(fetch_props(&client, base).await);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
 impl Server {
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
-    }
-
-    pub fn log_tail(&self, n: usize) -> Vec<String> {
-        log_tail(&self.logs, n)
     }
 
     /// Start llama-server and wait until the model is loaded. Output goes to `logs`.
@@ -200,45 +278,8 @@ impl Server {
         cancel: &CancellationToken,
         status: impl Fn(String),
     ) -> Result<Server> {
-        if !spec.binary.is_file() {
-            bail!("llama-server binary not found at {}", spec.binary.display());
-        }
-        if !spec.model.is_file() {
-            bail!("model file not found: {}", spec.model.display());
-        }
         let port = free_port()?;
-        let mut cmd = Command::new(&spec.binary);
-        cmd.arg("-m")
-            .arg(&spec.model)
-            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .arg("--jinja")
-            .args(["--alias", &model_alias(&spec.model)]);
-        // A negative value leaves -ngl unset so llama.cpp fits the model to free VRAM
-        // itself (--fit), offloading MoE experts / layers to the CPU as needed.
-        if spec.n_gpu_layers >= 0 {
-            cmd.args(["-ngl", &spec.n_gpu_layers.to_string()]);
-        }
-        if let Some(mm) = &spec.mmproj {
-            cmd.arg("--mmproj").arg(mm);
-            if spec.mmproj_on_cpu {
-                cmd.arg("--no-mmproj-offload");
-            }
-            if let Some(n) = spec.image_min_tokens {
-                cmd.args(["--image-min-tokens", &n.to_string()]);
-            }
-            if let Some(n) = spec.image_max_tokens {
-                cmd.args(["--image-max-tokens", &n.to_string()]);
-            }
-        }
-        let extra = split_args(&spec.extra_args)?;
-        cmd.args(tuning_args(spec, &extra));
-        // Reuse cached chunks after an edit in the middle of the prompt (e.g. old tool
-        // outputs cleared) instead of reprocessing everything after it. llama-server
-        // turns this off by itself where it can't work (multimodal, hybrid models).
-        if !extra.iter().any(|a| a == "--cache-reuse") {
-            cmd.args(["--cache-reuse", "256"]);
-        }
-        cmd.args(extra);
+        let mut cmd = Command::from(command(spec, port)?);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -287,31 +328,15 @@ impl Server {
             logs,
         };
 
-        let client = reqwest::Client::new();
-        let health = format!("{}/health", server.base_url());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
         status("Loading model ...".into());
-        let loaded = async {
-            loop {
-                if let Some(exit) = server.child.try_wait()? {
-                    let tail = server.log_tail(25).join("\n");
-                    bail!("llama-server exited ({exit}) while loading:\n{tail}");
-                }
-                if tokio::time::Instant::now() > deadline {
-                    bail!("timed out waiting for llama-server to load the model");
-                }
-                if let Ok(resp) = client
-                    .get(&health)
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                    && resp.status().is_success()
-                {
-                    return Ok(fetch_props(&client, &server.base_url()).await);
-                }
-                tokio::time::sleep(Duration::from_millis(400)).await;
+        let base = server.base_url();
+        let loaded = wait_healthy(&base, || {
+            if let Some(exit) = server.child.try_wait()? {
+                let tail = log_tail(&server.logs, 25).join("\n");
+                bail!("llama-server exited ({exit}) while loading:\n{tail}");
             }
-        };
+            Ok(())
+        });
         let props = tokio::select! {
             r = loaded => r,
             _ = cancel.cancelled() => Err(anyhow::Error::new(Cancelled)),
@@ -389,6 +414,20 @@ impl ServerHandle {
         cancel: &CancellationToken,
         status: impl Fn(String),
     ) -> Result<ServerInfo> {
+        if let Some(base_url) = external_url() {
+            status(format!("Connecting to llama-server at {base_url}"));
+            let (n_ctx, vision) = tokio::select! {
+                r = wait_healthy(&base_url, || Ok(())) => r?,
+                _ = cancel.cancelled() => return Err(anyhow::Error::new(Cancelled)),
+            };
+            status("Ready".into());
+            return Ok(ServerInfo {
+                base_url,
+                n_ctx,
+                model: spec.model.clone(),
+                vision,
+            });
+        }
         let mut guard = tokio::select! {
             g = self.inner.lock() => g,
             _ = cancel.cancelled() => return Err(anyhow::Error::new(Cancelled)),

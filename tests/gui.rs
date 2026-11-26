@@ -6,15 +6,20 @@
 //! project live in a temp dir; llama.cpp builds and models are shared with the user's
 //! install (the update test deliberately updates the real install).
 //!
+//! Tests that run the model share one llama-server (`llama_code serve`, reached
+//! through `LLAMA_CODE_SERVER_URL`), so the model loads once per run instead of
+//! once per test. Tests that use the GPU hold a lock; the others run in parallel.
+//!
 //! Requirements: Xvfb, openbox, xdotool, ImageMagick `import` (screenshots on failure).
 //! Run:
-//!   cargo test --test gui -- --ignored --test-threads=1            # UI tests
-//!   cargo test --test gui -- --ignored --test-threads=1 update     # llama.cpp update
+//!   cargo test --test gui -- --ignored --skip update_llama_cpp     # UI tests
+//!   cargo test --test gui -- --ignored update                      # llama.cpp update
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -22,17 +27,31 @@ use serde_json::Value;
 
 // ---------------------------------------------------------------- harness
 
+/// Which llama-server a test's app talks to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Server {
+    /// None: the test doesn't run the model (or brings a fake server).
+    None,
+    /// The llama-server all model tests share (see [`SharedServer`]).
+    Shared,
+    /// The app starts its own real llama-server, as it does for users. The shared
+    /// one is stopped first: two copies of the model don't fit in VRAM.
+    Own,
+}
+
 #[derive(Clone)]
 struct Opts {
     mode: &'static str,
+    /// Skip the test when no test model is downloaded.
     with_model: bool,
+    server: Server,
     check_updates: bool,
     /// Extra environment variables for the app.
     env: &'static [(&'static str, &'static str)],
-    /// Use the coding model (see `coding_model`) instead of the small test model.
-    coding_model: bool,
-    /// Use a model with a multi-token prediction head (see `mtp_model`).
-    mtp_model: bool,
+    /// Reasoning effort for the test model.
+    effort: &'static str,
+    /// No settings for the test model in the config: defaults, as after a download.
+    fresh_model_settings: bool,
 }
 
 impl Default for Opts {
@@ -40,10 +59,23 @@ impl Default for Opts {
         Opts {
             mode: "ask",
             with_model: false,
+            server: Server::None,
             check_updates: false,
             env: &[],
-            coding_model: false,
-            mtp_model: false,
+            effort: "low",
+            fresh_model_settings: false,
+        }
+    }
+}
+
+impl Opts {
+    /// A test that runs the model on the shared server, in bypass mode.
+    fn model() -> Self {
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            server: Server::Shared,
+            ..Default::default()
         }
     }
 }
@@ -62,57 +94,19 @@ struct Harness {
     log: PathBuf,
     model: Option<PathBuf>,
     env: &'static [(&'static str, &'static str)],
+    /// The shared server's URL, for `Server::Shared` tests.
+    server_url: Option<String>,
+    /// When the test got going (after waiting for the GPU).
+    started: Instant,
+    /// Held while the test uses the GPU (dropped last, after the app).
+    _gpu: Option<MutexGuard<'static, Option<SharedServer>>>,
 }
 
-/// Model the user has configured, if any (tests that need a model skip without it).
-fn user_model() -> Option<PathBuf> {
-    let cfg = dirs::config_dir()?.join("llama_code/config.toml");
-    let v: toml::Value = toml::from_str(&std::fs::read_to_string(cfg).ok()?).ok()?;
-    let p = PathBuf::from(v.get("model_path")?.as_str()?);
-    p.is_file().then_some(p)
-}
-
-/// Model for the tests: `LLAMA_CODE_TEST_MODEL`, else a downloaded Qwen3.5 9B or 4B (small,
-/// fast, with thinking and vision; the 9B follows instructions more reliably), else the
-/// user's configured model.
+/// The model every test that needs one runs: `LLAMA_CODE_TEST_MODEL`, else the
+/// smallest downloaded Qwen3.8 27B GGUF (thinking, vision and an MTP head; it
+/// follows the tests' instructions reliably).
 fn test_model() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LLAMA_CODE_TEST_MODEL").map(PathBuf::from) {
-        return p.is_file().then_some(p);
-    }
-    let models = user_data_dir().join("models");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(&models)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
-        .map(|f| f.path())
-        .filter(|p| {
-            let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
-            (n.starts_with("qwen3.5-9b") || n.starts_with("qwen3.5-4b"))
-                && n.ends_with(".gguf")
-                && !n.contains("mmproj")
-        })
-        .collect();
-    // Prefer the 9B.
-    found.sort_by_key(|p| !p.to_string_lossy().to_lowercase().contains("qwen3.5-9b"));
-    found.into_iter().next().or_else(user_model)
-}
-
-/// Model for tests of long-session behaviour (compaction), where a small model's
-/// mistakes would hide the app's: `LLAMA_CODE_COMPACT_TEST_MODEL`, else the model
-/// the user codes with (their configured one), else the test model.
-fn coding_model() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("LLAMA_CODE_COMPACT_TEST_MODEL").map(PathBuf::from) {
-        return p.is_file().then_some(p);
-    }
-    user_model().or_else(test_model)
-}
-
-/// llama-server arguments from the user's config (e.g. "-ub 128" for big models).
-/// Model with a multi-token prediction head: `LLAMA_CODE_MTP_TEST_MODEL`, else the
-/// smallest downloaded GGUF named `*-mtp.gguf` (e.g. Qwen3.8-27B-...-IQ3_S-mtp).
-fn mtp_model() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("LLAMA_CODE_MTP_TEST_MODEL").map(PathBuf::from) {
         return p.is_file().then_some(p);
     }
     let models = user_data_dir().join("models");
@@ -124,9 +118,21 @@ fn mtp_model() -> Option<PathBuf> {
         .map(|f| f.path())
         .filter(|p| {
             let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
-            n.ends_with("-mtp.gguf") && !n.contains("mmproj")
+            n.starts_with("qwen3.8-27b") && n.ends_with(".gguf") && !n.contains("mmproj")
         })
         .min_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(u64::MAX))
+}
+
+/// Settings of the test model in the tests' configs: a 16k context (the
+/// compaction tests count on it), q8_0 KV cache, which leaves room for the vision
+/// projector on the GPU (~15 of 16 GB; on the CPU each image takes ~13 s),
+/// recommended sampling, and low reasoning effort by default (the template's
+/// default thinks at length before every reply).
+fn model_section(model: &Path, effort: &str) -> String {
+    let key = model.file_stem().unwrap().to_string_lossy();
+    format!(
+        "\n[models.{key:?}]\nctx_size = 16384\nkv_cache = \"q8_0\"\nvision = true\nmmproj_on_cpu = false\nmtp = true\neffort = {effort:?}\n\n[models.{key:?}.sampling]\ntemperature = 0.6\ntop_p = 0.95\ntop_k = 20\nmin_p = 0.0\n"
+    )
 }
 
 /// Command line of a running process.
@@ -136,21 +142,125 @@ fn cmdline(pid: &str) -> String {
         .unwrap_or_default()
 }
 
-fn user_extra_args() -> String {
-    let Some(cfg) = dirs::config_dir().map(|d| d.join("llama_code/config.toml")) else {
-        return String::new();
-    };
-    let Ok(text) = std::fs::read_to_string(cfg) else {
-        return String::new();
-    };
-    toml::from_str::<toml::Value>(&text)
-        .ok()
-        .and_then(|v| {
-            v.get("extra_args")
-                .and_then(|x| x.as_str())
+/// Spawn `cmd` from a thread that lives as long as the test process. Children
+/// that ask for SIGKILL when their parent dies (`PR_SET_PDEATHSIG` follows the
+/// spawning *thread*, and each test runs on its own) then die with the process.
+fn spawn_kept(mut cmd: Command) -> Child {
+    type Job = (Command, mpsc::Sender<std::io::Result<Child>>);
+    static KEEPER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    let keeper = KEEPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for (mut cmd, reply) in rx {
+                let _ = reply.send(cmd.spawn());
+            }
+        });
+        Mutex::new(tx)
+    });
+    use std::os::unix::process::CommandExt;
+    // SAFETY: prctl is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let (tx, rx) = mpsc::channel();
+    keeper.lock().unwrap().send((cmd, tx)).unwrap();
+    rx.recv().unwrap().expect("spawn")
+}
+
+/// The llama-server the model tests share, started with `llama_code serve` from a
+/// config like the tests' own, so its arguments are the ones the app would use.
+/// Its config and log are in `target/tmp/gui-shared-server/`.
+struct SharedServer {
+    url: String,
+    log: PathBuf,
+    child: Child,
+}
+
+impl SharedServer {
+    fn start(model: &Path) -> SharedServer {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gui-shared-server");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "model_path = {:?}\nctx_size = 16384\nn_gpu_layers = -1\n{}",
+                model.display().to_string(),
+                model_section(model, "low")
+            ),
+        )
+        .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let log = dir.join("server.log");
+        let logf = std::fs::File::create(&log).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_llama_code"));
+        cmd.args(["serve", "--port", &port.to_string()])
+            .env("LLAMA_CODE_CONFIG_DIR", &dir)
+            .stdin(Stdio::null())
+            .stdout(logf.try_clone().unwrap())
+            .stderr(logf);
+        let mut child = spawn_kept(cmd);
+        let url = format!("http://127.0.0.1:{port}");
+        let t = Instant::now();
+        let started = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break Err(format!("exited ({status})"));
+            }
+            if t.elapsed() > Duration::from_secs(600) {
+                break Err("did not load the model within 10 minutes".into());
+            }
+            if http_get(port, "/health").is_some_and(|r| r.starts_with("HTTP/1.1 200")) {
+                break Ok(());
+            }
+            sleep(Duration::from_millis(200));
+        };
+        if let Err(e) = started {
+            let _ = child.kill();
+            let tail: Vec<String> = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .take(25)
                 .map(String::from)
-        })
-        .unwrap_or_default()
+                .collect();
+            panic!("shared llama-server {e}:\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+        }
+        eprintln!("shared llama-server ready in {:.1}s", t.elapsed().as_secs_f64());
+        SharedServer { url, log, child }
+    }
+}
+
+impl Drop for SharedServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// GPU lock: tests that run a model hold it for their whole run. Holds the shared
+/// server while it's up.
+static GPU: Mutex<Option<SharedServer>> = Mutex::new(None);
+
+fn lock_gpu() -> MutexGuard<'static, Option<SharedServer>> {
+    // A test that failed while holding the lock leaves it poisoned; the server is
+    // still usable.
+    GPU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// GET `path` on 127.0.0.1:`port`; the raw response.
+fn http_get(port: u16, path: &str) -> Option<String> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").ok()?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).ok()?;
+    Some(resp)
 }
 
 fn user_data_dir() -> PathBuf {
@@ -180,17 +290,26 @@ fn remote_sha() -> String {
 
 impl Harness {
     fn start(name: &str, opts: Opts) -> Option<Harness> {
-        let model = if opts.mtp_model {
-            mtp_model()
-        } else if opts.coding_model {
-            coding_model()
-        } else {
-            test_model()
-        };
+        let model = test_model();
         if opts.with_model && model.is_none() {
-            eprintln!("skipping {name}: no model configured");
+            eprintln!("skipping {name}: no Qwen3.8 27B model downloaded (or LLAMA_CODE_TEST_MODEL)");
             return None;
         }
+        // Take the GPU (waiting for other model tests) before starting anything.
+        let (gpu, server_url) = match (opts.server, &model) {
+            (Server::Shared, Some(m)) => {
+                let mut g = lock_gpu();
+                let url = g.get_or_insert_with(|| SharedServer::start(m)).url.clone();
+                (Some(g), Some(url))
+            }
+            (Server::Own, _) => {
+                let mut g = lock_gpu();
+                *g = None;
+                (Some(g), None)
+            }
+            _ => (None, None),
+        };
+        let started = Instant::now();
         // Xvfb picks a free display itself and prints its number.
         let mut xvfb = Command::new("Xvfb")
             .args(["-displayfd", "1", "-screen", "0", "1600x1000x24", "-nolisten", "tcp"])
@@ -263,17 +382,14 @@ impl Harness {
             Some(m) => format!("model_path = {:?}\n", m.display().to_string()),
             None => String::new(),
         };
-        // The user's extra server args are tuned for their own model.
-        let extra_args = if model.is_some() && model == user_model() {
-            user_extra_args()
-        } else {
-            String::new()
+        let model_settings = match &model {
+            Some(m) if !opts.fresh_model_settings => model_section(m, opts.effort),
+            _ => String::new(),
         };
         std::fs::write(
             cfg.join("config.toml"),
             format!(
-                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\nextra_args = {:?}\npermission_mode = \"{}\"\nmax_iterations = 20\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n",
-                extra_args,
+                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nmax_iterations = 20\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n{model_settings}",
                 opts.mode,
                 project.display().to_string(),
                 opts.check_updates
@@ -298,9 +414,18 @@ impl Harness {
             log,
             model: model.clone(),
             env: opts.env,
+            server_url,
+            started,
+            _gpu: gpu,
         };
         h.launch_app();
         Some(h)
+    }
+
+    /// The shared llama-server's log (`Server::Shared` tests).
+    fn shared_server_log(&self) -> String {
+        let g = self._gpu.as_ref().expect("a test on the shared server");
+        std::fs::read_to_string(&g.as_ref().expect("shared server running").log).unwrap()
     }
 
     /// Where the app writes its automation port.
@@ -320,6 +445,10 @@ impl Harness {
             // A free port, written to a file (no race over a port picked here).
             .env("LLAMA_CODE_AUTOMATION_PORT", "0")
             .env("LLAMA_CODE_AUTOMATION_PORT_FILE", self.port_file());
+        match &self.server_url {
+            Some(url) => c.env("LLAMA_CODE_SERVER_URL", url),
+            None => c.env_remove("LLAMA_CODE_SERVER_URL"),
+        };
         for (k, v) in self.env {
             c.env(k, v);
         }
@@ -361,10 +490,14 @@ impl Harness {
                 t.elapsed() < Duration::from_secs(60),
                 "automation bridge did not come up"
             );
-            sleep(Duration::from_millis(200));
+            sleep(Duration::from_millis(50));
         }
         h.wait_js("UI rendered", "!!document.querySelector('.titlebar')", 30);
-        sleep(Duration::from_millis(500));
+        // Input goes to screen coordinates: wait until the window is mapped and placed.
+        while h.wid().is_empty() || h.geometry().2 < 100 {
+            assert!(t.elapsed() < Duration::from_secs(30), "window not mapped");
+            sleep(Duration::from_millis(50));
+        }
     }
 
     /// Stop the app (like a crash or kill).
@@ -378,6 +511,15 @@ impl Harness {
     // ---- bridge
 
     fn post(&self, path: &str, body: &str) -> Result<Value, String> {
+        let t = Instant::now();
+        let r = self.post_inner(path, body);
+        if std::env::var_os("LLAMA_CODE_GUI_TRACE").is_some() && t.elapsed() > Duration::from_millis(500) {
+            eprintln!("[{}] SLOW post {path} {:.2}s: {}", self.name, t.elapsed().as_secs_f64(), body.chars().take(80).collect::<String>());
+        }
+        r
+    }
+
+    fn post_inner(&self, path: &str, body: &str) -> Result<Value, String> {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).map_err(|e| e.to_string())?;
         s.set_read_timeout(Some(Duration::from_secs(30))).ok();
         write!(
@@ -414,15 +556,25 @@ impl Harness {
 
     fn wait_js(&self, what: &str, expr: &str, secs: u64) {
         let t = Instant::now();
-        while !self.js_bool(expr) {
-            if let Some(err) = self
-                .post(
-                    "/eval",
-                    "return document.querySelector('.error-line')?.textContent ?? null;",
-                )
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-            {
+        // One round trip per poll: the condition, or the error the app shows.
+        let check = format!(
+            "try {{ if ({expr}) return true; }} catch (e) {{}}
+             return document.querySelector('.error-line')?.textContent ?? false;"
+        );
+        loop {
+            let v = self.post("/eval", &check).unwrap_or(Value::Bool(false));
+            if v == Value::Bool(true) {
+                if std::env::var_os("LLAMA_CODE_GUI_TRACE").is_some() {
+                    eprintln!(
+                        "[{}] {:>7.2}s  {what} ({:.2}s)",
+                        self.name,
+                        self.started.elapsed().as_secs_f64(),
+                        t.elapsed().as_secs_f64()
+                    );
+                }
+                break;
+            }
+            if let Some(err) = v.as_str() {
                 let shot = self.screenshot(&format!("error-{}", what.replace(' ', "_")));
                 panic!(
                     "[{}] app showed an error while waiting for {what}: {err}\n  screenshot: {}",
@@ -445,7 +597,9 @@ impl Harness {
                         .join("\n")
                 );
             }
-            sleep(Duration::from_millis(250));
+            // UI reactions come within milliseconds; model output takes longer.
+            let quick = t.elapsed() < Duration::from_secs(3);
+            sleep(Duration::from_millis(if quick { 40 } else { 150 }));
         }
     }
 
@@ -473,11 +627,15 @@ impl Harness {
     // ---- X input
 
     fn xdo(&self, args: &[&str]) -> String {
+        let t = Instant::now();
         let out = Command::new("xdotool")
             .env("DISPLAY", &self.display)
             .args(args)
             .output()
             .expect("xdotool");
+        if std::env::var_os("LLAMA_CODE_GUI_TRACE").is_some() && t.elapsed() > Duration::from_millis(500) {
+            eprintln!("[{}] SLOW xdotool {args:?} {:.2}s", self.name, t.elapsed().as_secs_f64());
+        }
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
@@ -521,10 +679,20 @@ impl Harness {
             sel = serde_json::to_string(sel).unwrap(),
             text = serde_json::to_string(&text).unwrap(),
         );
-        let v = self.js(&code);
-        let arr = v
-            .as_array()
-            .unwrap_or_else(|| panic!("[{}] element not found: {sel} {text:?}", self.name));
+        // The element may still be rendering after the previous action.
+        let t = Instant::now();
+        let v = loop {
+            let v = self.js(&code);
+            if v.is_array() {
+                break v;
+            }
+            if t.elapsed() > Duration::from_secs(5) {
+                let shot = self.screenshot("fail-element");
+                panic!("[{}] element not found: {sel} {text:?}\n  screenshot: {}", self.name, shot.display());
+            }
+            sleep(Duration::from_millis(40));
+        };
+        let arr = v.as_array().unwrap();
         let (x, y, _, _) = self.geometry();
         (
             x + arr[0].as_f64().unwrap() as i32,
@@ -533,13 +701,24 @@ impl Harness {
     }
 
     fn move_to(&self, p: (i32, i32)) {
+        // `--sync` waits for the pointer to move, so if it is already there it
+        // would hang until xdotool gives up (15 s).
+        let here = self.xdo(&["getmouselocation", "--shell"]);
+        let at = |k: &str| {
+            here.lines()
+                .find_map(|l| l.strip_prefix(&format!("{k}=")))
+                .and_then(|v| v.trim().parse::<i32>().ok())
+        };
+        if (at("X"), at("Y")) == (Some(p.0), Some(p.1)) {
+            return;
+        }
         self.xdo(&["mousemove", "--sync", &p.0.to_string(), &p.1.to_string()]);
     }
 
     fn click_at(&self, p: (i32, i32)) {
         self.move_to(p);
         self.xdo(&["click", "1"]);
-        sleep(Duration::from_millis(250));
+        sleep(Duration::from_millis(100));
     }
 
     fn click(&self, sel: &str) {
@@ -577,7 +756,7 @@ impl Harness {
         let mut last = self.geometry();
         let mut stable = 0;
         while stable < 3 && t.elapsed() < Duration::from_secs(5) {
-            sleep(Duration::from_millis(150));
+            sleep(Duration::from_millis(100));
             let g = self.geometry();
             if g == last {
                 stable += 1
@@ -589,12 +768,23 @@ impl Harness {
     }
 
     fn type_text(&self, text: &str) {
-        self.xdo(&["type", "--delay", "12", "--", text]);
+        self.xdo(&["type", "--delay", "3", "--", text]);
+    }
+
+    /// Type into the terminal pane's prompt once it's back after a command (it
+    /// takes focus a moment after the command ends; keys before that are lost).
+    fn term_type(&self, text: &str) {
+        self.wait_js(
+            "terminal prompt focused",
+            "document.activeElement?.id === 'term-input' && !document.querySelector('.term-input-row.hidden')",
+            10,
+        );
+        self.type_text(text);
     }
 
     fn key(&self, k: &str) {
         self.xdo(&["key", k]);
-        sleep(Duration::from_millis(150));
+        sleep(Duration::from_millis(60));
     }
 
     fn screenshot(&self, name: &str) -> PathBuf {
@@ -609,10 +799,21 @@ impl Harness {
         p
     }
 
+    /// Type a message and send it; returns once the run started (so a following
+    /// `wait_idle` can't see the moment before it).
     fn send_prompt(&self, text: &str) {
+        let bubbles = "document.querySelectorAll('.user-bubble').length";
+        let before = self.js(&format!("return {bubbles};"));
         self.click(".cmp-input");
         self.type_text(text);
         self.key("Return");
+        self.wait_js(
+            "message sent",
+            &format!(
+                "document.getElementById('cmp-input').value === '' && (!!document.querySelector('.cmp-icon.stop') || {bubbles} > {before})"
+            ),
+            10,
+        );
     }
 
     fn wait_idle(&self, secs: u64) {
@@ -676,6 +877,8 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        // Its own time: the test runner's includes waiting for the GPU.
+        eprintln!("[{}] took {:.1}s", self.name, self.started.elapsed().as_secs_f64());
         if let Some(mut a) = self.app.take() {
             let _ = a.kill();
             let _ = a.wait();
@@ -780,7 +983,7 @@ fn terminal_pane_runs_commands() {
     );
 
     h.click(".term-input");
-    h.type_text("echo hello-from-terminal");
+    h.term_type("echo hello-from-terminal");
     h.key("Return");
     h.wait_js(
         "echo output",
@@ -789,14 +992,14 @@ fn terminal_pane_runs_commands() {
     );
 
     // cwd persists between commands and shows in the prompt.
-    h.type_text("mkdir -p subdir && cd subdir");
+    h.term_type("mkdir -p subdir && cd subdir");
     h.key("Return");
     h.wait_js(
         "cwd label",
         "document.querySelector('.term-cwd')?.textContent === 'subdir'",
         20,
     );
-    h.type_text("pwd");
+    h.term_type("pwd");
     h.key("Return");
     h.wait_js(
         "pwd output",
@@ -805,7 +1008,7 @@ fn terminal_pane_runs_commands() {
     );
 
     // Failing commands are marked as errors.
-    h.type_text("ls /definitely-not-here");
+    h.term_type("ls /definitely-not-here");
     h.key("Return");
     h.wait_js(
         "error output",
@@ -814,7 +1017,7 @@ fn terminal_pane_runs_commands() {
     );
 
     // Output shows while a command runs; the stop button interrupts it.
-    h.type_text("echo live-line; sleep 60");
+    h.term_type("echo live-line; sleep 60");
     h.key("Return");
     h.wait_js("running", "!!document.querySelector('.term-running')", 10);
     h.wait_js(
@@ -830,7 +1033,7 @@ fn terminal_pane_runs_commands() {
         15,
     );
     // Ctrl+C stops a command too.
-    h.type_text("sleep 61");
+    h.term_type("sleep 61");
     h.key("Return");
     h.wait_js("running again", "!!document.querySelector('.term-running')", 10);
     sleep(Duration::from_millis(400));
@@ -852,7 +1055,7 @@ fn terminal_pane_runs_commands() {
     // A command keeps going when another pane is shown meanwhile, and the tab
     // isn't left busy afterwards.
     h.click(".term-input");
-    h.type_text("sleep 2; echo after-pane-switch");
+    h.term_type("sleep 2; echo after-pane-switch");
     h.key("Return");
     h.wait_js("running before switch", "!!document.querySelector('.term-running')", 10);
     h.click(".tb-btn[title='Session details']");
@@ -875,7 +1078,7 @@ fn terminal_pane_runs_commands() {
     h.click(".tb-btn[title='New terminal']");
     h.wait_js("second tab", "document.querySelectorAll('.term-tab').length === 2 && document.querySelectorAll('.term-entry').length === 0", 5);
     h.click(".term-input");
-    h.type_text("pwd");
+    h.term_type("pwd");
     h.key("Return");
     h.wait_js(
         "fresh tab starts in the project",
@@ -889,7 +1092,7 @@ fn terminal_pane_runs_commands() {
         5,
     );
 
-    h.type_text("clear");
+    h.term_type("clear");
     h.key("Return");
     h.wait_js(
         "cleared",
@@ -900,7 +1103,7 @@ fn terminal_pane_runs_commands() {
     // Quitting the app stops commands that are still running.
     // A duration no other process on the machine is likely to use.
     let secs = 30_000 + std::process::id() % 10_000;
-    h.type_text(&format!("sleep {secs}"));
+    h.term_type(&format!("sleep {secs}"));
     h.key("Return");
     h.wait_js("sleeping", "!!document.querySelector('.term-running')", 10);
     let pattern = format!("^sleep {secs}$");
@@ -1060,8 +1263,7 @@ fn permission_prompt_allow_and_deny() {
         "permission",
         Opts {
             mode: "ask",
-            with_model: true,
-            ..Default::default()
+            ..Opts::model()
         },
     ) else {
         return;
@@ -1107,8 +1309,6 @@ fn permission_prompt_allow_and_deny() {
         "denied command still ran"
     );
     h.screenshot("done");
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -1116,11 +1316,7 @@ fn permission_prompt_allow_and_deny() {
 fn queued_message_is_sent_after_current_run() {
     let Some(h) = Harness::start(
         "queue",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -1160,8 +1356,6 @@ fn queued_message_is_sent_after_current_run() {
         10,
     );
     h.screenshot("done");
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -1177,10 +1371,9 @@ fn update_llama_cpp_from_banner() {
     let Some(h) = Harness::start(
         "update",
         Opts {
-            mode: "bypass",
-            with_model: true,
+            server: Server::Own,
             check_updates: true,
-            ..Default::default()
+            ..Opts::model()
         },
     ) else {
         return;
@@ -1264,12 +1457,7 @@ fn update_llama_cpp_from_banner() {
 fn compact_command_keeps_earlier_facts() {
     let Some(h) = Harness::start(
         "compact",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            coding_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -1352,8 +1540,6 @@ fn compact_command_keeps_earlier_facts() {
         "/compact with a focus must not be sent as a message"
     );
     h.screenshot("done");
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 /// Log lines with one marker line, for the auto-compaction test.
@@ -1392,11 +1578,8 @@ fn auto_compaction_mid_task() {
     let Some(mut h) = Harness::start(
         "autocompact",
         Opts {
-            mode: "bypass",
-            with_model: true,
-            coding_model: true,
             env: &[("LLAMA_CODE_COMPACT_AT", "0.6")],
-            ..Default::default()
+            ..Opts::model()
         },
     ) else {
         return;
@@ -1468,7 +1651,6 @@ fn auto_compaction_mid_task() {
         5,
     );
     h.screenshot("done");
-    h.kill_app_and_check_server_exits();
 }
 
 impl Harness {
@@ -1587,10 +1769,10 @@ fn settings_dialog_sampling_and_effort_menu() {
         "output length is not capped by default"
     );
     h.screenshot("sampling");
-    h.set_field("s-temperature", "0.6");
+    h.set_field("s-temperature", "0.7");
     h.set_field("s-top_k", "40");
     let m = h.model_cfg().expect("model settings saved");
-    assert_eq!(m["sampling"]["temperature"].as_float(), Some(0.6));
+    assert_eq!(m["sampling"]["temperature"].as_float(), Some(0.7));
     assert_eq!(m["sampling"]["top_k"].as_integer(), Some(40));
 
     // Search filters rows across sections.
@@ -1649,7 +1831,8 @@ fn settings_dialog_sampling_and_effort_menu() {
     }
     // Reasoning-effort templates offer levels; Qwen-style ones switch thinking on/off.
     let switch = levels == ["Off", "On"];
-    let (pick, key) = if switch { ("Off", "off") } else { ("Low", "low") };
+    // Not the configured level (the tests run the model at low effort).
+    let (pick, key) = if switch { ("Off", "off") } else { ("Medium", "medium") };
     assert!(levels.iter().any(|l| l == pick), "levels: {levels:?}");
     if switch {
         assert!(h.js_bool("document.querySelector('#model-btn').textContent.includes('Thinking')"));
@@ -1672,7 +1855,7 @@ fn settings_dialog_sampling_and_effort_menu() {
         if switch {
             "!document.querySelector('#model-btn').textContent.includes('Thinking')"
         } else {
-            "document.querySelector('#model-btn').textContent.includes('Low')"
+            "document.querySelector('#model-btn').textContent.includes('Medium')"
         },
         5,
     );
@@ -1685,11 +1868,7 @@ fn settings_dialog_sampling_and_effort_menu() {
 fn image_paste_and_vision_answer() {
     let Some(h) = Harness::start(
         "vision",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -1739,13 +1918,6 @@ fn image_paste_and_vision_answer() {
         "[...document.querySelectorAll('.md')].pop()?.textContent.includes('7381')",
         10,
     );
-    // Qwen vision models get a bigger automatic image budget.
-    if model.to_string_lossy().to_lowercase().contains("qwen") {
-        let pid = h.servers().first().cloned().expect("llama-server running");
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        assert!(cmdline.contains("--image-min-tokens 1024"), "{cmdline}");
-    }
     // The attached image opens in the viewer.
     h.click(".user-image");
     h.wait_js("viewer open", "!!document.querySelector('.viewer .viewer-img')", 5);
@@ -1753,8 +1925,6 @@ fn image_paste_and_vision_answer() {
     h.key("Escape");
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
     h.screenshot("done");
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -1762,11 +1932,7 @@ fn image_paste_and_vision_answer() {
 fn background_tasks_panel_and_stop() {
     let Some(h) = Harness::start(
         "bgtasks",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -1838,8 +2004,6 @@ fn background_tasks_panel_and_stop() {
     h.click(".tb-btn[title=More]");
     h.click_text(".menu-item", "Background tasks");
     h.wait_js("panel reopened", "!!document.querySelector('.tasks-pane .pane-empty')", 5);
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -1847,11 +2011,7 @@ fn background_tasks_panel_and_stop() {
 fn agent_wakes_when_background_task_finishes() {
     let Some(h) = Harness::start(
         "bgwake",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -1890,8 +2050,6 @@ fn agent_wakes_when_background_task_finishes() {
     // Reported once: no second wake-up.
     sleep(Duration::from_secs(3));
     assert!(h.js_bool("!document.querySelector('.cmp-icon.stop') && document.querySelectorAll('.task-notice').length === 1"));
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 /// A virtual environment directly inside `project` (a folder with `pyvenv.cfg`).
@@ -1911,10 +2069,8 @@ fn python_packages_go_into_a_venv() {
     let Some(h) = Harness::start(
         "venv",
         Opts {
-            mode: "bypass",
-            with_model: true,
             env: &[("PIP_REQUIRE_VIRTUALENV", "1")],
-            ..Default::default()
+            ..Opts::model()
         },
     ) else {
         return;
@@ -1938,8 +2094,6 @@ fn python_packages_go_into_a_venv() {
         .output()
         .unwrap();
     assert!(out.status.success(), "show.py runs with the venv's python");
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -1947,11 +2101,7 @@ fn python_packages_go_into_a_venv() {
 fn tool_groups_and_send_button() {
     let Some(h) = Harness::start(
         "groups",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -2002,8 +2152,6 @@ fn tool_groups_and_send_button() {
         "[...document.querySelectorAll('.tg-text')].some(t => t.textContent === 'List the files')",
         10,
     );
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -2011,11 +2159,7 @@ fn tool_groups_and_send_button() {
 fn message_actions_copy_edit_rewind() {
     let Some(h) = Harness::start(
         "msgactions",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -2077,8 +2221,6 @@ fn message_actions_copy_edit_rewind() {
     // Nothing is left, so the session is no longer kept.
     let saved = std::fs::read_dir(&h.sessions).map(|d| d.count()).unwrap_or(0);
     assert_eq!(saved, 0, "emptied session removed from disk");
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -2087,9 +2229,9 @@ fn transcript_follows_output_and_shows_live_thinking() {
     let Some(h) = Harness::start(
         "scroll",
         Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
+            // Thinks long enough to watch the preview change.
+            effort: "medium",
+            ..Opts::model()
         },
     ) else {
         return;
@@ -2097,7 +2239,7 @@ fn transcript_follows_output_and_shows_live_thinking() {
 
     h.send_prompt(
         "Think step by step about which fruits are good in smoothies, then write a numbered list \
-         of 60 fruits, one per line, each with a short sentence about its taste. No tools.",
+         of 40 fruits, one per line, each with a short sentence about its taste. No tools.",
     );
 
     // While the model reasons, the collapsed block shows one line of its latest thinking.
@@ -2162,8 +2304,6 @@ fn transcript_follows_output_and_shows_live_thinking() {
     assert!(h.js_bool("!document.querySelector('.thinking-preview')"));
     assert!(h.js_bool(clear), "final answer must sit above the composer");
     h.screenshot("done");
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -2171,11 +2311,7 @@ fn transcript_follows_output_and_shows_live_thinking() {
 fn agent_reads_images_with_preview_and_viewer() {
     let Some(h) = Harness::start(
         "readimg",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -2239,8 +2375,6 @@ fn agent_reads_images_with_preview_and_viewer() {
     );
     h.key("Escape");
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -2248,11 +2382,7 @@ fn agent_reads_images_with_preview_and_viewer() {
 fn model_shows_images_inline_in_reply() {
     let Some(h) = Harness::start(
         "inlineimg",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -2285,8 +2415,6 @@ fn model_shows_images_inline_in_reply() {
     h.screenshot("viewer");
     h.key("Escape");
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -2512,11 +2640,7 @@ fn sidebar_session_menu() {
 fn model_writes_session_titles_unless_turned_off() {
     let Some(h) = Harness::start(
         "titles",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -2536,7 +2660,8 @@ fn model_writes_session_titles_unless_turned_off() {
     // A greeting alone isn't a topic: the first-message title stays for now.
     h.send_prompt("Hello!");
     h.wait_idle(300);
-    sleep(Duration::from_secs(4));
+    // A title request (wrongly made) would be answered by now.
+    sleep(Duration::from_secs(2));
     assert_eq!(h.js(&format!("return {title};")), "Hello!");
     let s = saved(&h);
     assert_eq!(s["title_attempts"].as_u64().unwrap_or(0), 0, "no title request for a greeting");
@@ -2575,15 +2700,13 @@ fn model_writes_session_titles_unless_turned_off() {
     let prompt = "Write a Rust function that reverses a string.";
     h.send_prompt(prompt);
     h.wait_idle(300);
-    sleep(Duration::from_secs(8));
+    sleep(Duration::from_secs(2));
     assert_eq!(h.js(&format!("return {title};")), prompt);
     let s = saved(&h);
     assert_eq!(s["title"], prompt);
     assert_eq!(s["title_attempts"].as_u64().unwrap_or(0), 0);
     assert!(h.js_bool(&format!("{side_titles}.includes({})", serde_json::to_string(&generated).unwrap())), "the earlier title stays");
 
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
@@ -2592,9 +2715,9 @@ fn streaming_renders_only_the_live_reply_and_survives_other_pages() {
     let Some(mut h) = Harness::start(
         "stream-renders",
         Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
+            // Long plain answers: thinking first only delays them (or spirals).
+            effort: "off",
+            ..Opts::model()
         },
     ) else {
         return;
@@ -2608,7 +2731,7 @@ fn streaming_renders_only_the_live_reply_and_survives_other_pages() {
     }
     h.open_saved_session("hist", "History session", Value::Array(msgs));
     h.send_prompt(
-        "Write a numbered list of 60 animals, one per line, each with a short sentence \
+        "Write a numbered list of 40 animals, one per line, each with a short sentence \
          about where it lives. No tools.",
     );
     // The reply's text is streaming (a 16th markdown block below the 15 old answers).
@@ -2647,7 +2770,7 @@ fn streaming_renders_only_the_live_reply_and_survives_other_pages() {
     h.wait_idle(600);
     h.wait_js(
         "reply finished and shown",
-        "[...document.querySelectorAll('.transcript .md')].pop()?.querySelectorAll('li').length >= 50",
+        "[...document.querySelectorAll('.transcript .md')].pop()?.querySelectorAll('li').length >= 35",
         10,
     );
     h.screenshot("done");
@@ -2655,35 +2778,41 @@ fn streaming_renders_only_the_live_reply_and_survives_other_pages() {
         serde_json::from_slice(&std::fs::read(h.sessions.join("hist.json")).unwrap()).unwrap();
     let last = saved["messages"].as_array().unwrap().last().cloned().unwrap();
     assert_eq!(last["role"], "assistant", "the reply was saved");
-    assert!(last["content"].as_str().unwrap_or("").contains("60"));
-    h.kill_app_and_check_server_exits();
+    assert!(last["content"].as_str().unwrap_or("").contains("40"));
 }
 
 /// A stand-in llama-server that prints log lines but never becomes healthy, so the
 /// app stays on "Loading model" until it is stopped.
 fn fake_loading_server() -> &'static str {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fake-llama-server");
-    std::fs::write(
-        &path,
-        "#!/bin/bash\ni=0\nwhile true; do i=$((i+1)); echo \"fake-load step $i\" >&2; sleep 0.2; done\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Box::leak(path.display().to_string().into_boxed_str())
+    // Written once: tests running in parallel would rewrite it under each other.
+    static PATH: OnceLock<String> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fake-llama-server");
+        std::fs::write(
+            &path,
+            "#!/bin/bash\ni=0\nwhile true; do i=$((i+1)); echo \"fake-load step $i\" >&2; sleep 0.2; done\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    })
+}
+
+/// `Opts::env` that makes the app start [`fake_loading_server`].
+fn fake_server_env() -> &'static [(&'static str, &'static str)] {
+    Box::leak(Box::new([("LLAMA_CODE_SERVER_BIN", fake_loading_server())]))
 }
 
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
 fn stop_while_model_loads() {
-    let env: &'static [(&'static str, &'static str)] =
-        Box::leak(Box::new([("LLAMA_CODE_SERVER_BIN", fake_loading_server())]));
     let Some(mut h) = Harness::start(
         "stop-loading",
         Opts {
             mode: "bypass",
             with_model: true,
-            env,
+            env: fake_server_env(),
             ..Default::default()
         },
     ) else {
@@ -2736,22 +2865,11 @@ fn stop_while_model_loads() {
 }
 
 impl Harness {
-    /// Tokens llama-server processed per request, from its log in Settings:
+    /// Tokens the shared llama-server processed per request, from its log:
     /// `(task id, prompt tokens evaluated)`.
     fn prompt_evals(&self) -> Vec<(u64, u64)> {
-        self.click_text(".side-item", "Settings");
-        self.wait_js("settings dialog", "!!document.querySelector('.settings-modal')", 10);
-        self.click_text(".settings-nav-item", "llama.cpp");
-        self.click_text(".settings-modal button", "Show log");
-        self.wait_js("server log", "!!document.querySelector('.settings-modal .log')", 5);
-        let text = self
-            .js("return document.querySelector('.settings-modal .log').textContent;")
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        self.key("Escape");
-        self.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
-        text.lines()
+        self.shared_server_log()
+            .lines()
             .filter(|l| l.contains("prompt eval time"))
             .filter_map(|l| {
                 let task = l.split("| task ").nth(1)?.split_whitespace().next()?.parse().ok()?;
@@ -2767,11 +2885,7 @@ impl Harness {
 fn prompt_cache_survives_claude_md_edit() {
     let Some(h) = Harness::start(
         "prompt-cache",
-        Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
-        },
+        Opts::model(),
     ) else {
         return;
     };
@@ -2785,20 +2899,18 @@ fn prompt_cache_survives_claude_md_edit() {
     h.key("Escape");
     h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
 
+    // The server is shared: count only this test's requests.
+    let earlier = h.prompt_evals().len();
     h.send_prompt("Reply with only the word apple. Do not use any tools.");
     h.wait_idle(300);
-    let first = h.prompt_evals();
+    let first = h.prompt_evals().split_off(earlier);
     assert!(!first.is_empty(), "no prompt eval lines in the server log");
 
     // Editing CLAUDE.md mid-session must not change the prompt the model has cached.
     std::fs::write(&notes, "# Notes\nThe project codename is Bluebird.\nDeploy to staging only.\n").unwrap();
     h.send_prompt("Now reply with only the word pear. Do not use any tools.");
     h.wait_idle(300);
-    let second: Vec<(u64, u64)> = h
-        .prompt_evals()
-        .into_iter()
-        .filter(|(t, _)| !first.iter().any(|(f, _)| f == t))
-        .collect();
+    let second = h.prompt_evals().split_off(earlier + first.len());
     let (_, n) = *second.first().expect("a request for the second turn");
     eprintln!("prompt tokens processed: first turn {}, second turn {n}", first[0].1);
     h.screenshot("done");
@@ -2807,19 +2919,17 @@ fn prompt_cache_survives_claude_md_edit() {
         "second turn reprocessed {n} prompt tokens (first turn: {}); the cached prefix was lost",
         first[0].1
     );
-    let mut h = h;
-    h.kill_app_and_check_server_exits();
 }
 
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
 fn stop_keeps_the_partial_reply() {
-    let Some(mut h) = Harness::start(
+    let Some(h) = Harness::start(
         "stop-partial",
         Opts {
-            mode: "bypass",
-            with_model: true,
-            ..Default::default()
+            // Long plain answers: thinking first only delays them (or spirals).
+            effort: "off",
+            ..Opts::model()
         },
     ) else {
         return;
@@ -2846,7 +2956,6 @@ fn stop_keeps_the_partial_reply() {
     let last = saved["messages"].as_array().unwrap().last().cloned().unwrap();
     assert_eq!(last["role"], "assistant");
     assert!(last["content"].as_str().unwrap().contains("[Interrupted by the user]"));
-    h.kill_app_and_check_server_exits();
 }
 
 /// A plain PNG of the given size (needs ImageMagick).
@@ -2916,21 +3025,35 @@ fn rewritten_reply_image_is_shown_fresh() {
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
 }
 
+/// Whether the test model has a multi-token prediction head (by its file name).
+fn has_mtp(h: &Harness) -> bool {
+    let mtp = h.model.as_ref().unwrap().to_string_lossy().to_lowercase().contains("mtp");
+    if !mtp {
+        eprintln!("skipping: the test model has no MTP head");
+    }
+    mtp
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model with an MTP head; run with --ignored"]
-fn mtp_model_settings_effort_and_speed() {
-    let Some(h) = Harness::start(
-        "mtp",
+fn mtp_model_settings_and_server_flags() {
+    // Fresh settings for the model, as after downloading it. The app starts the
+    // fake server, which shows the command line it would run llama-server with.
+    let Some(mut h) = Harness::start(
+        "mtp-settings",
         Opts {
-            with_model: true,
-            mtp_model: true,
             mode: "bypass",
-            env: &[("LLAMA_CODE_PANE", "info")],
+            with_model: true,
+            fresh_model_settings: true,
+            env: fake_server_env(),
             ..Default::default()
         },
     ) else {
         return;
     };
+    if !has_mtp(&h) {
+        return;
+    }
 
     // Settings > Model: the MTP switch shows for this model and is on by default;
     // KV cache type and an automatic context size are saved per model.
@@ -2975,13 +3098,14 @@ fn mtp_model_settings_effort_and_speed() {
     h.wait_js("menu closed", "!document.querySelector('.model-menu-keys')", 5);
     assert_eq!(h.model_cfg().unwrap()["effort"].as_str(), Some("low"));
 
-    // A reply: the server drafts with the MTP head, and the info pane shows the
-    // speed and how many drafted tokens were accepted.
-    h.send_prompt(
-        "Without using any tools, write a Python function is_prime(n) with a docstring, \
-         then three example calls with their results. Reply with only the code block.",
+    // The server is started with drafting from the MTP head, the chosen KV cache,
+    // an automatic context and one slot.
+    h.send_prompt("Say hi.");
+    h.wait_js(
+        "loading model",
+        "document.querySelector('.transcript')?.textContent.includes('Loading model')",
+        20,
     );
-    h.wait_idle(600);
     let servers = h.servers();
     assert_eq!(servers.len(), 1, "one llama-server");
     let cmd = cmdline(&servers[0]);
@@ -2992,26 +3116,74 @@ fn mtp_model_settings_effort_and_speed() {
         "-ctv q8_0",
         "-fitc 16384",
         "-np 1",
+        // Qwen vision models get a bigger automatic image budget.
+        "--image-min-tokens 1024",
     ] {
         assert!(cmd.contains(flag), "{flag} missing from: {cmd}");
     }
     assert!(!cmd.contains(" -c "), "automatic context passes no -c: {cmd}");
+    // The real llama-server accepts these arguments: it parses them all before
+    // `--version`, which then exits without loading anything.
+    let args: Vec<String> = std::fs::read(format!("/proc/{}/cmdline", servers[0]))
+        .unwrap()
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).to_string())
+        .skip_while(|a| !a.ends_with("fake-llama-server"))
+        .skip(1)
+        .collect();
+    let real = user_data_dir().join("builds/current/llama-server");
+    let out = Command::new(&real).args(&args).arg("--version").output().unwrap();
+    assert!(
+        out.status.success(),
+        "llama-server rejected the app's arguments {args:?}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    h.screenshot("loading");
+    h.kill_app_and_check_server_exits();
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model with an MTP head; run with --ignored"]
+fn mtp_drafts_and_speed_shown() {
+    let Some(h) = Harness::start(
+        "mtp-speed",
+        Opts {
+            env: &[("LLAMA_CODE_PANE", "info")],
+            ..Opts::model()
+        },
+    ) else {
+        return;
+    };
+    if !has_mtp(&h) {
+        return;
+    }
+    // A reply: the server drafts with the MTP head, and the info pane shows the
+    // speed and how many drafted tokens were accepted.
+    h.send_prompt(
+        "Without using any tools, write a Python function is_prime(n) with a docstring, \
+         then three example calls with their results. Reply with only the code block.",
+    );
+    h.wait_idle(600);
     // The code block shows the code exactly as written (Python's highlighting used
     // to leave each line's newline inside a <span>, double-spacing the block).
-    let session: Value = std::fs::read_dir(&h.sessions)
-        .unwrap()
-        .flatten()
-        .find_map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok())
-        .expect("session saved");
-    let reply = session["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|m| m["role"] == "assistant")
-        .and_then(|m| m["content"].as_str())
-        .unwrap()
-        .to_string();
+    // The session is saved just after the run ends.
+    let t = Instant::now();
+    let reply = loop {
+        let saved = std::fs::read_dir(&h.sessions)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| serde_json::from_str::<Value>(&std::fs::read_to_string(e.path()).ok()?).ok())
+            .find_map(|s| {
+                let last = s["messages"].as_array()?.last()?.clone();
+                (last["role"] == "assistant").then(|| last["content"].as_str().map(String::from))?
+            });
+        if let Some(r) = saved {
+            break r;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "reply not saved");
+        sleep(Duration::from_millis(100));
+    };
     let code = regex::Regex::new(r"(?s)```\w*\n(.*?)\n?```")
         .unwrap()
         .captures(&reply)
@@ -3028,8 +3200,10 @@ fn mtp_model_settings_effort_and_speed() {
         regex::Regex::new(r"^\d+ tokens/s · \d+% of drafts accepted$").unwrap().is_match(&speed),
         "{speed}"
     );
-    // The context the server chose (more than the floor on a GPU that fits it).
-    let ctx = h.js("return document.querySelector('.info-pane').textContent.match(/of (\\d+) tokens/)[1];");
-    eprintln!("context: {ctx}");
+    // The context size the server reports.
+    assert!(
+        h.js_bool("document.querySelector('.info-pane').textContent.includes('of 16384 tokens')"),
+        "context size shown"
+    );
     h.screenshot("info-pane");
 }

@@ -76,6 +76,17 @@ pub enum Command {
     Install,
     /// Remove what `install` added (settings, sessions and models are kept).
     Uninstall,
+    /// Run llama-server for the configured model in the foreground, with the
+    /// arguments the app uses (for other clients, or as a server several app
+    /// instances share through `LLAMA_CODE_SERVER_URL`, as the GUI tests do).
+    Serve {
+        /// Port to listen on (127.0.0.1).
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Model GGUF path (default: from config).
+        #[arg(long)]
+        model: Option<PathBuf>,
+    },
     /// Show what the app reads from a model file (effort levels, sampling defaults, vision).
     Info {
         /// Model path (default: the configured model).
@@ -132,6 +143,21 @@ pub async fn main(cmd: Command) -> Result<()> {
                 println!("{:<60} {:>10} downloads", r.id, r.downloads);
             }
             Ok(())
+        }
+        Command::Serve { port, model } => {
+            let mut cfg = Config::load();
+            if let Some(m) = model {
+                cfg.model_path = Some(m);
+            }
+            let binary = build::server_binary()
+                .ok_or_else(|| anyhow!("llama.cpp not built; run `llama_code build`"))?;
+            let spec = ServerSpec::from_config(binary, &cfg)
+                .ok_or_else(|| anyhow!("no model configured; pass --model"))?;
+            let mut cmd = crate::llama::server::command(&spec, port)?;
+            eprintln!("{cmd:?}");
+            // Become llama-server: signals and the exit status are its own.
+            use std::os::unix::process::CommandExt;
+            Err(anyhow::Error::new(cmd.exec()).context("starting llama-server"))
         }
         Command::Info { model } => {
             let cfg = Config::load();

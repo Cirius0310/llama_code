@@ -28,7 +28,8 @@ with an NVIDIA GPU.
   `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`). Styles: `assets/style.css` (palette in CSS variables at the top).
   Icons: `ui/icons.rs` (Lucide paths).
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
-  `src/cli.rs` (`llama_code run|build|download|install|...`).
+  `src/cli.rs` (`llama_code run|serve|build|download|install|...`; `serve` runs llama-server
+  with the app's arguments, `server::command`).
 
 ## Commands
 
@@ -36,8 +37,8 @@ with an NVIDIA GPU.
 cargo build
 cargo clippy --all-targets          # keep at zero warnings
 cargo test                          # unit tests (fast)
-cargo test --test gui -- --ignored --test-threads=1 --skip update_llama_cpp   # GUI suite, ~4-5 min
-cargo test --test gui -- --ignored --test-threads=1 <name>                     # one GUI test
+cargo test --test gui -- --ignored --test-threads=4 --skip update_llama_cpp   # GUI suite, ~3 min
+cargo test --test gui -- --ignored <name>                                      # one GUI test
 cargo build --release && ./target/release/llama_code install                   # update the user's installed app
 ```
 
@@ -58,15 +59,27 @@ reinstall the release build so the KDE menu launcher runs the new version.
   apply; use the Xvfb harness.
 - Look at the screenshots: `h.screenshot("name")` writes `target/tmp/gui-shots/<test>-<name>.png`,
   and failing waits save `<test>-fail-*.png`. Read them to check the layout, not only the asserts.
-- Tests that need a model use `LLAMA_CODE_TEST_MODEL`, else Qwen3.5-9B Q8 (the user's default;
-  thinking + vision), else the configured model. Prompts in tests should be explicit enough
-  for a 9B model to follow reliably. Compaction tests (`Opts { coding_model: true }`) use
-  `LLAMA_CODE_COMPACT_TEST_MODEL`, else the user's configured coding model (Qwen3.6-35B-A3B).
-  The MTP test uses `LLAMA_CODE_MTP_TEST_MODEL`, else the smallest `*-mtp.gguf` download
-  (Qwen3.8-27B IQ3_S; 16 GB VRAM fits it fully only with q8_0 KV and the projector on CPU).
+- Tests that need a model use `LLAMA_CODE_TEST_MODEL`, else the smallest Qwen3.8 27B download
+  (IQ3_S with an MTP head; thinking + vision). Its test settings (`model_section`): 16k context,
+  q8_0 KV, the projector on the GPU (~15 of 16 GB), low effort (the
+  template's default, xhigh, thinks at length; `Opts::effort` overrides per test).
+- Model tests (`Opts::model()`) share one llama-server: `llama_code serve` started by the harness
+  on first use, which the apps reach through `LLAMA_CODE_SERVER_URL`. A GPU lock serializes
+  them; tests that don't run a model go in parallel. `Server::Own` makes the app start its own
+  real server (stops the shared one: two copies don't fit in VRAM). Server flags are checked
+  with the fake server (`fake_server_env`) and validated with the real binary's `--version`.
+  The shared server's log is `target/tmp/gui-shared-server/server.log`; each test prints
+  `[name] took Ns` (its own time; the runner's includes waiting for the GPU) with `--nocapture`.
+  `LLAMA_CODE_GUI_TRACE=1` also prints when each wait ended and any bridge or xdotool call over
+  0.5 s. (`xdotool mousemove --sync` to where the pointer already is hangs for 15 s; `move_to`
+  skips it.)
+- Wait for state with `wait_js` rather than sleeping: it polls every 40 ms at first. Type only
+  into inputs that have focus (e.g. `term_type` waits for the terminal prompt).
 - Add or update a GUI test for every user-visible change; add unit tests for pure logic.
 - Dev aids: `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
-  `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier); data/config/sessions dirs can be overridden with
+  `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),
+  `LLAMA_CODE_SERVER_URL` (use a running llama-server, e.g. from `llama_code serve --port N`,
+  instead of starting one); data/config/sessions dirs can be overridden with
   `LLAMA_CODE_DATA_DIR`, `LLAMA_CODE_CONFIG_DIR`, `LLAMA_CODE_SESSIONS_DIR`.
 
 ## Dioxus / webview gotchas
