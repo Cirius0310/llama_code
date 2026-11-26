@@ -74,6 +74,13 @@ pub fn tuning_args(spec: &ServerSpec, extra: &[String]) -> Vec<String> {
             push("-fitc", crate::config::AUTO_CTX_MIN.to_string());
         }
     }
+    // One slot: the app runs one agent at a time, and a title request that overlaps
+    // a run just waits (the RAM prompt cache brings the conversation back after it).
+    // llama-server's default of 4 slots keeps a recurrent state per slot: 4x that
+    // memory on hybrid models (Qwen3.5 and later), VRAM the context could use.
+    if !has_flag(extra, &["-np", "--parallel"]) {
+        push("-np", "1".into());
+    }
     if let Some(kv) = spec.kv_cache.as_deref().filter(|k| *k != "f16") {
         if !has_flag(extra, &["-ctk", "--cache-type-k"]) {
             push("-ctk", kv.to_string());
@@ -84,6 +91,11 @@ pub fn tuning_args(spec: &ServerSpec, extra: &[String]) -> Vec<String> {
     }
     if spec.mtp && !has_flag(extra, &["--spec-type"]) {
         push("--spec-type", "draft-mtp".into());
+        // The draft context's batches can be small: at the default (512) its compute
+        // buffer takes ~130 MiB of VRAM; at 64, 16 MiB, at no cost in speed.
+        if !has_flag(extra, &["--spec-draft-n-ubatch"]) {
+            push("--spec-draft-n-ubatch", "64".into());
+        }
     }
     out
 }
@@ -534,27 +546,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut spec = stuck_server(dir.path());
         let args = |spec: &ServerSpec, extra: &str| tuning_args(spec, &split_args(extra).unwrap()).join(" ");
-        assert_eq!(args(&spec, ""), "-c 1024");
+        assert_eq!(args(&spec, ""), "-c 1024 -np 1");
         spec.ctx_size = 0;
-        assert_eq!(args(&spec, ""), "-fitc 16384");
-        assert_eq!(args(&spec, "-fitc 8192"), "");
-        assert_eq!(args(&spec, "-c 4096"), "");
-        assert_eq!(args(&spec, "--ctx-size=4096"), "");
+        assert_eq!(args(&spec, ""), "-fitc 16384 -np 1");
+        assert_eq!(args(&spec, "-fitc 8192"), "-np 1");
+        assert_eq!(args(&spec, "-c 4096"), "-np 1");
+        assert_eq!(args(&spec, "--ctx-size=4096 -np 2"), "");
+        assert_eq!(args(&spec, "--parallel=4"), "-fitc 16384");
         spec.ctx_size = 32768;
         spec.mtp = true;
         spec.kv_cache = Some("q8_0".into());
         assert_eq!(
             args(&spec, ""),
-            "-c 32768 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp"
+            "-c 32768 -np 1 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-ubatch 64"
         );
-        // The user's own flags win.
+        // The user's own flags win; the draft batch size only goes with MTP drafting.
         assert_eq!(
             args(&spec, "--spec-type ngram-mod -ctv f16"),
-            "-c 32768 -ctk q8_0"
+            "-c 32768 -np 1 -ctk q8_0"
+        );
+        assert_eq!(
+            args(&spec, "--spec-draft-n-ubatch 128"),
+            "-c 32768 -np 1 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp"
         );
         spec.kv_cache = Some("f16".into());
         spec.mtp = false;
-        assert_eq!(args(&spec, ""), "-c 32768");
+        assert_eq!(args(&spec, ""), "-c 32768 -np 1");
     }
 
     #[test]

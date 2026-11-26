@@ -17,7 +17,8 @@ with an NVIDIA GPU.
   `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`).
 - `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server; `tuning_args`:
-  `-c` or automatic context via `--fit` (ctx 0), KV cache type, `--spec-type draft-mtp` for GGUFs
+  `-c` or automatic context via `--fit` (ctx 0), `-np 1` (one slot: hybrid models keep a recurrent
+  state per slot), KV cache type, `--spec-type draft-mtp` plus `--spec-draft-n-ubatch 64` for GGUFs
   with an MTP head, detected in `models/gguf.rs`), `client.rs`
   (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`).
 - `src/models/`: Hugging Face search/downloads, GGUF metadata.

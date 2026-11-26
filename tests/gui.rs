@@ -2985,7 +2985,14 @@ fn mtp_model_settings_effort_and_speed() {
     let servers = h.servers();
     assert_eq!(servers.len(), 1, "one llama-server");
     let cmd = cmdline(&servers[0]);
-    for flag in ["--spec-type draft-mtp", "-ctk q8_0", "-ctv q8_0", "-fitc 16384"] {
+    for flag in [
+        "--spec-type draft-mtp",
+        "--spec-draft-n-ubatch 64",
+        "-ctk q8_0",
+        "-ctv q8_0",
+        "-fitc 16384",
+        "-np 1",
+    ] {
         assert!(cmd.contains(flag), "{flag} missing from: {cmd}");
     }
     assert!(!cmd.contains(" -c "), "automatic context passes no -c: {cmd}");
