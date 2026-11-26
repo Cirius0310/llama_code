@@ -151,10 +151,6 @@ fn GeneralSection(q: String) -> Element {
                 }
             }
         }
-        Row { title: "Max tool steps per message", desc: "The agent stops after this many model calls in one turn.", q: q.clone(),
-            input { class: "input set-input", r#type: "number", value: "{cfg.max_iterations}",
-                onchange: move |e| { if let Ok(v) = e.value().parse() { config.write().max_iterations = v; app.save_config(); } } }
-        }
         Row { title: "Check for llama.cpp updates on launch", desc: "Shows a banner when a newer llama.cpp commit is available.", q: q.clone(),
             Toggle { on: cfg.check_updates_on_launch, onchange: move |v| { config.write().check_updates_on_launch = v; app.save_config(); } }
         }

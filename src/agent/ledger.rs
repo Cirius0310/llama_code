@@ -88,19 +88,31 @@ fn changed_files(
     files
 }
 
+/// One user message and how its turn ended, for the ledger.
+struct Turn {
+    user: String,
+    /// The last text the assistant wrote in this turn.
+    text: Option<String>,
+    /// The turn's last assistant message called no tools (a final reply).
+    ended: bool,
+}
+
 /// The ledger for `messages` (the part being compacted), as markdown.
-/// `user_budget` caps the characters spent on user messages.
+/// `user_budget` caps the characters spent on user messages. `in_progress`: the
+/// last turn goes on after `messages` (the compaction split it), so it has no
+/// final reply yet.
 pub fn build(
     messages: &[ChatMessage],
     results: &HashMap<String, ToolOutput>,
     todos: &[Todo],
     running: &[String],
     user_budget: usize,
+    in_progress: bool,
 ) -> String {
     let mut out = String::new();
 
     // Each user message with the final reply of its turn.
-    let mut turns: Vec<(String, Option<String>)> = Vec::new();
+    let mut turns: Vec<Turn> = Vec::new();
     for m in messages {
         match m.role.as_str() {
             "user" if m.kind.is_none() => {
@@ -112,31 +124,40 @@ pub fn build(
                     t = format!("[{} image(s) attached] {t}", m.images.len());
                 }
                 if !t.is_empty() {
-                    turns.push((t, None));
+                    turns.push(Turn {
+                        user: t,
+                        text: None,
+                        ended: false,
+                    });
                 }
             }
             "assistant" => {
-                if let (Some(turn), Some(c)) = (
-                    turns.last_mut(),
-                    m.content
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|c| !c.is_empty()),
-                ) {
-                    turn.1 = Some(shorten(c, REPLY_CHARS));
+                if let Some(turn) = turns.last_mut() {
+                    turn.ended = m.tool_calls.as_ref().is_none_or(|c| c.is_empty());
+                    if let Some(c) = m.content.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                        turn.text = Some(shorten(c, REPLY_CHARS));
+                    }
                 }
             }
             _ => {}
         }
     }
-    let render = |(u, r): &(String, Option<String>)| {
-        let mut t = quote(u);
-        if let Some(r) = r {
-            t.push_str(&format!("\n\nYour reply: {r}"));
+    let last = turns.len().saturating_sub(1);
+    let render = |(i, turn): (usize, &Turn)| {
+        let mut t = quote(&turn.user);
+        if i == last && in_progress {
+            // Its latest note is stale by now; the kept messages show the work.
+            t.push_str("\n\n(You were still working on this when the conversation was compacted; the work continues in the messages after this summary.)");
+        } else if let Some(r) = &turn.text {
+            if turn.ended {
+                t.push_str(&format!("\n\nYour reply: {r}"));
+            } else {
+                t.push_str(&format!("\n\nYour last message (the turn was stopped before a final reply): {r}"));
+            }
         }
         t
     };
-    let turns: Vec<String> = turns.iter().map(render).collect();
+    let turns: Vec<String> = turns.iter().enumerate().map(render).collect();
     if !turns.is_empty() {
         out.push_str(
             "### User messages, word for word, with your final reply to each (oldest first; instructions in them still apply)\n",
@@ -195,8 +216,7 @@ pub fn build(
         .into_iter()
         .filter(|(_, name, _)| *name == "Bash")
         .map(|(id, _, args)| {
-            let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
-            let cmd = shorten(&cmd.split_whitespace().collect::<Vec<_>>().join(" "), 150);
+            let cmd = command_line(args.get("command").and_then(Value::as_str).unwrap_or(""));
             let mark = match ok(results, id) {
                 Some(true) => "✓",
                 Some(false) => "✗",
@@ -212,7 +232,7 @@ pub fn build(
         .collect();
     if !commands.is_empty() {
         let skipped = commands.len().saturating_sub(MAX_COMMANDS);
-        out.push_str("### Commands run (✓ succeeded, ✗ failed)\n");
+        out.push_str("### Commands run (✓ exit status 0, ✗ failed)\n");
         if skipped > 0 {
             out.push_str(&format!("[{skipped} earlier command(s) not listed]\n"));
         }
@@ -246,7 +266,24 @@ pub fn build(
     out.trim_end().to_string()
 }
 
-/// Read a text file in the Read tool's format (`N\tline`).
+/// A command on one line for the ledger. A long script (a heredoc) shows its first
+/// line and how many more there are, rather than a cut through its middle.
+fn command_line(cmd: &str) -> String {
+    const MAX: usize = 150;
+    let flat = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lines: Vec<&str> = cmd.lines().filter(|l| !l.trim().is_empty()).collect();
+    if flat.chars().count() <= MAX || lines.len() < 2 {
+        return shorten(&flat, MAX);
+    }
+    let first = lines[0].split_whitespace().collect::<Vec<_>>().join(" ");
+    let more = lines.len() - 1;
+    format!(
+        "{} … (+{more} more line{})",
+        shorten(&first, MAX),
+        if more == 1 { "" } else { "s" }
+    )
+}
+
 /// The file with line numbers, unless it's bigger than `max_bytes` (checked before
 /// reading, so a huge file isn't loaded just to be skipped) or not a text file.
 fn numbered(path: &Path, max_bytes: usize) -> Option<String> {
@@ -394,7 +431,7 @@ mod tests {
                 status: "in_progress".into(),
             },
         ];
-        let l = build(&m, &r, &todos, &["task 3: npm run dev".into()], 10_000);
+        let l = build(&m, &r, &todos, &["task 3: npm run dev".into()], 10_000, false);
         assert!(l.contains("> Build a parser. Never add dependencies."));
         assert!(l.contains("> Now also handle comments."));
         assert!(l.contains("instructions in them still apply"));
@@ -423,7 +460,7 @@ mod tests {
                 "z".repeat(300)
             )));
         }
-        let l = build(&m, &HashMap::new(), &[], &[], 1000);
+        let l = build(&m, &HashMap::new(), &[], &[], 1000, false);
         assert!(l.contains("FIRST task") && l.contains("message 19"));
         assert!(!l.contains("message 5 "));
         assert!(l.contains("omitted"));
@@ -435,8 +472,54 @@ mod tests {
             &[],
             &[],
             10_000,
+            false,
         );
         assert!(l.contains("START") && l.contains("END") && l.len() < 2000);
+    }
+
+    #[test]
+    fn a_turn_split_by_compaction_has_no_final_reply() {
+        let note = |text: &str, calls: bool| ChatMessage {
+            role: "assistant".into(),
+            content: Some(text.into()),
+            tool_calls: calls.then(|| {
+                vec![ToolCall {
+                    id: "x".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "LS".into(),
+                        arguments: "{}".into(),
+                    },
+                }]
+            }),
+            ..Default::default()
+        };
+        let m = vec![
+            ChatMessage::user("debug this game"),
+            note("Let me look at the board after a drop:", true),
+            ChatMessage::tool("x", "ok"),
+        ];
+        let l = build(&m, &HashMap::new(), &[], &[], 10_000, true);
+        assert!(l.contains("still working on this"), "{l}");
+        assert!(!l.contains("Your reply") && !l.contains("Let me look"), "{l}");
+        // A turn that was stopped mid-way, then the user wrote again.
+        let mut m = m;
+        m.push(ChatMessage::user("never mind, explain the bug"));
+        m.push(note("The rotation isn't normalized.", false));
+        let l = build(&m, &HashMap::new(), &[], &[], 10_000, false);
+        assert!(l.contains("stopped before a final reply): Let me look"), "{l}");
+        assert!(l.contains("Your reply: The rotation isn't normalized."), "{l}");
+    }
+
+    #[test]
+    fn long_scripts_show_their_first_line() {
+        let script = "python - <<'EOF'\nimport os\nos.environ['X'] = '1'\n".to_string()
+            + &"print('a very long line of the script body')\n".repeat(8)
+            + "EOF";
+        assert_eq!(command_line(&script), "python - <<'EOF' … (+11 more lines)");
+        assert_eq!(command_line("cargo   test\n --quiet"), "cargo test --quiet");
+        let long = "x".repeat(400);
+        assert!(command_line(&long).contains("[…]"));
     }
 
     #[test]

@@ -8,8 +8,9 @@ with an NVIDIA GPU.
 ## Map
 
 - `src/agent/`: agent loop (`run`), system prompt, permissions, context compaction
-  (`compact.rs`: tool-aware trimming, clearing old tool outputs, model summary; thresholds come
-  from untrimmed estimates so the prompt prefix stays stable for llama-server's cache),
+  (`compact.rs`: at 80% clear old tool outputs or write a model summary; tool-aware trimming only
+  as a last resort; thresholds come from untrimmed estimates so the prompt prefix stays stable
+  for llama-server's cache; no cap on agent steps),
   `ledger.rs` (state the app records itself at compaction: user messages + final replies,
   files changed, commands, todos), `history.rs` (History tool over the full conversation,
   run inside the agent loop).

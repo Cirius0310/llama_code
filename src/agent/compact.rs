@@ -2,13 +2,21 @@
 //! the request is made smaller in steps. The full history stays in the session
 //! for display (and for the History tool); only what is sent to the model changes.
 //!
-//! 1. Above [`trim_at`]: old tool outputs are shortened, per tool (a Bash run
-//!    keeps its command, error lines and end; an old Read is cleared).
-//! 2. Above [`compact_at`]: if clearing all but the newest tool outputs brings the
-//!    request back under [`trim_at`], that's done (no model call).
-//! 3. Otherwise older turns are replaced by a model-written summary plus a
+//! Above [`compact_at`]:
+//! 1. If clearing all but the newest tool outputs brings the request back under
+//!    [`clear_target`], that's done (no model call).
+//! 2. Otherwise older turns are replaced by a model-written summary plus a
 //!    ledger the app builds itself (user messages, files changed, commands run),
 //!    and the latest turns are kept verbatim.
+//! 3. If the request is still above [`compact_at`] after that (the latest step
+//!    alone is that big, or summarizing failed), old tool outputs are shortened
+//!    per tool as a last resort (a Bash run keeps its command, error lines and
+//!    end; an old Read is cleared).
+//!
+//! "The newest tool outputs" are the newest [`KEEP_RECENT_TOOL_RESULTS`] that are
+//! big enough to be worth shortening, and the small ones among them, so a few
+//! short results (a task list update, an edit confirmation) don't push out the
+//! file the model just read.
 //!
 //! Each step only depends on the messages and on sticky state, so the start of
 //! the prompt stays the same between requests and llama-server can reuse its cache.
@@ -24,7 +32,8 @@ use crate::llama::client::{self, ChatMessage, ChatRequest};
 
 /// Compact when the next request is estimated above this share of the window.
 const COMPACT_AT_DEFAULT: f64 = 0.80;
-/// Tool results that are never shortened (the most recent ones).
+/// Tool results that are never shortened or cleared: the newest this many big
+/// ones (over [`TRIMMED_TOOL_CHARS`]) and the small ones after the oldest of them.
 pub const KEEP_RECENT_TOOL_RESULTS: usize = 3;
 /// Old tool outputs longer than this are shortened when trimming.
 const TRIMMED_TOOL_CHARS: usize = 1200;
@@ -46,8 +55,9 @@ pub fn compact_at() -> f64 {
     })
 }
 
-/// Share of the window above which old tool outputs are shortened (60% by default).
-pub fn trim_at() -> f64 {
+/// Clearing old tool outputs is enough (no summary) if it brings the request
+/// under this share of the window (60% by default).
+pub fn clear_target() -> f64 {
     compact_at() * 0.75
 }
 
@@ -164,7 +174,8 @@ pub fn summary_preamble(c: &Compaction) -> String {
     let mut s = format!(
         "This session continues an earlier conversation that grew too long for the context window. \
 Here is a summary of everything before this point; treat it as your own memory of the conversation, \
-including anything the user told you.\n\n<summary>\n{}\n</summary>",
+including anything the user told you. The messages after this summary are newer than it: where they \
+differ from its current state or next steps, follow the messages.\n\n<summary>\n{}\n</summary>",
         c.summary.trim()
     );
     if !c.ledger.trim().is_empty() {
@@ -187,6 +198,24 @@ including anything the user told you.\n\n<summary>\n{}\n</summary>",
         "\n\nThe full earlier conversation, with complete tool outputs, can be searched and read with the History tool.",
     );
     s
+}
+
+/// A tool output big enough to be worth shortening or clearing.
+fn is_substantial(m: &ChatMessage) -> bool {
+    !m.images.is_empty() || m.content.as_ref().is_some_and(|c| c.len() > TRIMMED_TOOL_CHARS)
+}
+
+/// Position in `tool_idx` (indices of the tool messages in `messages`) from which
+/// tool outputs are kept whole: the newest [`KEEP_RECENT_TOOL_RESULTS`] substantial
+/// ones and the small ones after the oldest of them. `None` if there are fewer.
+fn recent_start(messages: &[ChatMessage], tool_idx: &[usize]) -> Option<usize> {
+    tool_idx
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|&(_, &i)| is_substantial(&messages[i]))
+        .nth(KEEP_RECENT_TOOL_RESULTS - 1)
+        .map(|(p, _)| p)
 }
 
 /// Tool name and arguments of every tool call, by call id.
@@ -372,7 +401,7 @@ pub fn build_context(messages: &[ChatMessage], view: &View) -> Vec<ChatMessage> 
         .filter(|(_, m)| m.role == "tool")
         .map(|(i, _)| i)
         .collect();
-    let keep_from = tool_idx.len().saturating_sub(KEEP_RECENT_TOOL_RESULTS);
+    let keep_from = recent_start(&out, &tool_idx).unwrap_or(0);
     // Read arguments of each tool message, to spot files read again later.
     let read_key = |m: &ChatMessage| -> Option<String> {
         let (name, args) = calls.get(m.tool_call_id.as_deref()?)?;
@@ -486,13 +515,14 @@ pub fn context_info(all: &[ChatMessage], overhead: usize, ratio: f64, view: &Vie
     }
 }
 
-/// Where tool outputs would be cleared from to keep only the newest few: the
-/// index of the oldest kept tool message. `None` if that wouldn't clear more.
+/// Where tool outputs would be cleared from to keep only the newest few (see
+/// [`recent_start`]): the index of the oldest kept tool message. `None` if that
+/// wouldn't clear more.
 pub fn next_clear_point(messages: &[ChatMessage], view: &View) -> Option<usize> {
     let tools: Vec<usize> = (view.start()..messages.len())
         .filter(|&i| messages[i].role == "tool")
         .collect();
-    let at = *tools.get(tools.len().checked_sub(KEEP_RECENT_TOOL_RESULTS)?)?;
+    let at = tools[recent_start(messages, &tools)?];
     (at > view.clear_before && tools.iter().any(|&i| i >= view.clear_before && i < at))
         .then_some(at)
 }
@@ -621,6 +651,7 @@ Rules:
 - The app separately records the user's messages word for word, the files changed and the commands run, so you don't need to list those; spend the words on what was learned, decided and why.
 - Tool outputs may be shortened in this transcript, but the assistant saw them in full. Treat results the assistant stated (values, findings, conclusions) as established facts; never claim something was not seen just because it is shortened here.
 - Include every concrete value, number, name, path and result found so far — anything left out is lost for good.
+- Write it as a finished document: state conclusions, without thinking aloud or correcting yourself mid-sentence.
 Keep it under about 1000 words. Output only the summary.";
 
 /// Does this look like a summary in the requested format, of an acceptable size?
@@ -968,7 +999,7 @@ mod tests {
             ));
             m.push(ChatMessage::tool(
                 format!("t{i}"),
-                format!("RESULT-{i}\n{}", "o".repeat(500)),
+                format!("RESULT-{i}\n{}", "o".repeat(1500)),
             ));
         }
         let view = View::default();
@@ -986,9 +1017,45 @@ mod tests {
                 && c2.contains("History(message=2)")
         );
         assert!(c2.len() < 300);
-        assert!(ctx[8].content.as_deref().unwrap().len() > 500);
+        assert!(ctx[8].content.as_deref().unwrap().len() > 1500);
         // Nothing more to clear once only the newest remain.
         assert_eq!(next_clear_point(&m, &cleared), None);
+    }
+
+    #[test]
+    fn short_results_do_not_push_out_a_recent_read() {
+        // The tetris session: Read a section, then a task list update, an edit
+        // confirmation and two failed edits. The Read must stay in context.
+        let body: String = (1..120).map(|i| format!("{i}\tline {i} of the game\n")).collect();
+        let mut m = vec![
+            ChatMessage::user("fix it"),
+            call("r0", "Read", r#"{"file_path":"old.py"}"#),
+            ChatMessage::tool("r0", body.clone()), // 2
+            call("b0", "Bash", r#"{"command":"pytest"}"#),
+            ChatMessage::tool("b0", "F".repeat(3000)), // 4
+            call("r1", "Read", r#"{"file_path":"game.py","offset":544}"#),
+            ChatMessage::tool("r1", body.clone()), // 6
+        ];
+        for (id, out) in [
+            ("t", "Task list updated."),
+            ("e1", "Edited game.py (1 replacement)"),
+            ("e2", "old_string not found in game.py."),
+            ("e3", "old_string not found in game.py."),
+        ] {
+            m.push(call(id, "Edit", r#"{"file_path":"game.py"}"#));
+            m.push(ChatMessage::tool(id, out));
+        }
+        // Clearing keeps the three newest big outputs (2, 4, 6) and everything after.
+        assert_eq!(next_clear_point(&m, &View::default()), None);
+        m.push(call("b1", "Bash", r#"{"command":"pytest -x"}"#));
+        m.push(ChatMessage::tool("b1", "E".repeat(3000)));
+        let at = next_clear_point(&m, &View::default()).unwrap();
+        assert_eq!(at, 4, "only the oldest big output is cleared");
+        // Trimming keeps the same ones whole.
+        let ctx = build_context(&m, &View { trim: true, ..Default::default() });
+        assert!(ctx[2].content.as_deref().unwrap().contains("cleared from context"));
+        assert_eq!(ctx[6].content.as_deref(), Some(body.as_str()), "recent Read kept");
+        assert!(ctx[4].content.as_deref().unwrap().len() >= 3000);
     }
 
     #[test]
@@ -1041,9 +1108,9 @@ mod tests {
         let untrimmed = size(false);
         let trimmed = size(true);
         assert!(trimmed < untrimmed * 3 / 4);
-        let n_ctx = (untrimmed as f64 * default_ratio() / 0.7) as u64; // 70% full
+        let n_ctx = (untrimmed as f64 * default_ratio() / 0.9) as u64; // 90% full
         let est = tokens_at(untrimmed, default_ratio());
-        assert!(est as f64 > trim_at() * n_ctx as f64);
+        assert!(est as f64 > compact_at() * n_ctx as f64);
         // After a trimmed request the next decision still uses the untrimmed size.
         assert_eq!(tokens_at(size(false), default_ratio()), est);
     }

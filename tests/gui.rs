@@ -395,7 +395,7 @@ impl Harness {
         std::fs::write(
             cfg.join("config.toml"),
             format!(
-                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nmax_iterations = 20\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n{model_settings}",
+                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n{model_settings}",
                 opts.mode,
                 project.display().to_string(),
                 opts.check_updates
@@ -1764,6 +1764,17 @@ fn settings_dialog_sampling_and_effort_menu() {
     // Settings dialog: sections, search, sampling saved per model.
     h.click_text(".side-item", "Settings");
     h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    // General: there is no cap on agent steps any more.
+    h.click_text(".settings-nav-item", "General");
+    h.wait_js(
+        "general section",
+        "document.querySelector('.settings-content').textContent.includes('Generate session titles')",
+        10,
+    );
+    assert!(
+        !h.js_bool("/tool steps|iterations/i.test(document.querySelector('.settings-content').textContent)"),
+        "no step limit setting"
+    );
     h.click_text(".settings-nav-item", "Sampling");
     h.wait_js(
         "sampling section",

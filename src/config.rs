@@ -52,7 +52,6 @@ pub struct Config {
     /// Extra raw arguments appended to the llama-server command line.
     pub extra_args: String,
     pub permission_mode: PermissionMode,
-    pub max_iterations: u32,
     pub recent_projects: Vec<PathBuf>,
     pub theme: String,
     /// Check llama.cpp master for new commits on launch.
@@ -218,7 +217,6 @@ impl Default for Config {
             n_gpu_layers: -1,
             extra_args: String::new(),
             permission_mode: PermissionMode::Ask,
-            max_iterations: 60,
             recent_projects: Vec::new(),
             theme: "dark".into(),
             check_updates_on_launch: true,

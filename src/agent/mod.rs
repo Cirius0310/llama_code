@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 use crate::llama::client::{self, ChatMessage, ChatRequest, StreamEvent, Usage};
 use crate::tools::{self, Todo, ToolContext, ToolOutput};
-use compact::{Compaction, View, compact_at, tokens_at, trim_at};
+use compact::{Compaction, View, clear_target, compact_at, tokens_at};
 use permissions::{Decision, PermissionMode, decide, rule_key};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,7 +87,6 @@ pub struct AgentRun {
     pub effort: Option<String>,
     /// Effort used when writing compaction summaries (e.g. "low"), if supported.
     pub summary_effort: Option<String>,
-    pub max_iterations: u32,
     pub ctx: ToolContext,
     /// Context window of the loaded model, in tokens.
     pub n_ctx: u64,
@@ -101,7 +100,6 @@ pub struct AgentRun {
     pub vision: bool,
 }
 
-/// Summarize everything before a new split point. `Ok(None)` if nothing can be dropped.
 /// Sampling, effort and summary effort for the configured model.
 /// Effort values the model's chat template doesn't know are dropped.
 pub fn model_run_settings(
@@ -125,7 +123,6 @@ pub fn model_run_settings(
 
 pub use crate::tools::fs::image_data_url;
 
-/// `chat_template_kwargs` carrying a reasoning effort.
 /// Chat-template arguments for an effort level: `on`/`off` drive Qwen-style
 /// `enable_thinking`, anything else is passed as `reasoning_effort`.
 pub fn effort_kwargs(effort: Option<&str>) -> Option<Value> {
@@ -220,6 +217,10 @@ pub async fn compact_messages(
                 job.todos,
                 &running,
                 user_budget,
+                // Split inside a turn: that turn's work goes on in the kept part.
+                job.messages
+                    .get(at)
+                    .is_some_and(|m| m.role != "user" || m.kind.is_some()),
             ),
             restored: Vec::new(),
             focus: job.focus.map(str::to_string),
@@ -352,7 +353,7 @@ fn untrimmed_estimate(run: &AgentRun, overhead: usize, ratio: f64) -> u64 {
 }
 
 /// Clear old tool outputs (keeping the newest few). With `must_fit`, only if
-/// that brings the request under the trimming threshold.
+/// that brings the request under [`clear_target`].
 fn try_clear(run: &mut AgentRun, overhead: usize, ratio: f64, n_ctx: f64, must_fit: bool) -> bool {
     let view = View {
         compaction: run.compactions.last(),
@@ -373,7 +374,7 @@ fn try_clear(run: &mut AgentRun, overhead: usize, ratio: f64, n_ctx: f64, must_f
         ),
         ratio,
     );
-    if must_fit && est as f64 > trim_at() * n_ctx {
+    if must_fit && est as f64 > clear_target() * n_ctx {
         return false;
     }
     run.clear_before = at;
@@ -395,7 +396,9 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     // cost a model call before every step.
     let mut compact_failed_at: Option<u64> = None;
 
-    'outer: for iteration in 0..run.max_iterations {
+    // No cap on steps: a run ends when the model replies without tool calls, on an
+    // error, or when the user stops it.
+    'outer: loop {
         // Background commands that ended since the last request.
         for m in pending_notices(&run.ctx.owner) {
             run.messages.push(m.clone());
@@ -416,10 +419,13 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             }
             est = untrimmed_estimate(&run, overhead, ratio);
         }
+        // Old tool outputs are only shortened as a last resort, when clearing and
+        // summarizing left the request above the compaction threshold: shortening
+        // loses what the model was working from (an old Read it is about to edit).
         let view = View {
             compaction: run.compactions.last(),
             clear_before: run.clear_before,
-            trim: est as f64 > trim_at() * n_ctx,
+            trim: est as f64 > compact_at() * n_ctx,
         };
         let all = compact::request_messages(&run.system_prompt, &run.messages, &view);
         let sent_chars = compact::request_chars(&all, overhead);
@@ -598,13 +604,6 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                 output,
                 message: m,
             });
-        }
-
-        if iteration + 1 == run.max_iterations {
-            let _ = events.send(AgentEvent::Error(format!(
-                "Stopped after {} iterations (raise the limit in Settings to let it continue).",
-                run.max_iterations
-            )));
         }
     }
 
@@ -808,7 +807,6 @@ mod tests {
             sampling: Default::default(),
             effort: None,
             summary_effort: None,
-            max_iterations: 5,
             ctx: ToolContext::new(dir.path().to_path_buf()),
             n_ctx,
             compactions: Vec::new(),
@@ -994,11 +992,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn trims_old_tool_output_between_thresholds() {
-        let (url, seen) = mock_server(|_, _| Reply::Text("ok", 100)).await;
+    fn read_history(n: usize) -> Vec<ChatMessage> {
         let mut history = vec![ChatMessage::user("investigate")];
-        for i in 0..8 {
+        for i in 0..n {
             history.push(ChatMessage {
                 role: "assistant".into(),
                 tool_calls: Some(vec![crate::llama::client::ToolCall {
@@ -1006,7 +1002,7 @@ mod tests {
                     kind: "function".into(),
                     function: crate::llama::client::FunctionCall {
                         name: "Read".into(),
-                        arguments: "{}".into(),
+                        arguments: format!(r#"{{"file_path":"f{i}.rs"}}"#),
                     },
                 }]),
                 ..Default::default()
@@ -1016,22 +1012,62 @@ mod tests {
                 format!("OUT{i} {}", "q".repeat(3000)),
             ));
         }
-        // About 70% full: above the trimming threshold, below compaction.
+        history
+    }
+
+    fn tool_contents(req: &Value) -> Vec<String> {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn does_not_trim_below_the_compaction_threshold() {
+        let (url, seen) = mock_server(|_, _| Reply::Text("ok", 100)).await;
+        let history = read_history(8);
+        // About 70% full: old file contents stay, the model may be about to edit them.
         let n_ctx = (estimate_of(&history) as f64 / 0.7) as u64;
         let (run, _d) = agent(url, history, n_ctx);
         let (_res, notes) = run_collect(run).await;
-        assert!(notes.is_empty(), "no compaction expected: {notes:?}");
+        assert!(notes.is_empty(), "nothing to do yet: {notes:?}");
         let reqs = seen.lock().unwrap().clone();
         assert_eq!(reqs.len(), 1);
-        let msgs = reqs[0]["messages"].as_array().unwrap();
-        let tools: Vec<&str> = msgs
-            .iter()
-            .filter(|m| m["role"] == "tool")
-            .map(|m| m["content"].as_str().unwrap())
-            .collect();
+        let tools = tool_contents(&reqs[0]);
         assert_eq!(tools.len(), 8);
-        assert!(tools[0].contains("cleared from context") && tools[1].contains("History(message="));
-        assert!(!tools[7].contains("History(") && tools[7].len() > 3000);
+        assert!(tools.iter().all(|t| t.len() > 3000 && !t.contains("History(")));
+    }
+
+    #[tokio::test]
+    async fn trims_as_a_last_resort_when_summarizing_fails() {
+        let (url, seen) = mock_server(|req, _| {
+            if is_summary_request(req) {
+                Reply::Text("bad", 900) // rejected: no sections
+            } else {
+                Reply::Text("ok", 100)
+            }
+        })
+        .await;
+        // A long first message keeps clearing alone from being enough.
+        let mut history = read_history(8);
+        history[0] = ChatMessage::user(format!("investigate {}", "spec ".repeat(6000)));
+        let n_ctx = (estimate_of(&history) as f64 / 0.9) as u64;
+        let (run, _d) = agent(url, history, n_ctx);
+        let (_res, notes) = run_collect(run).await;
+        assert!(
+            notes.contains(&"compacting".to_string())
+                && notes.iter().any(|n| n.starts_with("error: Could not compact")),
+            "{notes:?}"
+        );
+        let reqs = seen.lock().unwrap().clone();
+        let main: Vec<&Value> = reqs.iter().filter(|r| !is_summary_request(r)).collect();
+        assert_eq!(main.len(), 1);
+        let tools = tool_contents(main[0]);
+        assert!(tools[0].contains("cleared from context") && tools[0].contains("History(message=2)"));
+        assert!(tools[7].len() > 3000, "newest outputs kept whole");
     }
 
     /// Estimated tokens of the first request for `history`, as the agent sees it.

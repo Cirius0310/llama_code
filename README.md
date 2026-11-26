@@ -78,14 +78,17 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   turn, without polling. Tasks you stop yourself are reported but don't wake it. Background
   commands are stopped when the app quits; `llama_code run` (CLI) waits for them before
   exiting.
-- **Context compaction**: above 60% of the context window, old tool outputs are shortened per
-  tool (a command keeps its start, error lines and end; old or repeated reads are cleared),
-  each pointing to `History`. At 80% (or when the server reports the context is full), the
-  app first tries clearing all but the newest tool outputs; if that isn't enough, the model
-  summarizes the older turns. Next to the summary the app keeps its own record: your messages
-  word for word with the final reply to each, files changed, commands run, the task list and
-  running background tasks. Recently edited files are re-read after compacting. The full
-  history stays visible with a "Context compacted" divider that shows what was kept.
+- **Context compaction**: at 80% of the context window (or when the server reports the
+  context is full), the app first tries clearing all but the newest tool outputs (the newest
+  three big ones, so short results like an edit confirmation don't push out a file just read);
+  if that isn't enough, the model summarizes the older turns. Next to the summary the app
+  keeps its own record: your messages word for word with the final reply to each, files
+  changed, commands run, the task list and running background tasks. Recently edited files
+  are re-read after compacting. Only if the context is still too full after that are old tool
+  outputs shortened per tool (a command keeps its start, error lines and end; old or repeated
+  reads are cleared), each pointing to `History`. There is no limit on agent steps per
+  message; stop a run with the stop button. The full history stays visible with a "Context
+  compacted" divider that shows what was kept.
   `/compact` (or the context ring menu) compacts on demand, optionally with a focus
   (`/compact the parser work`); the context menu also breaks down what the context is made of.
 - **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session "always

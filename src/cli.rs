@@ -342,7 +342,6 @@ async fn run_headless(
             tool_results: std::mem::take(&mut tool_results),
             always_allow: std::mem::take(&mut always_allow),
             mode: Arc::new(Mutex::new(mode)),
-            max_iterations: cfg.max_iterations,
             ctx: ctx.clone(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

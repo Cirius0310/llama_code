@@ -275,7 +275,6 @@ fn start_run(app: AppState, core: Arc<Core>) {
             tool_results: snapshot.tool_results,
             always_allow: snapshot.always_allow,
             mode: core.mode.clone(),
-            max_iterations: cfg.max_iterations,
             ctx,
         };
         session.write().model = Some(model_name);

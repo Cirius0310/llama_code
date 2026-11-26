@@ -289,9 +289,26 @@ pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
     let (old_s, new_s) = match_line_endings(&old, old_s, new_s);
     let count = find_all(&old, old_s.as_bytes()).len();
     if count == 0 {
-        return ToolOutput::err(format!(
-            "old_string not found in {shown}. Read the file again and copy the exact text (without line-number prefixes)."
-        ));
+        let text = String::from_utf8_lossy(&old);
+        return ToolOutput::err(match closest_match(&text, &old_s) {
+            Some((first, last)) => {
+                let shown_lines: String = text
+                    .lines()
+                    .enumerate()
+                    .skip(first)
+                    .take(last + 1 - first)
+                    .map(|(i, l)| numbered_line(i + 1, l))
+                    .collect();
+                format!(
+                    "old_string not found in {shown}. The closest match is lines {}-{}, which currently read:\n{shown_lines}Copy the exact text from these lines (without the line-number prefixes) and try again.",
+                    first + 1,
+                    last + 1
+                )
+            }
+            None => format!(
+                "old_string not found in {shown}. Read the file again and copy the exact text (without line-number prefixes)."
+            ),
+        });
     }
     if count > 1 && !replace_all {
         return ToolOutput::err(format!(
@@ -315,6 +332,45 @@ pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
         ),
         path: shown,
     })
+}
+
+/// The lines of `file` that an `old_string` not found in it was most likely meant
+/// to match: the stretch holding most of its lines, compared without indentation,
+/// in any order (a model writing from memory drops, adds and rewords lines).
+/// Returns the first and last line index, or `None` if no stretch has at least
+/// half of its meaningful lines.
+fn closest_match(file: &str, old: &str) -> Option<(usize, usize)> {
+    /// Lines shown at most.
+    const MAX_SHOWN: usize = 60;
+    let want: std::collections::HashSet<&str> = old
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.len() > 2)
+        .collect();
+    let have: Vec<&str> = file.lines().map(str::trim).collect();
+    let n = old.lines().count();
+    if want.is_empty() || n > 400 || have.len() > 100_000 {
+        return None;
+    }
+    // Windows a bit longer than old_string, so missing lines don't cut it short.
+    let span = n + n / 4 + 2;
+    let hits: Vec<bool> = have.iter().map(|l| want.contains(l)).collect();
+    let mut best: Option<(usize, usize)> = None; // (distinct lines matched, start)
+    for s in (0..have.len()).filter(|&s| hits[s]) {
+        let end = (s + span).min(have.len());
+        let matched: std::collections::HashSet<&str> =
+            (s..end).filter(|&i| hits[i]).map(|i| have[i]).collect();
+        if best.is_none_or(|(b, _)| matched.len() > b) {
+            best = Some((matched.len(), s));
+        }
+    }
+    let (score, s) = best?;
+    if score * 2 < want.len() {
+        return None;
+    }
+    let end = (s + span).min(have.len());
+    let last = (s..end).rev().find(|&i| hits[i])?;
+    Some((s, last.min(s + MAX_SHOWN - 1)))
 }
 
 /// Read strips `\r`, so a multi-line `old_string` copied from its output has bare `\n`. When it
@@ -517,6 +573,28 @@ mod tests {
         )
         .await;
         assert!(out.is_error);
+    }
+
+    #[tokio::test]
+    async fn missed_edit_shows_the_closest_lines() {
+        let (dir, ctx) = ctx();
+        let body = "def other():\n    pass\n\ndef lock(self):\n    cleared = self.board.clear_lines(x)\n    self.board.lock(cells)\n    lines = self.board.check_lines()\n    if lines:\n        self.flash = 20\n    self.piece = self.next_piece\n\ndef tail():\n    pass\n";
+        std::fs::write(dir.path().join("t.py"), body).unwrap();
+        // Written from memory: a reworded line, a missing one, an invented one.
+        let old = "def lock(self):\n    cleared = self.board.clear_lines(x)\n    self.board.lock(cells)\n    if lines:\n        self.flash = 25\n        self.combo += 1\n    self.piece = self.next_piece";
+        let out = edit(&json!({"file_path":"t.py","old_string":old,"new_string":"x"}), &ctx).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("closest match is lines 4-10"), "{}", out.content);
+        assert!(out.content.contains("7\t    lines = self.board.check_lines()"), "{}", out.content);
+        assert!(!out.content.contains("def tail"), "{}", out.content);
+        // Only indentation differs: the real line is shown.
+        let out = edit(&json!({"file_path":"t.py","old_string":"self.flash = 20","new_string":"x"}), &ctx).await;
+        assert!(!out.is_error, "a substring still matches: {}", out.content);
+        let out = edit(&json!({"file_path":"t.py","old_string":"  def other():","new_string":"x"}), &ctx).await;
+        assert!(out.content.contains("lines 1-1") && out.content.contains("1\tdef other():"), "{}", out.content);
+        // Nothing alike: the plain message.
+        let out = edit(&json!({"file_path":"t.py","old_string":"fn main() {}","new_string":"x"}), &ctx).await;
+        assert!(out.content.contains("Read the file again") && !out.content.contains("closest"));
     }
 
     #[tokio::test]
