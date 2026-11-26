@@ -558,9 +558,13 @@ fn WebSection(q: String) -> Element {
         Some(Ok(s)) => (
             "connected",
             format!(
-                "Connected to Chrome {}. Pages open in a minimized window of your Chrome and close once read.",
+                "Connected to Chrome {}. Pages open in minimized windows of your Chrome and close once read. When Chrome is closed, it is started without a window and quit again after 5 idle minutes, unless you open a window meanwhile.",
                 extension::chrome_version(&s.user_agent).unwrap_or("")
             ),
+        ),
+        Some(Err(extension::Error::NotConnected(why))) if set_up() && why == "Chrome isn't running" => (
+            "waiting",
+            "Chrome isn't running. When a page needs it, it is started without a window and quit again after 5 idle minutes, unless you open a window meanwhile.".to_string(),
         ),
         Some(Err(extension::Error::NotConnected(why))) if set_up() => (
             "waiting",

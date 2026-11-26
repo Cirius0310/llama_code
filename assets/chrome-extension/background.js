@@ -47,6 +47,10 @@ async function onMessage(msg) {
     // The app updated the extension's files: load them.
     reply({ id: msg.id, ok: true });
     chrome.runtime.reload();
+  } else if (msg.type === 'windows') {
+    // Windows the user has open: the app quits a Chrome it started only if none.
+    const all = await chrome.windows.getAll();
+    reply({ id: msg.id, ok: true, windows: all.filter((w) => !ours.has(w.id)).length });
   } else if (msg.type === 'load') {
     try {
       reply({ id: msg.id, ok: true, ...(await load(msg.url, msg)) });
@@ -60,8 +64,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- each page loads in a window of its own: minimized, not focused, closed
 // when read. (An active tab opened in a minimized window would bring it up.)
-// No tab group to label it: Chrome saves groups, and they would pile up on the
-// bookmarks bar.
+// A popup window: Chrome leaves those out of the session it restores. No tab
+// group to label it: Chrome saves groups to the bookmarks bar.
+
+// The windows pages are loading in right now.
+const ours = new Set();
 
 // ---- reading a page (these run in the page, in an isolated world)
 
@@ -144,10 +151,12 @@ async function load(url, opts) {
   try {
     const w = await chrome.windows.create({
       url: 'about:blank',
+      type: 'popup',
       focused: false,
       state: opts.windowState || 'minimized',
     });
     windowId = w.id;
+    ours.add(windowId);
     tabId = w.tabs[0].id;
     await chrome.tabs.update(tabId, { url });
     let last = -1;
@@ -204,6 +213,7 @@ async function load(url, opts) {
     for (const e of visits) e.removeListener(onVisit);
     if (windowId !== null) {
       await chrome.windows.remove(windowId).catch(() => {});
+      ours.delete(windowId);
       forget(visited, started);
     }
   }

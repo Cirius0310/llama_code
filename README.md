@@ -85,8 +85,11 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
     private socket. Set up: `llama_code install` (or Settings → Web → Set up) writes the
     extension and registers the host; then in Chrome open `chrome://extensions`, turn on
     Developer mode and **Load unpacked** `~/.local/share/llama_code/browser/extension`.
-    `llama_code setup-chrome` says whether it is connected. While your Chrome isn't
-    running, the separate one stands in.
+    `llama_code setup-chrome` says whether it is connected. When Chrome is closed, the app
+    starts it without a window (your saved session is left alone; pages open in popup
+    windows, which Chrome doesn't restore) and the native host quits it again after 5 idle
+    minutes, unless you opened a window meanwhile. If the extension doesn't connect, the
+    separate Chrome stands in.
   - **Separate**: a hidden headless Chrome of the app's own with a fresh profile (no logins),
     the normal browser's user agent and client hints, the GPU and a 1920×1080 screen.
   - **Off**: such pages are reported as blocked.

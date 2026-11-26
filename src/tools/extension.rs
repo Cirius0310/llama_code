@@ -8,6 +8,12 @@
 //! on a private Unix socket, which the app and the CLI connect to. On the socket:
 //! one JSON object per line; between host and Chrome: native messaging frames
 //! (a 32-bit length in native byte order, then JSON).
+//!
+//! When Chrome isn't running, the app starts it without a window
+//! (`--no-startup-window`: the user's saved session is left alone, and opening
+//! Chrome later restores it as usual). The host, which lives inside that Chrome,
+//! quits it again after a while without pages to load, unless the user opened a
+//! window of their own in the meantime.
 
 use std::collections::HashMap;
 use std::io;
@@ -62,6 +68,12 @@ fn host_manifest() -> Option<PathBuf> {
 
 fn launcher() -> PathBuf {
     chrome::browser_root().join("native-host")
+}
+
+/// The Chrome profile folder to start, when not Chrome's default
+/// (`LLAMA_CODE_CHROME_USER_DATA`; tests use a throwaway one).
+fn user_data() -> Option<PathBuf> {
+    std::env::var_os("LLAMA_CODE_CHROME_USER_DATA").map(PathBuf::from)
 }
 
 /// Where the host listens (`LLAMA_CODE_CHROME_SOCKET` moves it).
@@ -204,6 +216,12 @@ pub async fn run_host() -> anyhow::Result<()> {
     let waiters: Waiters = Arc::default();
     let hello: Arc<Mutex<Value>> = Arc::default();
     let next = Arc::new(AtomicU64::new(1));
+    let last_active = Arc::new(Mutex::new(Instant::now()));
+    // A Chrome the app started without a window is quit again when idle.
+    let parent = std::fs::read(format!("/proc/{}/cmdline", std::os::unix::process::parent_id()))
+        .map(|c| String::from_utf8_lossy(&c).into_owned())
+        .unwrap_or_default();
+    let mut idle_quit = started_windowless(&parent).then(|| IdleQuit::new(idle_limit()));
     let mut from_chrome = {
         let (waiters, hello) = (waiters.clone(), hello.clone());
         tokio::spawn(async move {
@@ -222,12 +240,35 @@ pub async fn run_host() -> anyhow::Result<()> {
             }
         })
     };
+    let mut tick = tokio::time::interval(idle_limit().div_f32(2.0).clamp(Duration::from_secs(1), Duration::from_secs(30)));
     loop {
         tokio::select! {
             _ = &mut from_chrome => break,
             conn = listener.accept() => {
                 if let Ok((stream, _)) = conn {
-                    tokio::spawn(serve_client(stream, to_chrome.clone(), waiters.clone(), hello.clone(), next.clone()));
+                    tokio::spawn(serve_client(stream, to_chrome.clone(), waiters.clone(), hello.clone(), next.clone(), last_active.clone()));
+                }
+            }
+            _ = tick.tick(), if idle_quit.is_some() => {
+                let busy = !waiters.lock().unwrap().is_empty();
+                if busy {
+                    *last_active.lock().unwrap() = Instant::now();
+                }
+                let idle = last_active.lock().unwrap().elapsed();
+                if idle_quit.as_ref().is_some_and(|q| q.due(idle)) {
+                    let windows = ask(&to_chrome, &waiters, &next, json!({ "type": "windows" })).await;
+                    match windows.and_then(|v| v["windows"].as_u64()) {
+                        // Nobody uses this Chrome: quit it as a user would (SIGTERM).
+                        Some(0) => {
+                            unsafe {
+                                libc::kill(std::os::unix::process::parent_id() as i32, libc::SIGTERM);
+                            }
+                            idle_quit = None;
+                        }
+                        // The user opened a window: it's theirs now.
+                        Some(_) => idle_quit = None,
+                        None => {}
+                    }
                 }
             }
         }
@@ -240,12 +281,55 @@ pub async fn run_host() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// When the host quits the Chrome the app started.
+struct IdleQuit {
+    limit: Duration,
+}
+
+impl IdleQuit {
+    fn new(limit: Duration) -> Self {
+        Self { limit }
+    }
+
+    fn due(&self, idle: Duration) -> bool {
+        idle >= self.limit
+    }
+}
+
+/// How long a Chrome the app started stays without pages to load
+/// (`LLAMA_CODE_CHROME_IDLE_SECS`; 5 minutes).
+fn idle_limit() -> Duration {
+    let secs = std::env::var("LLAMA_CODE_CHROME_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+    Duration::from_secs(secs)
+}
+
+/// Was this Chrome started without a window (by the app)?
+pub fn started_windowless(cmdline: &str) -> bool {
+    cmdline.split(['\0', ' ']).any(|a| a == "--no-startup-window")
+}
+
+/// Ask the extension something from the host itself.
+async fn ask(to_chrome: &mpsc::UnboundedSender<Value>, waiters: &Waiters, next: &AtomicU64, mut msg: Value) -> Option<Value> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let id = next.fetch_add(1, Ordering::SeqCst);
+    waiters.lock().unwrap().insert(id, (tx, json!(id)));
+    msg["id"] = json!(id);
+    to_chrome.send(msg).ok()?;
+    let answer = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.ok().flatten();
+    waiters.lock().unwrap().remove(&id);
+    answer
+}
+
 async fn serve_client(
     stream: UnixStream,
     to_chrome: mpsc::UnboundedSender<Value>,
     waiters: Waiters,
     hello: Arc<Mutex<Value>>,
     next: Arc<AtomicU64>,
+    last_active: Arc<Mutex<Instant>>,
 ) {
     let (read, mut write) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -269,6 +353,7 @@ async fn serve_client(
             let _ = tx.send(json!({ "id": their_id, "ok": true, "version": h["version"], "userAgent": h["userAgent"] }));
             continue;
         }
+        *last_active.lock().unwrap() = Instant::now();
         let id = next.fetch_add(1, Ordering::SeqCst);
         waiters.lock().unwrap().insert(id, (tx.clone(), their_id));
         req["id"] = json!(id);
@@ -291,27 +376,42 @@ pub enum Error {
 fn not_connected() -> Error {
     Error::NotConnected(if !is_set_up() {
         "the Llama Code extension isn't set up".into()
-    } else if !chrome_running() {
+    } else if !chrome_running(user_data().as_deref()) {
         "Chrome isn't running".into()
     } else {
         "the Llama Code extension isn't loaded in Chrome".into()
     })
 }
 
-/// Is the user's Chrome running (a browser process that isn't headless)?
-fn chrome_running() -> bool {
+/// Is the user's Chrome running (on `user_data`, or Chrome's default profile)?
+fn chrome_running(user_data: Option<&Path>) -> bool {
     let Ok(procs) = std::fs::read_dir("/proc") else {
         return false;
     };
     procs.flatten().any(|p| {
         let comm = std::fs::read_to_string(p.path().join("comm")).unwrap_or_default();
-        if !matches!(comm.trim(), "chrome" | "chromium" | "brave" | "msedge") {
-            return false;
-        }
         let cmd = std::fs::read(p.path().join("cmdline")).unwrap_or_default();
-        let cmd = String::from_utf8_lossy(&cmd);
-        !cmd.contains("--type=") && !cmd.contains("--headless")
+        is_users_browser(comm.trim(), &String::from_utf8_lossy(&cmd), user_data)
     })
+}
+
+/// A Chrome browser process (not a helper, not headless) on the user's profile:
+/// `user_data`, or none named (Chrome's default; the app's own Chrome names its
+/// folder).
+pub fn is_users_browser(comm: &str, cmdline: &str, user_data: Option<&Path>) -> bool {
+    if !matches!(comm, "chrome" | "chromium" | "brave" | "msedge") {
+        return false;
+    }
+    let args: Vec<&str> = cmdline.split('\0').filter(|a| !a.is_empty()).collect();
+    if args.iter().any(|a| a.starts_with("--type=") || a.starts_with("--headless")) {
+        return false;
+    }
+    let dir = args.iter().find_map(|a| a.strip_prefix("--user-data-dir="));
+    match (dir, user_data) {
+        (None, None) => true,
+        (Some(d), Some(want)) => Path::new(d) == want,
+        _ => false,
+    }
 }
 
 async fn request(req: Value, timeout: Duration) -> Result<Value, Error> {
@@ -391,9 +491,84 @@ async fn ensure_current() -> Result<(), Error> {
     Ok(())
 }
 
+/// Serializes starting Chrome (pages load in parallel).
+static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Chrome was started and the extension didn't connect: don't try again.
+static START_FAILED: AtomicBool = AtomicBool::new(false);
+/// How long Chrome gets to start and the extension to connect.
+const START_WAIT: Duration = Duration::from_secs(15);
+
+/// Connected to the extension, starting Chrome without a window if it isn't running.
+async fn connect() -> Result<(), Error> {
+    match ensure_current().await {
+        Err(Error::NotConnected(_)) if is_set_up() && !START_FAILED.load(Ordering::SeqCst) => {}
+        other => return other,
+    }
+    let _one = STARTING.lock().await;
+    if status().await.is_ok() {
+        return ensure_current().await;
+    }
+    if chrome_running(user_data().as_deref()) {
+        return Err(not_connected());
+    }
+    let mut child = start_windowless()?;
+    let t = Instant::now();
+    while t.elapsed() < START_WAIT {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if status().await.is_ok() {
+            reap(child);
+            return ensure_current().await;
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+    }
+    // The extension isn't loaded in this Chrome. It has no windows (it was just
+    // started without one): close it again.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    reap(child);
+    START_FAILED.store(true, Ordering::SeqCst);
+    Err(Error::NotConnected(
+        "Chrome was started, but the Llama Code extension didn't connect (is it loaded in chrome://extensions?)".into(),
+    ))
+}
+
+/// Start the user's Chrome without a window. It is the user's browser, not a
+/// child of the app: its own session, and it outlives the app.
+fn start_windowless() -> Result<std::process::Child, Error> {
+    use std::os::unix::process::CommandExt;
+    let install = chrome::find().ok_or_else(|| Error::NotConnected("no Chrome is installed".into()))?;
+    let mut cmd = std::process::Command::new(&install.exe);
+    cmd.arg("--no-startup-window");
+    if let Some(dir) = user_data() {
+        cmd.arg(format!("--user-data-dir={}", dir.display()));
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|e| Error::NotConnected(format!("starting Chrome failed: {e}")))
+}
+
+/// Collect the exit status when it comes (no zombie while the app runs).
+fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 /// Load `url` in the user's Chrome and return the page once it has settled.
 pub async fn load(url: &str) -> Result<Rendered, Error> {
-    ensure_current().await?;
+    connect().await?;
     let v = request(
         json!({
             "id": 1,
@@ -472,6 +647,30 @@ mod tests {
             assert_eq!(read_frame(&mut r).await.unwrap().as_ref(), Some(m));
         }
         assert_eq!(read_frame(&mut r).await.unwrap(), None);
+    }
+
+    #[test]
+    fn whose_chrome_is_running() {
+        let users = "/opt/google/chrome/chrome\0--enable-features=X\0";
+        assert!(is_users_browser("chrome", users, None));
+        // Helpers, headless Chromes and other profiles are not the user's browser.
+        assert!(!is_users_browser("chrome", "/opt/google/chrome/chrome\0--type=renderer\0", None));
+        assert!(!is_users_browser("chrome", "/opt/google/chrome/chrome\0--headless=new\0--user-data-dir=/x\0", None));
+        assert!(!is_users_browser("chrome", "/opt/google/chrome/chrome\0--user-data-dir=/data/browser/separate\0", None));
+        assert!(!is_users_browser("bash", users, None));
+        // A test's throwaway profile.
+        let t = "/opt/google/chrome/chrome\0--user-data-dir=/tmp/t/chrome-user\0";
+        assert!(is_users_browser("chrome", t, Some(Path::new("/tmp/t/chrome-user"))));
+        assert!(!is_users_browser("chrome", users, Some(Path::new("/tmp/t/chrome-user"))));
+    }
+
+    #[test]
+    fn a_chrome_started_without_a_window_is_quit_when_idle() {
+        assert!(started_windowless("/opt/google/chrome/chrome\0--no-startup-window\0"));
+        assert!(!started_windowless("/opt/google/chrome/chrome\0"));
+        let q = IdleQuit::new(Duration::from_secs(300));
+        assert!(!q.due(Duration::from_secs(299)));
+        assert!(q.due(Duration::from_secs(300)));
     }
 
     #[test]

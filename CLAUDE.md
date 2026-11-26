@@ -24,8 +24,11 @@ with an NVIDIA GPU.
   blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer);
   `llama_code fetch [--raw|--browser] <url>` to try it), `extension.rs` ("Your Chrome":
   the user's running Chrome through the extension in `assets/chrome-extension`, whose manifest
-  key fixes its id; one minimized window per page (an active tab would un-minimize a shared
-  one; no tab groups: Chrome saves them to the bookmarks bar); `llama_code native-host` is Chrome's native messaging host, relaying
+  key fixes its id; one minimized popup window per page (an active tab would un-minimize a
+  shared one; popups stay out of restored sessions; no tab groups: Chrome saves them to the
+  bookmarks bar); when Chrome is closed the app starts it with `--no-startup-window` (tested:
+  the saved session survives) and the host quits it after `LLAMA_CODE_CHROME_IDLE_SECS`
+  unless the extension reports a window of the user's; `llama_code native-host` is Chrome's native messaging host, relaying
   between the extension (stdin/stdout frames) and app clients on a Unix socket; the app
   rewrites the extension's files at start and asks it to reload when its version differs;
   `setup-chrome`, Settings → Web and `install` write the files and the host manifest),
@@ -98,8 +101,9 @@ reinstall the release build so the KDE menu launcher runs the new version.
 - Add or update a GUI test for every user-visible change; add unit tests for pure logic.
 - WebFetch's browser things live under `<data>/browser`, Chrome's native host manifests in
   its `NativeMessagingHosts` folder, the host's socket in `$XDG_RUNTIME_DIR/llama_code`. GUI
-  tests move all three (`LLAMA_CODE_BROWSER_DIR`, `LLAMA_CODE_NATIVE_HOSTS_DIR`,
-  `LLAMA_CODE_CHROME_SOCKET`; see `Harness::web_env`) and use `web_browser = "separate"`, so no
+  tests move all of them (`LLAMA_CODE_BROWSER_DIR`, `LLAMA_CODE_NATIVE_HOSTS_DIR`,
+  `LLAMA_CODE_CHROME_SOCKET`, and `LLAMA_CODE_CHROME_USER_DATA` for a Chrome the app starts;
+  see `Harness::web_env`, and run the CLI with `Harness::cli` for the test's display) and use `web_browser = "separate"`, so no
   test touches the user's Chrome. The "Your Chrome" test runs a throwaway Chrome on the test's
   display and loads the extension with DevTools' `Extensions.loadUnpacked` (branded Chrome
   ignores `--load-extension`; such an extension is dropped by `chrome.runtime.reload()`, unlike

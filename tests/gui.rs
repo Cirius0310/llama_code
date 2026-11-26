@@ -447,14 +447,23 @@ impl Harness {
             ("LLAMA_CODE_BROWSER_DIR", root.join("browser")),
             ("LLAMA_CODE_NATIVE_HOSTS_DIR", root.join("chrome-user/NativeMessagingHosts")),
             ("LLAMA_CODE_CHROME_SOCKET", root.join("chrome.sock")),
+            // A Chrome the app starts uses the test's throwaway profile.
+            ("LLAMA_CODE_CHROME_USER_DATA", root.join("chrome-user")),
         ]
     }
 
-    /// Run the app's CLI with this test's config and browser folders.
+    /// Run the app's CLI with this test's config, browser folders and display.
     fn cli(&self, args: &[&str]) -> String {
+        self.cli_with(args, &[])
+    }
+
+    fn cli_with(&self, args: &[&str], env: &[(&str, &str)]) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_llama_code"))
             .args(args)
             .envs(self.web_env())
+            .envs(env.iter().copied())
+            .env_remove("WAYLAND_DISPLAY")
+            .env("DISPLAY", &self.display)
             .env("LLAMA_CODE_CONFIG_DIR", self.cfg_file.parent().unwrap())
             .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
             .output()
@@ -1539,18 +1548,38 @@ impl TestChrome {
 
     /// Load an unpacked extension; returns its id.
     fn load_extension(&self, dir: &Path) -> String {
-        use tokio_tungstenite::tungstenite::{Message, connect};
-        let (mut ws, _) = connect(self.devtools().unwrap()).expect("DevTools connection");
-        let req = serde_json::json!({"id": 1, "method": "Extensions.loadUnpacked", "params": {"path": dir}});
-        ws.send(Message::text(req.to_string())).unwrap();
-        loop {
-            let Message::Text(t) = ws.read().unwrap() else { continue };
-            let v: Value = serde_json::from_str(t.as_str()).unwrap();
-            if v["id"] == 1 {
-                return v["result"]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
-            }
+        load_extension(&self.devtools().unwrap(), dir)
+    }
+}
+
+/// Load an unpacked extension into the Chrome at a DevTools address; returns its id.
+fn load_extension(devtools: &str, dir: &Path) -> String {
+    use tokio_tungstenite::tungstenite::{Message, connect};
+    let (mut ws, _) = connect(devtools).expect("DevTools connection");
+    let req = serde_json::json!({"id": 1, "method": "Extensions.loadUnpacked", "params": {"path": dir}});
+    ws.send(Message::text(req.to_string())).unwrap();
+    loop {
+        let Message::Text(t) = ws.read().unwrap() else { continue };
+        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+        if v["id"] == 1 {
+            return v["result"]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
         }
     }
+}
+
+/// Chrome browser processes (not helpers) on a profile folder.
+fn chrome_browsers(user_dir: &Path) -> Vec<String> {
+    let needle = format!("--user-data-dir={}", user_dir.display());
+    std::fs::read_dir("/proc")
+        .map(|d| {
+            d.flatten()
+                .filter_map(|p| {
+                    let cmd = String::from_utf8_lossy(&std::fs::read(p.path().join("cmdline")).ok()?).to_string();
+                    (cmd.contains(&needle) && !cmd.contains("--type=")).then_some(cmd)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl TestChrome {
@@ -1664,8 +1693,125 @@ fn your_chrome_extension_loads_pages() {
     }
     assert!(!socket.exists(), "the native host outlived Chrome");
     drop(chrome);
+    // Chrome is closed now, so the app starts it, but this throwaway Chrome forgot
+    // the extension (loaded over DevTools only): it is closed again, and the
+    // separate Chrome stands in.
     let out = h.cli(&["fetch", "--browser", &url("/plain")]);
-    assert!(out.contains("Loaded in: a separate Chrome") && out.contains("isn't connected"), "{out}");
+    assert!(out.contains("Loaded in: a separate Chrome") && out.contains("didn't connect"), "{out}");
+    let user_dir = &env["LLAMA_CODE_CHROME_USER_DATA"];
+    let t = Instant::now();
+    while !chrome_browsers(user_dir).is_empty() && t.elapsed() < Duration::from_secs(10) {
+        sleep(Duration::from_millis(200));
+    }
+    assert!(chrome_browsers(user_dir).is_empty(), "the Chrome the app started was left running");
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn your_chrome_starts_when_closed() {
+    let Some(real) = chrome_exe() else {
+        eprintln!("skipping: no Chrome or Chromium installed");
+        return;
+    };
+    let Some(h) = Harness::start("chromestart", Opts::default()) else {
+        return;
+    };
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Web");
+    h.click_text("#web-browser button", "Your Chrome");
+    h.wait_js("yours", "document.querySelector('#web-browser button.on')?.textContent === 'Your Chrome'", 5);
+    h.cli(&["setup-chrome"]);
+    let env: std::collections::HashMap<_, _> = h.web_env().into_iter().collect();
+    let user_dir = env["LLAMA_CODE_CHROME_USER_DATA"].clone();
+    let ext = env["LLAMA_CODE_BROWSER_DIR"].join("extension");
+
+    // "The installed Chrome": the real one on the throwaway profile, open to
+    // DevTools so the test can load the extension whenever it starts.
+    let real = String::from_utf8(Command::new("sh").args(["-c", &format!("command -v {real}")]).output().unwrap().stdout).unwrap();
+    let bin = user_dir.parent().unwrap().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join("google-chrome");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec {} --ozone-platform=x11 --no-first-run --no-default-browser-check --enable-unsafe-extension-debugging --remote-debugging-port=0 \"$@\"\n",
+            real.trim()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (stop, user_dir, ext) = (stop.clone(), user_dir.clone(), ext.clone());
+        std::thread::spawn(move || {
+            let mut loaded = String::new();
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let port = std::fs::read_to_string(user_dir.join("DevToolsActivePort")).unwrap_or_default();
+                let mut l = port.lines();
+                if let (Some(p), Some(w)) = (l.next(), l.next())
+                    && port != loaded
+                    && std::net::TcpStream::connect(("127.0.0.1", p.parse::<u16>().unwrap_or(0))).is_ok()
+                {
+                    load_extension(&format!("ws://127.0.0.1:{p}{w}"), &ext);
+                    loaded = port.clone();
+                }
+                sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let (port, _log) = serve_pages(vec![(
+        "/plain",
+        "text/html",
+        "<html><head><title>Plain</title></head><body><article><p>A plain page about the lake and the herons that live along its northern shore, where the reeds grow tall and the water stays calm through the summer.</p></article></body></html>".into(),
+    )]);
+    let fetch = || {
+        h.cli_with(
+            &["fetch", "--browser", &format!("http://127.0.0.1:{port}/plain")],
+            &[("PATH", &path), ("LLAMA_CODE_CHROME_IDLE_SECS", "3")],
+        )
+    };
+    let wait_until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}");
+            sleep(Duration::from_millis(200));
+        }
+    };
+
+    // Chrome is closed: the page starts it, without a window, and loads there.
+    assert!(chrome_browsers(&user_dir).is_empty());
+    let out = fetch();
+    assert!(out.contains("Loaded in: the user's own Chrome"), "{out}");
+    let running = chrome_browsers(&user_dir);
+    assert_eq!(running.len(), 1, "{running:?}");
+    assert!(running[0].contains("--no-startup-window"), "{running:?}");
+    // Nobody opened a window: it quits after its idle time, and its host with it.
+    wait_until("Chrome to quit when idle", 20, &|| chrome_browsers(&user_dir).is_empty());
+    wait_until("the socket to go", 5, &|| !env["LLAMA_CODE_CHROME_SOCKET"].exists());
+
+    // Started again, and this time the user opens a window: it stays.
+    let out = fetch();
+    assert!(out.contains("Loaded in: the user's own Chrome"), "{out}");
+    let opened = Command::new(&wrapper)
+        .arg(format!("--user-data-dir={}", user_dir.display()))
+        .arg("about:blank")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("DISPLAY", &h.display)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(opened.success());
+    sleep(Duration::from_secs(8));
+    assert_eq!(chrome_browsers(&user_dir).len(), 1, "Chrome quit although the user had a window open");
+    h.screenshot("user-window");
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = watcher.join();
+    let _ = Command::new("pkill").args(["-f", &format!("--user-data-dir={}", user_dir.display())]).status();
 }
 
 #[test]
