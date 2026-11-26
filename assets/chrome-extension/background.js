@@ -60,14 +60,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- each page loads in a window of its own: minimized, not focused, closed
 // when read. (An active tab opened in a minimized window would bring it up.)
-
-// The tab says where it comes from if the user sees the window.
-async function label(tabId, windowId) {
-  try {
-    const groupId = await chrome.tabs.group({ tabIds: tabId, createProperties: { windowId } });
-    await chrome.tabGroups.update(groupId, { title: 'Llama Code', color: 'orange' });
-  } catch {}
-}
+// No tab group to label it: Chrome saves groups, and they would pile up on the
+// bookmarks bar.
 
 // ---- reading a page (these run in the page, in an isolated world)
 
@@ -155,7 +149,6 @@ async function load(url, opts) {
     });
     windowId = w.id;
     tabId = w.tabs[0].id;
-    await label(tabId, windowId);
     await chrome.tabs.update(tabId, { url });
     let last = -1;
     let steady = 0;

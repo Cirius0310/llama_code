@@ -69,16 +69,17 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   ([wreq](https://github.com/0x676e67/wreq)), which gets past the passive checks that turn away
   ordinary HTTP clients. HTML is cut down to its main content (Mozilla Readability's method,
   via `dom_smoothie`) and returned as Markdown with shortened links; it also reads text, JSON,
-  PDFs (with `pdftotext`) and images. Long pages come in parts (`offset`), with the full text
-  saved for Read/Grep.
+  PDFs (with `pdftotext`) and images. Google results pages come back as a list of results
+  (title, link, snippet) plus the AI Overview. Long pages come in parts (`offset`), with the
+  full text saved for Read/Grep.
 - Pages that turn plain requests away (Cloudflare's "Just a moment…", Reddit's JavaScript
   check, a 401/403) or only show content with JavaScript load in a **browser** instead
   (Google Search goes there directly, as do sites that already blocked a plain request).
   Settings → Web chooses which:
   - **Your Chrome** (the default): your own running Chrome, through the **Llama Code
     extension**, so sites see the browser they already trust, logged in as you. Each page
-    opens in a minimized window, is read by a script pages can't see (no DevTools protocol),
-    and is closed, with its visits removed from your history. If a bot check stays up, the
+    opens in a minimized window of its own, is read by a script pages can't see (no DevTools
+    protocol), and is closed, with its visits removed from your history. If a bot check stays up, the
     window comes up so it can finish or you can solve it. The app talks to the extension
     through a native messaging host (`llama_code native-host`, started by Chrome) and a
     private socket. Set up: `llama_code install` (or Settings → Web → Set up) writes the

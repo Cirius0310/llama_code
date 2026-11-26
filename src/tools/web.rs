@@ -215,9 +215,13 @@ static BLOCKED_HOSTS: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyL
 /// JavaScript, and each plain request counts as bot traffic), nor for sites that
 /// blocked one already.
 fn plain_first(url: &Url) -> bool {
+    !is_google_search(url) && !BLOCKED_HOSTS.lock().unwrap().contains(url.host_str().unwrap_or(""))
+}
+
+fn is_google_search(url: &Url) -> bool {
     let host = url.host_str().unwrap_or("");
     let google = host == "google.com" || host.ends_with(".google.com") || host.contains(".google.");
-    !(google && url.path() == "/search") && !BLOCKED_HOSTS.lock().unwrap().contains(host)
+    google && url.path() == "/search"
 }
 
 /// The answer for a URL, from the plain request (`None` if it was skipped) and
@@ -593,12 +597,96 @@ pub fn html_to_markdown(html: &str, url: &str) -> (String, String) {
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| collapse_ws(&doc.select("title").text()));
     let article_md = article.map(|a| a.text_content.to_string()).unwrap_or_default();
+    let page = Url::parse(url).ok();
+    if let Some(page) = page.as_ref().filter(|u| is_google_search(u))
+        && let Some(results) = google_results(html, page, &article_md)
+    {
+        return (title, tidy(&results, Some(page)));
+    }
     let md = if visible_len(&article_md) >= MIN_ARTICLE_CHARS {
         article_md
     } else {
         whole_page_markdown(&doc)
     };
     (title, tidy(&md, Url::parse(url).ok().as_ref()))
+}
+
+/// A Google results page as a list: each result's title, link and snippet,
+/// then the AI Overview if the page has one (all Readability would keep).
+/// `None` if no results are found (Google changed its page, or a bot check).
+fn google_results(html: &str, page: &Url, overview: &str) -> Option<String> {
+    use dom_smoothie::dom_query::Selection;
+    let doc = Document::from(html);
+    doc.select("script, style, noscript, svg").remove();
+    let mut results: Vec<(String, String, String)> = Vec::new();
+    for h3 in doc.select("#center_col h3, #search h3, #rso h3").nodes() {
+        // A result's heading sits in its link.
+        let Some(a) = h3.ancestors(Some(6)).into_iter().find(|n| n.has_name("a")) else {
+            continue;
+        };
+        let Some(link) = a.attr("href").and_then(|h| result_link(&h, page)) else {
+            continue;
+        };
+        if results.iter().any(|r| r.1 == link) {
+            continue;
+        }
+        let title = collapse_ws(&h3.text());
+        // The snippet: in the result's block, the part Google marks as such, else
+        // the block's text without the title.
+        let up = a.ancestors(Some(14));
+        let block = up
+            .iter()
+            .find(|n| n.has_attr("data-rpos") || n.has_attr("data-hveid") && Selection::from(**n).select("[data-sncf]").exists())
+            .or_else(|| up.iter().find(|n| n.has_attr("data-hveid")))
+            .copied();
+        let snippet = block
+            .map(|b| {
+                let marked = Selection::from(b).select("[data-sncf=\"1\"]");
+                // Links in a snippet are Google's own ("Read more").
+                marked.select("a").remove();
+                if marked.exists() {
+                    collapse_ws(&marked.text())
+                } else {
+                    collapse_ws(&b.text()).replacen(&title, "", 1).trim().to_string()
+                }
+            })
+            .unwrap_or_default();
+        let snippet = match snippet.char_indices().nth(400) {
+            Some((i, _)) => format!("{}…", &snippet[..i]),
+            None => snippet,
+        };
+        results.push((title, link, snippet));
+    }
+    if results.is_empty() {
+        return None;
+    }
+    let mut md = String::from("## Search results\n");
+    for (i, (title, link, snippet)) in results.iter().enumerate() {
+        md.push_str(&format!("\n{}. [{title}]({link})", i + 1));
+        if !snippet.is_empty() {
+            md.push_str(&format!("\n   {snippet}"));
+        }
+    }
+    if overview.contains("AI Overview") {
+        let overview: String = overview.chars().take(4000).collect();
+        md.push_str(&format!("\n\n## Google's AI Overview\n\n{overview}"));
+    }
+    Some(md)
+}
+
+/// Where a result links to: Google's own pages (more searches, images, maps)
+/// don't count; `/url?q=` redirects are unwrapped.
+fn result_link(href: &str, page: &Url) -> Option<String> {
+    let url = page.join(href).ok()?;
+    let host = url.host_str().unwrap_or("");
+    if host.contains("google.") {
+        if url.path() == "/url" {
+            let target = url.query_pairs().find(|(k, _)| k == "q" || k == "url")?.1.into_owned();
+            return result_link(&target, page);
+        }
+        return None;
+    }
+    matches!(url.scheme(), "http" | "https").then(|| url.to_string())
 }
 
 fn whole_page_markdown(doc: &Document) -> String {
@@ -1238,6 +1326,43 @@ mod tests {
         assert_eq!(settle(None, Err(Failure::Other("x".into()))).unwrap_err(), Failure::Other("x".into()));
         // The model is told where a page came from.
         assert!(render(&page("t", false, "the user's own Chrome"), 0, 100, None).contains("Loaded in: the user's own Chrome\n"));
+    }
+
+    #[test]
+    fn google_results_become_a_list() {
+        let result = |pos: u32, href: &str, title: &str, snippet: &str| {
+            format!(
+                r#"<div data-rpos="{pos}"><div data-snf="x" data-snhf="0"><a href="{href}"><br><h3>{title}</h3><div><cite>site › path</cite></div></a></div>
+                <div data-snf="y" data-sncf="1"><span>{snippet}</span><a href="/url?q=x"><span>Read more</span></a></div><div data-snf="z" data-sncf="2"><a href="{href}#more">Sitelink</a></div></div>"#
+            )
+        };
+        let html = format!(
+            r#"<html><head><title>rust wreq - Google Search</title><style>.a{{color:red}}</style></head><body>
+            <div id="searchform"><a href="/search?q=other"><h3>Not a result</h3></a></div>
+            <div id="center_col"><div id="search"><div id="rso">
+            <div><div>AI Overview</div><p>wreq is an HTTP client that looks like a browser.</p></div>
+            {}{}{}
+            <div><a href="https://www.google.com/search?q=wreq+docs"><h3>People also search</h3></a></div>
+            <div data-hveid="9"><a href="/url?q=https://lib.rs/crates/wreq&amp;sa=U"><h3>wreq on lib.rs</h3></a><div>Plain block text about the crate.</div></div>
+            </div></div></div></body></html>"#,
+            result(1, "https://docs.rs/wreq", "wreq - Rust", "An ergonomic Rust HTTP client."),
+            result(2, "https://crates.io/crates/wreq", "wreq - crates.io", "Released Nov 9, 2026."),
+            result(3, "https://docs.rs/wreq", "wreq - Rust (again)", "duplicate"),
+        );
+        let (title, md) = html_to_markdown(&html, "https://www.google.com/search?q=rust+wreq");
+        assert_eq!(title, "rust wreq - Google Search");
+        assert!(md.starts_with("## Search results\n\n1. [wreq - Rust](https://docs.rs/wreq)\n   An ergonomic Rust HTTP client."), "{md}");
+        assert!(md.contains("2. [wreq - crates.io](https://crates.io/crates/wreq)\n   Released Nov 9, 2026."), "{md}");
+        // A plain /url?q= link, with the block's text as the snippet.
+        assert!(md.contains("3. [wreq on lib.rs](https://lib.rs/crates/wreq)\n   Plain block text about the crate."), "{md}");
+        // Google's own links, duplicates and sitelinks are not results.
+        assert!(!md.contains("People also search") && !md.contains("Not a result") && !md.contains("again") && !md.contains("Sitelink"), "{md}");
+        assert!(!md.contains("Read more"), "{md}");
+        // Not a results page: the usual extraction.
+        let (_, other) = html_to_markdown(&html, "https://www.google.com/maps?q=x");
+        assert!(!other.starts_with("## Search results"));
+        // No results found (a bot check page): None, so the usual extraction runs.
+        assert!(google_results("<html><body><p>unusual traffic</p></body></html>", &url("https://www.google.com/search?q=x"), "").is_none());
     }
 
     #[test]

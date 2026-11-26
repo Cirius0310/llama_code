@@ -18,11 +18,14 @@ with an NVIDIA GPU.
   `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`),
   `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,
-  Readability → Markdown, link shortening; per-site permission rules `WebFetch(host)`;
+  Readability → Markdown, link shortening, Google results pages as a list (`google_results`:
+  each result's `h3` in its link, snippet from Google's `data-sncf` marker); per-site
+  permission rules `WebFetch(host)`;
   blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer);
   `llama_code fetch [--raw|--browser] <url>` to try it), `extension.rs` ("Your Chrome":
   the user's running Chrome through the extension in `assets/chrome-extension`, whose manifest
-  key fixes its id; `llama_code native-host` is Chrome's native messaging host, relaying
+  key fixes its id; one minimized window per page (an active tab would un-minimize a shared
+  one; no tab groups: Chrome saves them to the bookmarks bar); `llama_code native-host` is Chrome's native messaging host, relaying
   between the extension (stdin/stdout frames) and app clients on a Unix socket; the app
   rewrites the extension's files at start and asks it to reload when its version differs;
   `setup-chrome`, Settings → Web and `install` write the files and the host manifest),
