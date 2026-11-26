@@ -59,6 +59,10 @@ pub fn PermissionCard() -> Element {
                 "Always allow these sites".to_string(),
             ),
         },
+        "WebSearch" => (
+            "Allow searching the web?".to_string(),
+            "Always allow web searches".to_string(),
+        ),
         _ => (format!("Allow {name}?"), format!("Always allow {name}")),
     };
     let preview: Element = match name.as_str() {
@@ -91,6 +95,10 @@ pub fn PermissionCard() -> Element {
             let list = tools::web::urls(&args).join("\n");
             rsx! { div { class: "code-block perm-urls", pre { "{list}" } } }
         }
+        "WebSearch" => {
+            let q = tools::web_search::query(&args);
+            rsx! { div { class: "code-block perm-query", pre { "{q}" } } }
+        }
         _ => {
             let json = serde_json::to_string_pretty(&args).unwrap_or_default();
             rsx! { div { class: "code-block", pre { "{json}" } } }
@@ -105,7 +113,7 @@ pub fn PermissionCard() -> Element {
     rsx! {
         div { class: "perm-card",
             div { class: "perm-head",
-                Icon { name: match name.as_str() { "Bash" => "terminal", "WebFetch" => "globe", _ => "file" }, size: 17 }
+                Icon { name: match name.as_str() { "Bash" => "terminal", "WebFetch" => "globe", "WebSearch" => "search", _ => "file" }, size: 17 }
                 span { class: "perm-q", "{question}" }
             }
             {preview}

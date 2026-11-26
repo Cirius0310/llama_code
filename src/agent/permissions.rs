@@ -98,8 +98,9 @@ pub fn decide(
     }
     match mode {
         PermissionMode::Bypass => Decision::Allow,
-        // Reading web pages changes nothing, so plan mode asks for it like ask mode.
-        PermissionMode::Plan if tool != "WebFetch" => Decision::Deny(
+        // Reading web pages and searching change nothing, so plan mode asks for
+        // them like ask mode.
+        PermissionMode::Plan if !matches!(tool, "WebFetch" | "WebSearch") => Decision::Deny(
             "Plan mode is read-only: describe the changes you would make instead of making them."
                 .into(),
         ),
@@ -175,6 +176,22 @@ mod tests {
         assert_eq!(decide(PermissionMode::Ask, "WebFetch", &two, &always), Decision::Ask);
         always.insert("WebFetch(github.com)".to_string());
         assert_eq!(decide(PermissionMode::Ask, "WebFetch", &two, &always), Decision::Allow);
+    }
+
+    #[test]
+    fn web_search_asks_once_per_session() {
+        let none = HashSet::new();
+        let q = json!({"query": "rust wreq"});
+        assert_eq!(rule_keys("WebSearch", &q), ["WebSearch"]);
+        assert_eq!(decide(PermissionMode::Ask, "WebSearch", &q, &none), Decision::Ask);
+        assert_eq!(decide(PermissionMode::AcceptEdits, "WebSearch", &q, &none), Decision::Ask);
+        // Plan mode asks instead of refusing: searching changes nothing.
+        assert_eq!(decide(PermissionMode::Plan, "WebSearch", &q, &none), Decision::Ask);
+        assert_eq!(decide(PermissionMode::Bypass, "WebSearch", &q, &none), Decision::Allow);
+        let mut always = HashSet::new();
+        always.insert("WebSearch".to_string());
+        assert_eq!(decide(PermissionMode::Ask, "WebSearch", &json!({"query": "other"}), &always), Decision::Allow);
+        assert_eq!(decide(PermissionMode::Plan, "WebSearch", &q, &always), Decision::Allow);
     }
 
     #[test]

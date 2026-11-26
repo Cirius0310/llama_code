@@ -130,6 +130,11 @@ impl Step {
             .collect()
     }
 
+    /// What a WebSearch step searches for.
+    pub fn query(&self) -> String {
+        tools::web_search::query(&self.args)
+    }
+
     /// "docs.rs" for one page, "3 pages" for more.
     fn pages(&self) -> String {
         match self.web_hosts().as_slice() {
@@ -147,6 +152,7 @@ impl Step {
                 "Write" => return format!("Write {}", self.file_name()),
                 "Edit" => return format!("Edit {}", self.file_name()),
                 "WebFetch" => return format!("Fetching {}", self.pages()),
+                "WebSearch" => return format!("Searching the web for {}", self.query()),
                 _ => {}
             }
         }
@@ -184,6 +190,7 @@ impl Step {
             }
             "TodoWrite" => "Updated tasks".into(),
             "WebFetch" => format!("Fetched {}", self.pages()),
+            "WebSearch" => format!("Searched the web for {}", self.query()),
             "TaskOutput" => format!("Checked task {}", self.arg("task_id")),
             "TaskStop" => format!("Stopped task {}", self.arg("task_id")),
             "History" => {
@@ -433,6 +440,8 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
     let mut history = 0;
     // One host per page fetched.
     let mut pages: Vec<String> = Vec::new();
+    // What was searched for on the web.
+    let mut queries: Vec<String> = Vec::new();
     // Categories in the order they first happen.
     let mut order: Vec<&str> = Vec::new();
     for s in steps {
@@ -453,6 +462,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "TaskOutput" | "TaskStop" => "tasks",
             "History" => "history",
             "WebFetch" => "fetched",
+            "WebSearch" => "web",
             _ => "other",
         };
         if !order.contains(&cat) {
@@ -488,6 +498,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "TaskOutput" | "TaskStop" => tasks += 1,
             "History" => history += 1,
             "WebFetch" => pages.extend(s.web_hosts()),
+            "WebSearch" => queries.push(s.query()),
             _ => other += 1,
         }
     }
@@ -514,6 +525,11 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
                 [] => Vec::new(),
                 [one] => vec![("fetched ".into(), false), (one.clone(), true)],
                 many => vec![(format!("fetched {} pages", many.len()), false)],
+            },
+            "web" => match queries.as_slice() {
+                [] => Vec::new(),
+                [one] => vec![("searched the web for ".into(), false), (one.clone(), true)],
+                many => vec![(format!("searched the web {} times", many.len()), false)],
             },
             "tasks" => plain(
                 tasks,
@@ -841,6 +857,24 @@ mod tests {
             ..two
         };
         assert_eq!(running.title(), "Fetching 2 pages");
+        // Web searches: the query for one, a count for more.
+        let search = mk("WebSearch", r#"{"query":"heron census 2026"}"#);
+        assert_eq!(search.title(), "Searched the web for heron census 2026");
+        assert_eq!(
+            Step {
+                state: StepState::Running,
+                ..search.clone()
+            }
+            .title(),
+            "Searching the web for heron census 2026"
+        );
+        assert_eq!(
+            summary_parts(std::slice::from_ref(&search)),
+            [("Searched the web for ".to_string(), false), ("heron census 2026".into(), true)]
+        );
+        let other = mk("WebSearch", r#"{"query":"wreq"}"#);
+        let fetch = mk("WebFetch", r#"{"urls":["https://docs.rs/wreq"]}"#);
+        assert_eq!(summarize(&[search, fetch, other]), "Searched the web 2 times, fetched docs.rs");
         // File names are marked for emphasis; a lone described command reads as its description.
         let mixed = vec![
             mk("Bash", r#"{"command":"make"}"#),

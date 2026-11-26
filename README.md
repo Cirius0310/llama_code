@@ -63,8 +63,8 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
 - OpenAI-style tool calling via `llama-server --jinja` with the tools `Read`, `Write`, `Edit`,
   `LS`, `Glob`, `Grep`, `Bash` (persistent working directory, timeouts, `run_in_background`
   for servers and long jobs), `TaskOutput` / `TaskStop` (check on or stop a background
-  command), `WebFetch` (below), `TodoWrite` and `History` (search and read the full
-  conversation, including what compaction took out of the prompt).
+  command), `WebFetch` and `WebSearch` (below), `TodoWrite` and `History` (search and read
+  the full conversation, including what compaction took out of the prompt).
 - **WebFetch** reads web pages: requests carry Chrome's TLS and HTTP/2 fingerprint and headers
   ([wreq](https://github.com/0x676e67/wreq)), which gets past the passive checks that turn away
   ordinary HTTP clients. HTML is cut down to its main content (Mozilla Readability's method,
@@ -100,6 +100,14 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   login. What is still blocked (a CAPTCHA that wants a person) is reported, so the model
   looks elsewhere. `llama_code fetch [--browser] <url>` prints what the model would get
   (`--raw`: the plain response itself).
+- **WebSearch** searches Google in your own Chrome, through the Llama Code extension (never
+  the separate Chrome, whatever Settings → Web says: Google turns automated browsers away).
+  The results page is loaded with `hl=en` and comes back as the list of results (title,
+  link, snippet) plus the AI Overview; the model then reads the pages that matter with
+  WebFetch. If Chrome is closed it is opened minimized, as for WebFetch; if the extension
+  isn't connected, the search fails and says why. In Ask mode the first search asks, and
+  "Always allow web searches" covers the session. `llama_code web-search [--page N] <query>`
+  prints what the model would get.
 - Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`. The system
   prompt is built once per session, so editing them (or the date changing) doesn't make
   llama-server reprocess the conversation.

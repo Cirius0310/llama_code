@@ -22,7 +22,10 @@ with an NVIDIA GPU.
   each result's `h3` in its link, snippet from Google's `data-sncf` marker); per-site
   permission rules `WebFetch(host)`;
   blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer);
-  `llama_code fetch [--raw|--browser] <url>` to try it), `extension.rs` ("Your Chrome":
+  `llama_code fetch [--raw|--browser] <url>` to try it), `web_search.rs` (WebSearch: Google
+  with `hl=en` in the user's Chrome only, through `extension::load`, read by `web::read_rendered`
+  and `google_results`; no separate-Chrome fallback; `LLAMA_CODE_SEARCH_URL` points it at a
+  test page; `llama_code web-search <query>` to try it), `extension.rs` ("Your Chrome":
   the user's running Chrome through the extension in `assets/chrome-extension`, whose manifest
   key fixes its id; one minimized normal window per page (an active tab would un-minimize a
   shared one; no tab groups: Chrome saves them to the bookmarks bar; visits stay in the

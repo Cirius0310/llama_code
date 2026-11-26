@@ -579,7 +579,7 @@ fn WebSection(q: String) -> Element {
     rsx! {
         Heading { title: "Web", q: q.clone() }
         Row { title: "Load pages in a browser",
-            desc: "When a page turns away plain requests or only works with JavaScript, WebFetch loads it in a browser. Your Chrome: your own Chrome, through the Llama Code extension, so pages see the browser you use, logged in. Separate: a hidden Chrome with a fresh profile, without your logins (also used while your Chrome isn't connected).",
+            desc: "When a page turns away plain requests or only works with JavaScript, WebFetch loads it in a browser. Your Chrome: your own Chrome, through the Llama Code extension, so pages see the browser you use, logged in. Separate: a hidden Chrome with a fresh profile, without your logins (also used while your Chrome isn't connected). WebSearch always uses your Chrome.",
             q: q.clone(),
             div { class: "segmented", id: "web-browser",
                 for (m, label) in [(BrowserMode::Yours, "Your Chrome"), (BrowserMode::Separate, "Separate"), (BrowserMode::Off, "Off")] {

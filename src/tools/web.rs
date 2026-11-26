@@ -24,6 +24,7 @@ use url::Url;
 use wreq::header::HeaderMap;
 use wreq_util::{Emulation, Platform, Profile};
 
+use super::chrome::Rendered;
 use super::{ToolContext, ToolOutput, chrome, extension};
 use crate::config::BrowserMode;
 
@@ -154,13 +155,13 @@ static CLIENT: LazyLock<Result<wreq::Client, String>> = LazyLock::new(|| {
 type Cache = HashMap<String, (Instant, Arc<Page>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
-fn cached(key: &str) -> Option<Arc<Page>> {
+pub(super) fn cached(key: &str) -> Option<Arc<Page>> {
     let mut cache = CACHE.lock().unwrap();
     cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
     cache.get(key).map(|(_, p)| p.clone())
 }
 
-fn remember(key: String, page: Arc<Page>) {
+pub(super) fn remember(key: String, page: Arc<Page>) {
     let mut cache = CACHE.lock().unwrap();
     if cache.len() >= 64
         && let Some(oldest) = cache.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
@@ -219,9 +220,40 @@ fn plain_first(url: &Url) -> bool {
 }
 
 fn is_google_search(url: &Url) -> bool {
+    is_search_page(url, search_override().as_deref())
+}
+
+/// A Google results page, or a page under `other` (the tests' stand-in for Google).
+fn is_search_page(url: &Url, other: Option<&str>) -> bool {
     let host = url.host_str().unwrap_or("");
     let google = host == "google.com" || host.ends_with(".google.com") || host.contains(".google.");
-    google && url.path() == "/search"
+    (google && url.path() == "/search") || other.is_some_and(|base| url.as_str().starts_with(base))
+}
+
+const GOOGLE_SEARCH: &str = "https://www.google.com/search";
+
+/// Where searches go instead of Google (`LLAMA_CODE_SEARCH_URL`; GUI tests serve a
+/// results page of their own).
+fn search_override() -> Option<String> {
+    std::env::var("LLAMA_CODE_SEARCH_URL").ok().filter(|s| !s.trim().is_empty())
+}
+
+/// The Google results page for a query: Google's labels in English (the parser
+/// knows them), `page` 1 for the first ten results.
+pub fn search_url(query: &str, page: u32) -> Url {
+    search_url_on(search_override().as_deref().unwrap_or(GOOGLE_SEARCH), query, page)
+}
+
+fn search_url_on(base: &str, query: &str, page: u32) -> Url {
+    let mut url = Url::parse(base).unwrap_or_else(|_| Url::parse(GOOGLE_SEARCH).unwrap());
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("q", query).append_pair("hl", "en");
+        if page > 1 {
+            q.append_pair("start", &((page - 1) * 10).to_string());
+        }
+    }
+    url
 }
 
 /// The answer for a URL, from the plain request (`None` if it was skipped) and
@@ -266,6 +298,12 @@ async fn from_chrome(url: &Url, mode: BrowserMode) -> Result<Page, Failure> {
         },
         _ => separate(None).await?,
     };
+    read_rendered(url, r, via).await
+}
+
+/// A page a browser loaded (`url` was asked for), read like a fetched one: a bot
+/// check still showing or an HTTP error is a failure.
+pub(super) async fn read_rendered(url: &Url, r: Rendered, via: String) -> Result<Page, Failure> {
     let final_url = Url::parse(&r.url).unwrap_or_else(|_| url.clone());
     // Judged from what the page shows (`Rendered::challenge`): normal pages carry
     // the bot checks' scripts and styles too, so `detect_block` would misfire.
@@ -1373,6 +1411,23 @@ mod tests {
         assert!(plain_first(&url("https://www.google.com/maps")));
         BLOCKED_HOSTS.lock().unwrap().insert("blocks.example".into());
         assert!(!plain_first(&url("https://blocks.example/a")));
+    }
+
+    #[test]
+    fn search_urls() {
+        let u = search_url_on(GOOGLE_SEARCH, "rust wreq & tls", 1);
+        assert_eq!(u.as_str(), "https://www.google.com/search?q=rust+wreq+%26+tls&hl=en");
+        assert_eq!(
+            search_url_on(GOOGLE_SEARCH, "café", 3).as_str(),
+            "https://www.google.com/search?q=caf%C3%A9&hl=en&start=20"
+        );
+        assert!(is_search_page(&u, None));
+        // The tests' stand-in for Google counts as a results page; other local pages don't.
+        let local = search_url_on("http://127.0.0.1:9/search", "x", 1);
+        assert_eq!(local.as_str(), "http://127.0.0.1:9/search?q=x&hl=en");
+        assert!(is_search_page(&local, Some("http://127.0.0.1:9/search")));
+        assert!(!is_search_page(&local, None));
+        assert!(!is_search_page(&url("http://127.0.0.1:9/notes"), Some("http://127.0.0.1:9/search")));
     }
 
     #[test]

@@ -1827,6 +1827,136 @@ fn your_chrome_opens_minimized_and_closes_when_idle() {
     let _ = Command::new("pkill").args(["-f", "--", &format!("--user-data-dir={}", user_dir.display())]).status();
 }
 
+/// A Google results page as Google marks it up: each result's `h3` in its link, the
+/// snippet in `data-sncf="1"` (results: link, title, snippet).
+fn fake_google_results(title: &str, results: &[(&str, &str, &str)]) -> String {
+    let items: String = results
+        .iter()
+        .enumerate()
+        .map(|(i, (href, title, snippet))| {
+            format!(
+                r#"<div data-rpos="{}"><div data-snf="x" data-snhf="0"><a href="{href}"><br><h3>{title}</h3><div><cite>site › path</cite></div></a></div>
+                <div data-snf="y" data-sncf="1"><span>{snippet}</span></div></div>"#,
+                i + 1
+            )
+        })
+        .collect();
+    format!(
+        r#"<html><head><title>{title} - Google Search</title></head><body>
+        <div id="searchform"><a href="/search?q=other"><h3>Not a result</h3></a></div>
+        <div id="center_col"><div id="search"><div id="rso">{items}</div></div></div></body></html>"#
+    )
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn web_search_in_your_chrome() {
+    if chrome_exe().is_none() {
+        eprintln!("skipping: no Chrome or Chromium installed");
+        return;
+    }
+    // Google, played by a local server (`LLAMA_CODE_SEARCH_URL`).
+    let results = fake_google_results(
+        "heron census 2026",
+        &[
+            (
+                "https://birds.example/heron-census-2026",
+                "Heron census 2026: the results",
+                "This year the volunteers counted 4182 grey herons along the northern shore.",
+            ),
+            ("https://lake.example/herons", "Herons of the lake", "Where the herons feed and nest."),
+        ],
+    );
+    let (port, log) = serve_http(move |path, _| {
+        if path.starts_with("/search?") {
+            ("200 OK", vec![("Content-Type", "text/html; charset=utf-8".to_string())], results.clone())
+        } else {
+            ("404 Not Found", vec![], "not found".into())
+        }
+    });
+    let base: &'static str = Box::leak(format!("http://127.0.0.1:{port}/search").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(vec![("LLAMA_CODE_SEARCH_URL", base)].into_boxed_slice());
+    let Some(h) = Harness::start(
+        "websearch",
+        Opts {
+            mode: "ask",
+            env,
+            ..Opts::model()
+        },
+    ) else {
+        return;
+    };
+
+    // The extension isn't set up: the search fails at once, saying so, and no
+    // separate Chrome stands in (the tests' Settings say "separate").
+    let out = h.cli_with(&["web-search", "heron census 2026"], env);
+    assert!(out.contains("isn't set up") && out.contains("Settings > Web"), "{out}");
+    let separate = h.sessions.with_file_name("browser").join("separate");
+    assert_eq!(chrome_on(&separate), 0, "the separate Chrome was used for a search");
+    assert!(log.lock().unwrap().is_empty(), "searched without the user's Chrome");
+
+    // Set up, and the extension in "the user's" Chrome connects.
+    h.cli(&["setup-chrome"]);
+    let chrome = TestChrome::start(&h);
+    let web: std::collections::HashMap<_, _> = h.web_env().into_iter().collect();
+    chrome.load_extension(&web["LLAMA_CODE_BROWSER_DIR"].join("extension"));
+    let t = Instant::now();
+    while !h.cli(&["setup-chrome"]).contains("is connected") {
+        assert!(t.elapsed() < Duration::from_secs(20), "the extension didn't connect");
+        sleep(Duration::from_millis(300));
+    }
+    // Chrome's window took the focus: back to the app.
+    for w in h.xdo(&["search", "--onlyvisible", "--class", "chrome"]).lines() {
+        h.xdo(&["windowminimize", "--sync", w.trim()]);
+    }
+    h.xdo(&["windowactivate", "--sync", &h.wid()]);
+
+    // Ask mode: the search asks first, showing the query.
+    h.send_prompt(
+        "Use the WebSearch tool to search for heron census 2026, then reply with only the link of the first result.",
+    );
+    h.wait_js(
+        "permission card for WebSearch",
+        "document.querySelector('.perm-card .perm-q')?.textContent === 'Allow searching the web?'",
+        240,
+    );
+    assert!(h.js_bool("document.querySelector('.perm-card .perm-query')?.textContent.includes('heron')"));
+    assert!(log.lock().unwrap().is_empty(), "searched before permission was granted");
+    // Let the card reach the screen before the picture.
+    sleep(Duration::from_millis(500));
+    h.screenshot("permission");
+    h.click_text(".perm-actions .btn", "Always allow web searches");
+    h.wait_idle(240);
+    h.wait_js(
+        "answer from the results",
+        "[...document.querySelectorAll('.transcript .md')].pop()?.textContent.includes('birds.example/heron-census-2026')",
+        10,
+    );
+    // Google got the query, in English, from the user's Chrome.
+    let requests = log.lock().unwrap().clone();
+    let search = requests.iter().find(|r| r.starts_with("GET /search?q=")).expect("the search reached Google");
+    let line = search.lines().next().unwrap_or("");
+    assert!(line.contains("heron") && line.contains("&hl=en"), "{line}");
+    assert!(!search.to_ascii_lowercase().contains("headless"), "{search}");
+    // The tool line names the search; the step says where it ran.
+    h.wait_js(
+        "group summary",
+        "[...document.querySelectorAll('.tg-text')].some(t => /searched the web for/i.test(t.textContent))",
+        10,
+    );
+    assert!(h.js_bool("[...document.querySelectorAll('.tg-name')].some(n => n.textContent.includes('heron'))"));
+    h.click(".tool-group > .muted-line");
+    h.wait_js("steps listed", "document.querySelectorAll('.tg-panel .step').length >= 1", 5);
+    h.click_text(".tg-panel .step-head", "Searched the web for");
+    h.wait_js(
+        "loaded in the user's Chrome",
+        "[...document.querySelectorAll('.tg-panel .step-output')].some(o => o.textContent.includes(\"Loaded in: the user's own Chrome\") && o.textContent.includes('4182'))",
+        5,
+    );
+    h.screenshot("done");
+    drop(chrome);
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
 fn settings_web_browser_choice() {

@@ -8,6 +8,7 @@ pub mod kwin;
 pub mod search;
 pub mod tasks;
 pub mod web;
+pub mod web_search;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -236,6 +237,14 @@ pub fn definitions() -> Vec<Value> {
             },"required":["urls"]}),
         ),
         tool(
+            "WebSearch",
+            "Search the web with Google (run in the user's own Chrome). Returns the results, each with its title, link and snippet, plus Google's AI Overview when there is one. Read the pages that matter with WebFetch. Results are cached for 15 minutes.",
+            json!({"type":"object","properties":{
+                "query":{"type":"string","description":"What to search for, as you would type it into Google"},
+                "page":{"type":"integer","description":"Results page: 1 for the first ten results (default), 2 for the next ten"}
+            },"required":["query"]}),
+        ),
+        tool(
             "TodoWrite",
             "Create or update the task list for the current work. Send the whole list each time. Use it for multi-step tasks; keep exactly one item in_progress.",
             json!({"type":"object","properties":{
@@ -303,6 +312,7 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
                 many.iter().map(|u| web::host_of(u)).collect::<Vec<_>>().join(", ")
             ),
         },
+        "WebSearch" => web_search::query(args),
         "History" => match args.get("message").filter(|v| !v.is_null()) {
             Some(m) => format!("message {}", m.as_str().map_or_else(|| m.to_string(), str::to_string)),
             None => s(args, "query").to_string(),
@@ -337,8 +347,9 @@ pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutpu
         "TaskOutput" => bash::task_output(&args, ctx).await,
         "TaskStop" => bash::task_stop(&args, ctx).await,
         "WebFetch" => web::run(&args, ctx).await,
+        "WebSearch" => web_search::run(&args, ctx).await,
         other => ToolOutput::err(format!(
-            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, TodoWrite, History"
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History"
         )),
     };
     ToolOutput {
@@ -396,6 +407,12 @@ mod tests {
         let t = truncate(&"a".repeat(50).to_string().replace("aaaaa", "abcde"), 10);
         assert!(t.contains("truncated"));
         assert!(t.starts_with("abcde"));
+    }
+
+    #[test]
+    fn web_search_summary_is_the_query() {
+        assert_eq!(summarize("WebSearch", &json!({"query": " rust wreq "}), None), "rust wreq");
+        assert!(definitions().iter().any(|d| d["function"]["name"] == "WebSearch"));
     }
 
     #[tokio::test]

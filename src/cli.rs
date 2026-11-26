@@ -100,6 +100,15 @@ pub enum Command {
         #[arg(long)]
         browser: bool,
     },
+    /// Search Google the way the WebSearch tool does (in your Chrome, through the
+    /// Llama Code extension) and print what the model sees.
+    WebSearch {
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        /// Results page (1 = the first ten results).
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+    },
     /// Set up the Llama Code extension, which lets WebFetch load pages in your own
     /// Chrome, and say whether it is connected.
     SetupChrome,
@@ -210,6 +219,16 @@ pub async fn main(cmd: Command) -> Result<()> {
             if !out.images.is_empty() {
                 println!("[{} image(s) attached]", out.images.len());
             }
+            if out.is_error {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::WebSearch { query, page } => {
+            let ctx = tools::ToolContext::new(std::env::current_dir()?);
+            let args = serde_json::json!({ "query": query.join(" "), "page": page });
+            let out = tools::execute("WebSearch", &args.to_string(), &ctx).await;
+            println!("{}", out.content);
             if out.is_error {
                 std::process::exit(1);
             }
