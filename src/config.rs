@@ -64,6 +64,26 @@ pub struct Config {
     pub window: Option<WindowState>,
     /// Per-model settings, keyed by model file name (without `.gguf`).
     pub models: BTreeMap<String, ModelSettings>,
+    /// Which Chrome profile WebFetch loads pages in when plain requests aren't enough.
+    pub web_browser: BrowserMode,
+    /// The user's Chrome profile copied for `BrowserMode::Profile` (its folder name,
+    /// e.g. "Default"); `None` = the one Chrome used last.
+    pub chrome_profile: Option<String>,
+}
+
+/// How WebFetch uses Chrome for pages that turn away plain requests or need
+/// JavaScript.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMode {
+    /// A copy of the user's own Chrome profile: cookies and site storage, so pages
+    /// load logged in. Refreshed each time Chrome starts.
+    #[default]
+    Profile,
+    /// A profile of the app's own, without the user's logins.
+    Separate,
+    /// No browser: such pages are reported as blocked.
+    Off,
 }
 
 /// Window geometry remembered between launches (logical pixels).
@@ -224,6 +244,8 @@ impl Default for Config {
             last_session: None,
             window: None,
             models: BTreeMap::new(),
+            web_browser: BrowserMode::Profile,
+            chrome_profile: None,
         }
     }
 }

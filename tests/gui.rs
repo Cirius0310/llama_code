@@ -395,7 +395,7 @@ impl Harness {
         std::fs::write(
             cfg.join("config.toml"),
             format!(
-                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\n{model_settings}",
+                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\nweb_browser = \"separate\"\n{model_settings}",
                 opts.mode,
                 project.display().to_string(),
                 opts.check_updates
@@ -448,6 +448,8 @@ impl Harness {
             .env("GDK_BACKEND", "x11")
             .env("LLAMA_CODE_CONFIG_DIR", self.cfg_file.parent().unwrap())
             .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
+            // WebFetch's Chrome folders: never the user's (nor a copy of their logins).
+            .env("LLAMA_CODE_BROWSER_DIR", self.sessions.with_file_name("browser"))
             // A free port, written to a file (no race over a port picked here).
             .env("LLAMA_CODE_AUTOMATION_PORT", "0")
             .env("LLAMA_CODE_AUTOMATION_PORT_FILE", self.port_file());
@@ -1317,9 +1319,11 @@ fn permission_prompt_allow_and_deny() {
     h.screenshot("done");
 }
 
-/// A small HTTP server for WebFetch tests. Serves `pages` (path, content type,
-/// body) and keeps the head of every request it gets.
-fn serve_pages(pages: Vec<(&'static str, &'static str, String)>) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+/// A small HTTP server for WebFetch tests: `answer(path, request head)` gives the
+/// status line, extra headers and body. Keeps the head of every request it gets.
+fn serve_http(
+    answer: impl Fn(&str, &str) -> (&'static str, Vec<(&'static str, String)>, String) + Send + 'static,
+) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1336,21 +1340,153 @@ fn serve_pages(pages: Vec<(&'static str, &'static str, String)>) -> (u16, std::s
             }
             let head = String::from_utf8_lossy(&head).to_string();
             let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-            seen.lock().unwrap().push(head);
-            let (status, ctype, body) = match pages.iter().find(|p| p.0 == path) {
-                Some((_, ctype, body)) => ("200 OK", *ctype, body.clone()),
-                None => ("404 Not Found", "text/plain", "not found".to_string()),
-            };
-            let _ = stream.write_all(
-                format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            );
+            seen.lock().unwrap().push(head.clone());
+            let (status, headers, body) = answer(&path, &head);
+            let mut resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+            for (k, v) in headers {
+                resp.push_str(&format!("{k}: {v}\r\n"));
+            }
+            resp.push_str("\r\n");
+            resp.push_str(&body);
+            let _ = stream.write_all(resp.as_bytes());
         }
     });
     (port, log)
+}
+
+/// `serve_http` for fixed pages: (path, content type, body).
+fn serve_pages(pages: Vec<(&'static str, &'static str, String)>) -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+    serve_http(move |path, _| match pages.iter().find(|p| p.0 == path) {
+        Some((_, ctype, body)) => ("200 OK", vec![("Content-Type", ctype.to_string())], body.clone()),
+        None => ("404 Not Found", vec![("Content-Type", "text/plain".into())], "not found".into()),
+    })
+}
+
+fn has_chrome() -> bool {
+    ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+        .iter()
+        .any(|b| Command::new("sh").args(["-c", &format!("command -v {b}")]).output().is_ok_and(|o| o.status.success()))
+}
+
+/// Chrome processes running on `dir` (WebFetch's browser folder).
+fn chrome_on(dir: &Path) -> usize {
+    let Ok(procs) = std::fs::read_dir("/proc") else { return 0 };
+    let needle = format!("--user-data-dir={}", dir.display());
+    procs
+        .flatten()
+        .filter(|p| {
+            std::fs::read(p.path().join("cmdline"))
+                .map(|c| String::from_utf8_lossy(&c).contains(&needle))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn web_fetch_loads_blocked_pages_in_chrome() {
+    if !has_chrome() {
+        eprintln!("skipping: no Chrome or Chromium installed");
+        return;
+    }
+    let Some(mut h) = Harness::start("webchrome", Opts::model()) else {
+        return;
+    };
+    let filler = "The survey ran from dawn until noon, and every bird was counted twice by separate teams. ".repeat(6);
+    // A page whose text only JavaScript puts there.
+    let app = format!(
+        "<html><head><title>Heron census</title></head><body><div id=\"root\"></div><script>\
+         document.getElementById('root').innerHTML = '<article><h1>Heron census</h1><p>This year the volunteers counted ' + (4000 + 182) + ' grey herons along the northern shore. {filler}</p></article>';\
+         </script></body></html>"
+    );
+    // A page behind a bot check that a real browser passes: a script sets a cookie and reloads.
+    let (port, log) = serve_http(move |path, head| {
+        let page = |status, headers: Vec<(&'static str, String)>, body: String| (status, headers, body);
+        let html_type = ("Content-Type", "text/html; charset=utf-8".to_string());
+        match path {
+            "/app" => page("200 OK", vec![html_type], app.clone()),
+            "/guarded" if head.to_ascii_lowercase().contains("llama_pass=1") => page(
+                "200 OK",
+                vec![html_type],
+                "<html><head><title>Gatehouse</title></head><body><article><h1>Gatehouse</h1><p>The guard's password today is OSPREY-9. It changes every morning at six, and only the guard on duty knows the next one. Visitors sign the book at the gate and wait for an escort before they walk down to the boathouse by the water.</p></article></body></html>".into(),
+            ),
+            "/guarded" => page(
+                "403 Forbidden",
+                vec![html_type, ("Server", "cloudflare".into()), ("cf-mitigated", "challenge".into())],
+                "<html><head><title>Just a moment...</title></head><body>Checking your browser.<script>setTimeout(() => { document.cookie = 'llama_pass=1; path=/'; location.reload(); }, 800);</script></body></html>".into(),
+            ),
+            _ => page("404 Not Found", vec![], "not found".into()),
+        }
+    });
+    h.send_prompt(&format!(
+        "Use the WebFetch tool once, with both of these URLs: http://127.0.0.1:{port}/app and http://127.0.0.1:{port}/guarded . Then reply with only the number of herons counted and the guard's password."
+    ));
+    h.wait_idle(300);
+    h.wait_js(
+        "answer from both pages",
+        "(() => { const t = [...document.querySelectorAll('.transcript .md')].pop()?.textContent || ''; return t.includes('4182') && t.includes('OSPREY-9'); })()",
+        10,
+    );
+    let requests = log.lock().unwrap().clone();
+    // The plain request met the check; Chrome passed it, looking like normal Chrome.
+    assert!(requests.iter().any(|r| r.starts_with("GET /guarded") && !r.contains("llama_pass")));
+    let passed = requests
+        .iter()
+        .find(|r| r.starts_with("GET /guarded") && r.contains("llama_pass=1"))
+        .expect("Chrome got past the check");
+    let lower = passed.to_ascii_lowercase();
+    assert!(lower.contains("user-agent: mozilla/5.0") && lower.contains("chrome/"), "{passed}");
+    assert!(!lower.contains("headless"), "headless Chrome gave itself away: {passed}");
+    assert!(requests.iter().filter(|r| r.starts_with("GET /app")).count() >= 2, "the JavaScript page went to Chrome too");
+    // The step says where the pages came from.
+    h.click(".tool-group > .muted-line");
+    h.wait_js("steps listed", "document.querySelectorAll('.tg-panel .step').length >= 1", 5);
+    h.click_text(".tg-panel .step-head", "Fetched 2 pages");
+    h.wait_js(
+        "loaded in Chrome",
+        "[...document.querySelectorAll('.tg-panel .step-output')].some(o => o.textContent.includes('Loaded in: Chrome') && o.textContent.includes('OSPREY-9'))",
+        5,
+    );
+    h.screenshot("done");
+    // Chrome goes when the app does.
+    let browser = h.sessions.with_file_name("browser").join("separate");
+    assert!(chrome_on(&browser) > 0, "Chrome running for the app");
+    h.stop_app();
+    let t = Instant::now();
+    while chrome_on(&browser) > 0 && t.elapsed() < Duration::from_secs(10) {
+        sleep(Duration::from_millis(100));
+    }
+    assert_eq!(chrome_on(&browser), 0, "Chrome outlived the app");
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn settings_web_browser_choice() {
+    let Some(h) = Harness::start("webset", Opts::default()) else {
+        return;
+    };
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Web");
+    h.wait_js(
+        "web section",
+        "document.querySelector('.settings-content').textContent.includes('Load pages in Chrome')",
+        5,
+    );
+    // The tests' config uses a separate profile.
+    assert!(h.js_bool("document.querySelector('#web-browser button.on').textContent === 'Separate'"));
+    h.screenshot("web");
+    let saved = || std::fs::read_to_string(&h.cfg_file).unwrap();
+    h.click_text("#web-browser button", "Off");
+    h.wait_js("off", "document.querySelector('#web-browser button.on').textContent === 'Off'", 5);
+    assert!(saved().contains("web_browser = \"off\""), "{}", saved());
+    h.click_text("#web-browser button", "Your profile");
+    h.wait_js("profile", "document.querySelector('#web-browser button.on').textContent === 'Your profile'", 5);
+    assert!(saved().contains("web_browser = \"profile\""), "{}", saved());
+    // Search finds it.
+    h.click("#settings-search");
+    h.type_text("chrome");
+    h.wait_js("search", "!!document.getElementById('web-browser')", 5);
 }
 
 #[test]

@@ -38,6 +38,8 @@ wreq-util = "=3.0.0-rc.14"
 dom_smoothie = "0.20"
 url = "2"
 encoding_rs = "0.8"
+# Driving Chrome over the DevTools protocol (WebFetch tier 2); same tungstenite as dioxus.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
 
 # Same versions tao uses: naming the app for the window manager, and frame pacing
 # (src/ui/frameclock.rs).

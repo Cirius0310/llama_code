@@ -1,6 +1,7 @@
 //! Tools exposed to the model: file ops, shell, search, web pages, and a task list.
 
 pub mod bash;
+pub mod chrome;
 pub mod fs;
 pub mod search;
 pub mod tasks;
@@ -225,10 +226,11 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "WebFetch",
-            "Fetch web pages (http/https) and read their content: the main text of HTML pages as Markdown (menus, ads and scripts left out), plain text, JSON, the text of PDFs, or an image for you to look at. Requests look like a normal Chrome browser. Long pages are cut: call again with `offset` to read on. Pages that only show content with JavaScript, or that are behind a bot check (CAPTCHA), can't be read; look for the information elsewhere then. Pages are cached for 15 minutes.",
+            "Fetch web pages (http/https) and read their content: the main text of HTML pages as Markdown (menus, ads and scripts left out; links to the same site shown as paths), plain text, JSON, the text of PDFs, or an image for you to look at. Pages that block plain requests, refuse them, or only show content with JavaScript are loaded in Chrome automatically (the user's Chrome profile, logged in, if Settings say so). Long pages are cut: call again with `offset` to read on. If a page is still blocked, look for the information elsewhere. Pages are cached for 15 minutes.",
             json!({"type":"object","properties":{
                 "urls":{"type":"array","items":{"type":"string"},"description":"One or more URLs (at most 10), fetched in parallel"},
-                "offset":{"type":"integer","description":"Character offset to continue a long page from (the number the previous call gave)"}
+                "offset":{"type":"integer","description":"Character offset to continue a long page from (the number the previous call gave)"},
+                "browser":{"type":"boolean","description":"Load the pages in Chrome right away, e.g. pages that need the user's login (default false: plain request first)"}
             },"required":["urls"]}),
         ),
         tool(

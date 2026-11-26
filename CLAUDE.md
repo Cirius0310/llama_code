@@ -19,7 +19,14 @@ with an NVIDIA GPU.
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`),
   `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,
   Readability → Markdown, link shortening; per-site permission rules `WebFetch(host)`;
-  `llama_code fetch [--raw] <url>` to try it). `wreq` statically links BoringSSL with prefixed
+  blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer);
+  `llama_code fetch [--raw|--browser] <url>` to try it), `chrome.rs` (headless Chrome over
+  raw CDP: no `Runtime.enable` or injected scripts, user agent and client hints of the normal
+  browser per tab (hints read on chrome://version: about:blank isn't a secure context);
+  `BrowserMode` in config: a copy of the user's cookies + Local Storage (Chrome refuses CDP on
+  its default folder) or a fresh separate profile each start; idle stop after 5 min,
+  PDEATHSIG; whether a page still shows a bot check is judged in the page (`PROBE`), since
+  normal pages carry the checks' scripts too). `wreq` statically links BoringSSL with prefixed
   symbols, and `build.rs` names the system `libssl.so`/`libcrypto.so` so Dioxus's OpenSSL
   doesn't resolve to BoringSSL's archives; building needs libclang.
 - `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server; `tuning_args`:
@@ -82,7 +89,11 @@ reinstall the release build so the KDE menu launcher runs the new version.
 - Wait for state with `wait_js` rather than sleeping: it polls every 40 ms at first. Type only
   into inputs that have focus (e.g. `term_type` waits for the terminal prompt).
 - Add or update a GUI test for every user-visible change; add unit tests for pure logic.
-- Dev aids: `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
+- WebFetch's Chrome folders live under `<data>/browser`; GUI tests move them with
+  `LLAMA_CODE_BROWSER_DIR` and use `web_browser = "separate"`, so no test copies the user's
+  logins. Bot checks on real sites also judge this IP: many test visits in a row get it
+  flagged for a while (Zillow, Glassdoor, Google), so compare setups on the same run.
+- Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),
   `LLAMA_CODE_SERVER_URL` (use a running llama-server, e.g. from `llama_code serve --port N`,
   instead of starting one); data/config/sessions dirs can be overridden with

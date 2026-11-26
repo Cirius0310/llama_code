@@ -2,8 +2,10 @@
 //!
 //! Requests go out with Chrome's TLS and HTTP/2 fingerprint and headers (`wreq`),
 //! which gets past the passive bot checks that turn away ordinary HTTP clients.
-//! Pages behind an active check (Cloudflare's "Just a moment…", CAPTCHAs) need a
-//! real browser; they are reported as blocked so the model can look elsewhere.
+//! Pages behind an active check (Cloudflare's "Just a moment…", CAPTCHAs), pages
+//! that refuse the request, and pages that only show content with JavaScript are
+//! loaded in Chrome instead (`chrome.rs`), with the user's logins when Settings
+//! say so. What is still blocked there is reported, so the model looks elsewhere.
 //! HTML is reduced to its readable part (Mozilla Readability's method, via
 //! `dom_smoothie`) and returned as Markdown.
 
@@ -20,7 +22,8 @@ use url::Url;
 use wreq::header::HeaderMap;
 use wreq_util::{Emulation, Platform, Profile};
 
-use super::{ToolContext, ToolOutput};
+use super::{ToolContext, ToolOutput, chrome};
+use crate::config::BrowserMode;
 
 pub const MAX_URLS: usize = 10;
 /// Characters of page text one call returns, shared by its URLs.
@@ -44,12 +47,18 @@ pub struct Page {
     pub needs_js: bool,
     /// An image, as a data URL for the model.
     pub image: Option<String>,
+    /// Which browser loaded it ("" = plain HTTP).
+    pub via: &'static str,
+    /// Said after the text (e.g. why it is so short).
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Failure {
     /// A bot check answered instead of the site.
     Blocked(String),
+    /// HTTP 401 or 403: the site refused the request (no bot check named).
+    Denied(String),
     Other(String),
 }
 
@@ -159,18 +168,112 @@ fn remember(key: String, page: Arc<Page>) {
     cache.insert(key, (Instant::now(), page));
 }
 
-/// Fetch one URL (or reuse it from the cache).
-pub async fn fetch(url: Url) -> Result<Arc<Page>, Failure> {
+/// Fetch one URL (or reuse it from the cache): over HTTP first, then in Chrome
+/// when that is blocked, refused, or the page needs JavaScript. `browser`: go to
+/// Chrome straight away (pages that need the user's login).
+pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
     let key = url.to_string();
-    if let Some(p) = cached(&key) {
+    if let Some(p) = cached(&key).filter(|p| !browser || !p.via.is_empty()) {
         return Ok(p);
     }
+    let first = if browser { None } else { Some(fetch_http(&url).await) };
+    match &first {
+        Some(Ok(p)) if !p.needs_js => {
+            let p = Arc::new(p.clone());
+            remember(key, p.clone());
+            return Ok(p);
+        }
+        Some(Err(Failure::Other(e))) => return Err(Failure::Other(e.clone())),
+        _ => {}
+    }
+    let mode = crate::config::Config::load().web_browser;
+    let second = if mode == BrowserMode::Off {
+        Err(Failure::Other("loading pages in Chrome is turned off in Settings".into()))
+    } else {
+        from_chrome(&url, mode).await
+    };
+    let result = settle(first, second);
+    if let Ok(p) = &result {
+        remember(key, p.clone());
+    }
+    result
+}
+
+/// The answer for a URL, from the plain request (`None` if it was skipped) and
+/// the attempt in Chrome.
+fn settle(first: Option<Result<Page, Failure>>, chrome: Result<Page, Failure>) -> Result<Arc<Page>, Failure> {
+    let why_not = |e: &Failure| match e {
+        Failure::Blocked(w) => format!("in Chrome it was blocked too: {w}"),
+        Failure::Denied(w) | Failure::Other(w) => format!("loading it in Chrome failed: {w}"),
+    };
+    match (first, chrome) {
+        (_, Ok(p)) => Ok(Arc::new(p)),
+        (None, Err(e)) => Err(e),
+        (Some(Ok(p)), Err(e)) => Ok(Arc::new(Page {
+            note: Some(format!(
+                "This page shows little without JavaScript, and {}. Look for the same information elsewhere: an API, a raw file, other documentation.",
+                why_not(&e)
+            )),
+            ..p
+        })),
+        (Some(Err(Failure::Blocked(w))), Err(e)) => Err(Failure::Blocked(format!("{w}; {}", why_not(&e)))),
+        (Some(Err(Failure::Denied(w))), Err(Failure::Blocked(b))) => Err(Failure::Blocked(format!("{w}; in Chrome: {b}"))),
+        (Some(Err(Failure::Denied(w))), Err(e)) => Err(Failure::Denied(format!("{w}; {}", why_not(&e)))),
+        (Some(Err(f)), Err(_)) => Err(f),
+    }
+}
+
+/// Load a page in Chrome and read it like a fetched one.
+async fn from_chrome(url: &Url, mode: BrowserMode) -> Result<Page, Failure> {
+    let r = chrome::load(url.as_str(), mode).await.map_err(Failure::Other)?;
+    let final_url = Url::parse(&r.url).unwrap_or_else(|_| url.clone());
+    // Judged from what the page shows (`Rendered::challenge`): normal pages carry
+    // the bot checks' scripts and styles too, so `detect_block` would misfire.
+    if r.challenge {
+        return Err(Failure::Blocked(format!(
+            "the page still showed a bot check (\"{}\") after {} s",
+            r.title.trim(),
+            chrome::CHECK_TIMEOUT.as_secs()
+        )));
+    }
+    if r.status == 429 {
+        return Err(Failure::Blocked("the site is rate limiting requests (HTTP 429)".into()));
+    }
+    if r.status >= 400 {
+        let e = format!("HTTP {}", r.status);
+        return Err(if matches!(r.status, 401 | 403) { Failure::Denied(e) } else { Failure::Other(e) });
+    }
+    let via = match mode {
+        BrowserMode::Profile => "Chrome, with the user's logins",
+        _ => "Chrome",
+    };
+    let page = |title: String, text: String| Page {
+        url: final_url.to_string(),
+        title,
+        text,
+        needs_js: false,
+        image: None,
+        via,
+        note: None,
+    };
+    if !is_html(&r.content_type) {
+        return Ok(page(r.title, r.text));
+    }
+    let base = final_url.to_string();
+    let (title, md) = tokio::task::spawn_blocking(move || html_to_markdown(&r.html, &base))
+        .await
+        .map_err(|e| Failure::Other(format!("reading the page failed: {e}")))?;
+    Ok(page(title, md))
+}
+
+/// Fetch one URL over HTTP.
+async fn fetch_http(url: &Url) -> Result<Page, Failure> {
     let Raw {
         status,
         headers,
         url: final_url,
         body,
-    } = fetch_raw(&url).await?;
+    } = fetch_raw(url).await?;
     let ctype = header(&headers, "content-type");
     let mime = ctype.split(';').next().unwrap_or("").trim().to_string();
     let textual = is_textual(&mime) || (mime.is_empty() && !body.contains(&0));
@@ -183,15 +286,15 @@ pub async fn fetch(url: Url) -> Result<Arc<Page>, Failure> {
             .ok()
             .and_then(|s| s.canonical_reason())
             .unwrap_or("");
-        let mut e = format!("HTTP {status} {reason}").trim_end().to_string();
+        let e = format!("HTTP {status} {reason}").trim_end().to_string();
         if matches!(status, 401 | 403) {
-            e.push_str(" (the site refused the request: it may need a login, or turn away automated visitors)");
+            return Err(Failure::Denied(format!(
+                "{e} (the site refused the request: it may need a login, or turn away automated visitors)"
+            )));
         }
         return Err(Failure::Other(e));
     }
-    let page = Arc::new(to_page(final_url, &mime, body, text).await?);
-    remember(key, page.clone());
-    Ok(page)
+    to_page(final_url, &mime, body, text).await
 }
 
 /// A response as it came, after redirects.
@@ -394,6 +497,8 @@ async fn to_page(url: Url, mime: &str, body: Vec<u8>, text: String) -> Result<Pa
         text,
         needs_js: false,
         image: None,
+        via: "",
+        note: None,
     };
     let looks_html = mime.is_empty() && text.trim_start().starts_with('<');
     if is_html(mime) || looks_html {
@@ -744,10 +849,11 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
         return ToolOutput::err(format!("At most {MAX_URLS} URLs per call ({} given).", list.len()));
     }
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let browser = args.get("browser").and_then(Value::as_bool).unwrap_or(false);
     let budget = (PAGE_BUDGET / list.len()).max(2_000);
     let jobs = list.iter().map(|u| async move {
         match parse_url(u) {
-            Ok(url) => fetch(url).await,
+            Ok(url) => fetch(url, browser).await,
             Err(e) => Err(Failure::Other(e)),
         }
     });
@@ -791,6 +897,9 @@ pub fn render(page: &Page, offset: usize, budget: usize, saved: Option<&Path>) -
     if !page.title.is_empty() {
         s.push_str(&format!("Title: {}\n", page.title));
     }
+    if !page.via.is_empty() {
+        s.push_str(&format!("Loaded in: {}\n", page.via));
+    }
     s.push('\n');
     if start > 0 {
         s.push_str(&format!("[… continuing from character {start}]\n\n"));
@@ -810,8 +919,8 @@ pub fn render(page: &Page, offset: usize, budget: usize, saved: Option<&Path>) -
     } else if start >= total && total > 0 {
         s.push_str(&format!("\n\n[offset {offset} is past the end of the page ({total} characters).]"));
     }
-    if page.needs_js {
-        s.push_str("\n\n[This page shows little without JavaScript, which WebFetch doesn't run. Look for the same information elsewhere: an API, a raw file, other documentation.]");
+    if let Some(note) = &page.note {
+        s.push_str(&format!("\n\n[{note}]"));
     }
     s
 }
@@ -819,9 +928,9 @@ pub fn render(page: &Page, offset: usize, budget: usize, saved: Option<&Path>) -
 pub fn render_failure(url: &str, f: &Failure) -> String {
     match f {
         Failure::Blocked(why) => format!(
-            "URL: {url}\nBlocked: {why}. Getting past it needs a real browser, which WebFetch doesn't have. Find the information somewhere else (another site, the project's repository, an API) instead of retrying."
+            "URL: {url}\nBlocked: {why}. Find the information somewhere else (another site, the project's repository, an API) instead of retrying."
         ),
-        Failure::Other(e) => format!("URL: {url}\nError: {e}"),
+        Failure::Denied(e) | Failure::Other(e) => format!("URL: {url}\nError: {e}"),
     }
 }
 
@@ -1041,6 +1150,8 @@ mod tests {
             text: "x".repeat(50),
             needs_js: false,
             image: None,
+            via: "",
+            note: None,
         };
         let first = render(&page, 0, 20, Some(Path::new("/tmp/long.md")));
         assert!(first.starts_with("URL: https://e.com/long\nTitle: Long\n"));
@@ -1049,6 +1160,52 @@ mod tests {
         let last = render(&page, 40, 20, None);
         assert!(last.contains("continuing from character 40") && !last.contains("offset="), "{last}");
         assert!(render(&page, 99, 20, None).contains("past the end"));
+    }
+
+    fn page(text: &str, needs_js: bool, via: &'static str) -> Page {
+        Page {
+            url: "https://e.com/".into(),
+            title: "E".into(),
+            text: text.into(),
+            needs_js,
+            image: None,
+            via,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn chrome_answers_when_plain_requests_fail() {
+        let chrome = || Ok(page("from chrome", false, "Chrome"));
+        let blocked = |w: &str| Failure::Blocked(w.into());
+        // Blocked, refused, or JavaScript-only over HTTP: Chrome's page wins.
+        for first in [
+            Err(blocked("Cloudflare answered with a bot check")),
+            Err(Failure::Denied("HTTP 403 Forbidden".into())),
+            Ok(page("", true, "")),
+        ] {
+            assert_eq!(settle(Some(first), chrome()).unwrap().text, "from chrome");
+        }
+        // Blocked in both: both reasons.
+        let both = settle(Some(Err(blocked("Cloudflare answered with a bot check"))), Err(blocked("a CAPTCHA"))).unwrap_err();
+        assert_eq!(both, blocked("Cloudflare answered with a bot check; in Chrome it was blocked too: a CAPTCHA"));
+        // Chrome off or missing: say so.
+        let off = settle(Some(Err(blocked("DataDome"))), Err(Failure::Other("loading pages in Chrome is turned off in Settings".into()))).unwrap_err();
+        assert_eq!(off, blocked("DataDome; loading it in Chrome failed: loading pages in Chrome is turned off in Settings"));
+        // A JavaScript page Chrome couldn't load: the little there is, with a note.
+        let js = settle(Some(Ok(page("tiny", true, ""))), Err(Failure::Other("no Chrome or Chromium is installed".into()))).unwrap();
+        assert_eq!(js.text, "tiny");
+        assert!(js.note.as_deref().unwrap().contains("no Chrome or Chromium is installed"));
+        assert!(render(&js, 0, 100, None).contains("shows little without JavaScript"));
+        // Refused over HTTP, bot check in Chrome: blocked.
+        assert!(matches!(
+            settle(Some(Err(Failure::Denied("HTTP 403".into()))), Err(blocked("a CAPTCHA"))),
+            Err(Failure::Blocked(_))
+        ));
+        // Asked for Chrome directly: its answer as it is.
+        assert_eq!(settle(None, Err(Failure::Other("x".into()))).unwrap_err(), Failure::Other("x".into()));
+        // The model is told where a page came from.
+        assert!(render(&page("t", false, "Chrome, with the user's logins"), 0, 100, None).contains("Loaded in: Chrome, with the user's logins\n"));
     }
 
     #[test]

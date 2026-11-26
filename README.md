@@ -69,11 +69,19 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   ([wreq](https://github.com/0x676e67/wreq)), which gets past the passive checks that turn away
   ordinary HTTP clients. HTML is cut down to its main content (Mozilla Readability's method,
   via `dom_smoothie`) and returned as Markdown with shortened links; it also reads text, JSON,
-  PDFs (with `pdftotext`) and images. Pages behind an active bot check (Cloudflare's "Just a
-  moment…", CAPTCHAs, Reddit's JavaScript check) or rendered by JavaScript are reported as such,
-  so the model looks elsewhere. Long pages come in parts (`offset`), with the full text saved
-  for Read/Grep. `llama_code fetch <url>` prints what the model would get (`--raw`: the
-  response itself).
+  PDFs (with `pdftotext`) and images. Long pages come in parts (`offset`), with the full text
+  saved for Read/Grep.
+- Pages that turn plain requests away (Cloudflare's "Just a moment…", Reddit's JavaScript
+  check, a 401/403) or only show content with JavaScript are loaded in **Chrome** instead:
+  the installed Chrome or Chromium, run headless in the background over the DevTools
+  protocol, with the normal browser's user agent and client hints (headless Chrome names
+  itself), and stopped after 5 idle minutes. Settings → Web chooses the profile: **your
+  profile** (the default: cookies and site storage copied from your Chrome each time it
+  starts, so pages load logged in; never saved passwords), a **separate** fresh one, or
+  **off**. The model can also ask for Chrome directly (`browser: true`) for pages behind a
+  login. What is still blocked there (a CAPTCHA that wants a person) is reported, so the
+  model looks elsewhere. `llama_code fetch [--browser] <url>` prints what the model would get
+  (`--raw`: the plain response itself).
 - Project instructions are loaded from `AGENTS.md`, `CLAUDE.md` or `LLAMA.md`. The system
   prompt is built once per session, so editing them (or the date changing) doesn't make
   llama-server reprocess the conversation.
@@ -134,7 +142,8 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
 
 - Rust (stable), `git`, `cmake`, a C/C++ compiler (`ninja` optional), libclang (BoringSSL's
   bindings for WebFetch; Debian: `libclang1-19 libclang-common-19-dev` or `libclang-dev`)
-- `libssl-dev` (OpenSSL, which the webview's WebSocket code links); `poppler-utils` for PDFs
+- `libssl-dev` (OpenSSL, which the webview's WebSocket code links); `poppler-utils` for PDFs;
+  Google Chrome or Chromium for pages that need a browser (optional)
 - Linux WebView deps: `libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev`
 - For GPU: CUDA toolkit (`/usr/local/cuda/bin/nvcc` is found automatically) or Vulkan SDK
 

@@ -1,6 +1,7 @@
 //! Settings dialog (modal), laid out like the Claude desktop settings:
 //! search + section list on the left, rows of title / description / control on the right.
 
+use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 
 use super::actions;
@@ -9,18 +10,20 @@ use super::icons::Icon;
 use super::state::{AppState, ServerStatus, View, use_app, use_core};
 use crate::agent::permissions::PermissionMode;
 use crate::config::{
-    AUTO_CTX_MIN, KV_CACHE_TYPES, Sampling, model_key, recommended_sampling,
+    AUTO_CTX_MIN, BrowserMode, KV_CACHE_TYPES, Sampling, model_key, recommended_sampling,
     recommended_sampling_no_thinking,
 };
 use crate::llama::build::{self, short};
 use crate::models::download::find_mmproj;
 use crate::models::gguf;
+use crate::tools::chrome;
 
 pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("general", "General", "settings"),
     ("model", "Model", "box"),
     ("sampling", "Sampling", "list"),
     ("llama", "llama.cpp", "server"),
+    ("web", "Web", "globe"),
 ];
 
 pub fn open(app: AppState, section: &'static str) {
@@ -67,6 +70,7 @@ pub fn SettingsDialog() -> Element {
                         if searching || section == "model" { ModelSection { q: q.clone() } }
                         if searching || section == "sampling" { SamplingSection { q: q.clone() } }
                         if searching || section == "llama" { LlamaSection { q: q.clone() } }
+                        if searching || section == "web" { WebSection { q: q.clone() } }
                     }
                 }
             }
@@ -513,6 +517,68 @@ fn LlamaSection(q: String) -> Element {
         }
         if !logs.read().is_empty() && q.is_empty() {
             div { class: "log", pre { "{logs.read().join(\"\\n\")}" } }
+        }
+    }
+}
+
+#[component]
+fn WebSection(q: String) -> Element {
+    let app = use_app();
+    let mut config = app.config;
+    let cfg = config.read().clone();
+    let install = use_hook(chrome::find);
+    let (profiles, last) = install
+        .as_ref()
+        .map(|i| chrome::profiles(&i.user_data))
+        .unwrap_or_default();
+    let mut set_mode = move |m: BrowserMode| {
+        config.write().web_browser = m;
+        app.save_config();
+        // The next page starts Chrome the new way; the copy of the user's logins
+        // goes when they stop using it.
+        spawn_forever(async move {
+            if m == BrowserMode::Profile {
+                chrome::shutdown().await;
+            } else {
+                chrome::forget_profile_copy().await;
+            }
+        });
+    };
+    let chosen = cfg.chrome_profile.clone().or(last).unwrap_or_else(|| "Default".into());
+    rsx! {
+        Heading { title: "Web", q: q.clone() }
+        Row { title: "Load pages in Chrome",
+            desc: "When a page turns away plain requests or only works with JavaScript, WebFetch loads it in Chrome, hidden in the background. With your profile, pages load logged in, as in your own Chrome: its cookies and site storage are copied each time Chrome starts here (never saved passwords). A separate profile starts fresh, without your logins.",
+            q: q.clone(),
+            div { class: "segmented", id: "web-browser",
+                for (m, label) in [(BrowserMode::Profile, "Your profile"), (BrowserMode::Separate, "Separate"), (BrowserMode::Off, "Off")] {
+                    button { key: "{label}", class: if cfg.web_browser == m { "on" } else { "" },
+                        onclick: move |_| set_mode(m),
+                        "{label}"
+                    }
+                }
+            }
+        }
+        if install.is_none() {
+            Row { title: "No Chrome found",
+                desc: "Install Google Chrome or Chromium for pages that need a browser; until then they are reported as blocked.",
+                q: q.clone(),
+            }
+        } else if cfg.web_browser == BrowserMode::Profile && profiles.len() > 1 {
+            Row { title: "Chrome profile", desc: "Whose logins WebFetch uses.", q: q.clone(),
+                div { class: "segmented", id: "chrome-profile",
+                    for p in profiles {
+                        button { key: "{p.dir}", class: if chosen == p.dir { "on" } else { "" },
+                            onclick: move |_| {
+                                config.write().chrome_profile = Some(p.dir.clone());
+                                app.save_config();
+                                spawn_forever(chrome::shutdown());
+                            },
+                            "{p.name}"
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -96,6 +96,9 @@ pub enum Command {
         /// Print the response as it came (status, headers, body) instead.
         #[arg(long)]
         raw: bool,
+        /// Load the pages in Chrome right away.
+        #[arg(long)]
+        browser: bool,
     },
     /// Show what the app reads from a model file (effort levels, sampling defaults, vision).
     Info {
@@ -164,9 +167,14 @@ pub async fn main(cmd: Command) -> Result<()> {
             }
             Ok(())
         }
-        Command::Fetch { urls, offset, .. } => {
+        Command::Fetch {
+            urls,
+            offset,
+            browser,
+            ..
+        } => {
             let ctx = tools::ToolContext::new(std::env::current_dir()?);
-            let args = serde_json::json!({ "urls": urls, "offset": offset });
+            let args = serde_json::json!({ "urls": urls, "offset": offset, "browser": browser });
             let out = tools::execute("WebFetch", &args.to_string(), &ctx).await;
             println!("{}", out.content);
             if !out.images.is_empty() {
