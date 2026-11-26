@@ -8,7 +8,10 @@ use super::composer::effort_label;
 use super::icons::Icon;
 use super::state::{AppState, ServerStatus, View, use_app, use_core};
 use crate::agent::permissions::PermissionMode;
-use crate::config::{AUTO_CTX_MIN, KV_CACHE_TYPES, Sampling, model_key, recommended_sampling};
+use crate::config::{
+    AUTO_CTX_MIN, KV_CACHE_TYPES, Sampling, model_key, recommended_sampling,
+    recommended_sampling_no_thinking,
+};
 use crate::llama::build::{self, short};
 use crate::models::download::find_mmproj;
 use crate::models::gguf;
@@ -334,6 +337,7 @@ fn SamplingSection(q: String) -> Element {
     let default_effort = info.as_ref().and_then(|i| i.default_effort.clone());
     let current_effort = cfg.model_settings().effort;
     let recommended = recommended_sampling(&name);
+    let no_thinking = recommended_sampling_no_thinking(&name);
     let ph = |v: Option<String>| {
         v.map(|x| format!("model default ({x})"))
             .unwrap_or_else(|| "model default".into())
@@ -344,9 +348,25 @@ fn SamplingSection(q: String) -> Element {
         }
         app.save_config();
     };
-    let (mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7, mut s8, mut s9) =
-        (set, set, set, set, set, set, set, set, set);
-    let rec = recommended.clone();
+    let (mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7, mut s9) =
+        (set, set, set, set, set, set, set, set);
+    // A preset replaces the sampling values but keeps the output limit.
+    let use_preset = move |r: Sampling| {
+        move |_| {
+            let r = r.clone();
+            let mut set = set;
+            set(Box::new(move |s| {
+                let keep = s.max_tokens;
+                *s = r;
+                s.max_tokens = keep;
+            }))
+        }
+    };
+    let presets_desc = match (&recommended, &no_thinking) {
+        (Some(_), Some(_)) => "Recommended values come from the model's vendor: one set for thinking, one for when thinking is off.",
+        (Some(_), None) => "Recommended values come from the model's vendor.",
+        _ => "No recommended values are known for this model.",
+    };
     rsx! {
         Heading { title: "Sampling", q: q.clone() }
         if q.is_empty() {
@@ -404,10 +424,17 @@ fn SamplingSection(q: String) -> Element {
                 }
             }
         }
-        Row { title: "Presets", desc: if recommended.is_some() { "Recommended values come from the model's vendor." } else { "No recommended values are known for this model." }, q: q.clone(),
+        Row { title: "Presets", desc: presets_desc, q: q.clone(),
             div { class: "set-buttons",
-                if let Some(r) = rec {
-                    button { class: "btn", onclick: move |_| { let r = r.clone(); s8(Box::new(move |s| { let keep = s.max_tokens; *s = r; s.max_tokens = keep; })) }, "Use recommended" }
+                match (recommended, no_thinking) {
+                    (Some(r), Some(off)) => rsx! {
+                        button { class: "btn", onclick: use_preset(r), "Recommended (thinking)" }
+                        button { class: "btn", onclick: use_preset(off), "Recommended (thinking off)" }
+                    },
+                    (Some(r), None) => rsx! {
+                        button { class: "btn", onclick: use_preset(r), "Use recommended" }
+                    },
+                    _ => rsx! {},
                 }
                 button { class: "btn", onclick: move |_| s9(Box::new(|s| *s = Sampling::default())), "Reset to model defaults" }
             }

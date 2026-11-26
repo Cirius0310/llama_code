@@ -154,6 +154,13 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
     };
     if m.contains("inkling") || m.contains("gpt-oss") {
         Some(s(1.0, 1.0, 0, 0.0))
+    } else if qwen3_minor(&m) == Some(8) {
+        // Qwen3.8's model card, thinking mode (see `recommended_sampling_no_thinking`).
+        Some(Sampling {
+            presence_penalty: Some(0.0),
+            repeat_penalty: Some(1.0),
+            ..s(1.0, 0.95, 20, 0.0)
+        })
     } else if qwen3_minor(&m).is_some_and(|v| v >= 5) {
         // Qwen3.5 and later (3.6, 3.8, ...): thinking mode, precise coding tasks.
         Some(s(0.6, 0.95, 20, 0.0))
@@ -174,6 +181,21 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
     } else {
         None
     }
+}
+
+/// Vendor-recommended sampling with thinking switched off, for families that
+/// recommend a different set then. [`recommended_sampling`] is for thinking.
+pub fn recommended_sampling_no_thinking(model: &str) -> Option<Sampling> {
+    // Qwen3.8's model card, instruct (non-thinking) mode.
+    (qwen3_minor(&model.to_lowercase()) == Some(8)).then_some(Sampling {
+        temperature: Some(0.7),
+        top_p: Some(0.8),
+        top_k: Some(20),
+        min_p: Some(0.0),
+        presence_penalty: Some(1.5),
+        repeat_penalty: Some(1.0),
+        max_tokens: None,
+    })
 }
 
 /// The minor version in a Qwen3.x model name (`qwen3.8-27b` → 8, `qwen3_5` → 5).
@@ -385,10 +407,23 @@ mod tests {
 
     #[test]
     fn newer_qwen3_releases_get_the_coding_preset() {
-        for name in ["Qwen3.5-9B-Q8_0", "Qwen3.6-35B-A3B-Q8_0", "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp", "qwen3_5-4b"] {
+        for name in ["Qwen3.5-9B-Q8_0", "Qwen3.6-35B-A3B-Q8_0", "qwen3_5-4b"] {
             let s = recommended_sampling(name).unwrap();
             assert_eq!((s.temperature, s.top_p, s.top_k), (Some(0.6), Some(0.95), Some(20)), "{name}");
+            assert_eq!(recommended_sampling_no_thinking(name), None, "{name}");
         }
+        // Qwen3.8 recommends one set for thinking and one with thinking off.
+        let name = "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp";
+        let s = recommended_sampling(name).unwrap();
+        assert_eq!(
+            (s.temperature, s.top_p, s.top_k, s.min_p, s.presence_penalty, s.repeat_penalty),
+            (Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0), Some(1.0))
+        );
+        let s = recommended_sampling_no_thinking(name).unwrap();
+        assert_eq!(
+            (s.temperature, s.top_p, s.top_k, s.min_p, s.presence_penalty, s.repeat_penalty),
+            (Some(0.7), Some(0.8), Some(20), Some(0.0), Some(1.5), Some(1.0))
+        );
         // Older Qwen3 models keep their own presets.
         assert_eq!(recommended_sampling("Qwen3-8B-Q4_K_M").unwrap().temperature, Some(0.7));
         assert_eq!(recommended_sampling("Qwen3-Coder-30B").unwrap().repeat_penalty, Some(1.05));

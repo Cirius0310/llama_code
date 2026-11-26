@@ -126,12 +126,18 @@ fn test_model() -> Option<PathBuf> {
 /// Settings of the test model in the tests' configs: a 16k context (the
 /// compaction tests count on it), q8_0 KV cache, which leaves room for the vision
 /// projector on the GPU (~15 of 16 GB; on the CPU each image takes ~13 s),
-/// recommended sampling, and low reasoning effort by default (the template's
-/// default thinks at length before every reply).
+/// low reasoning effort by default (the template's default thinks at length
+/// before every reply), and Qwen3.8's recommended sampling for thinking, or for
+/// thinking off.
 fn model_section(model: &Path, effort: &str) -> String {
     let key = model.file_stem().unwrap().to_string_lossy();
+    let sampling = if effort == "off" {
+        "temperature = 0.7\ntop_p = 0.8\ntop_k = 20\nmin_p = 0.0\npresence_penalty = 1.5\nrepeat_penalty = 1.0\n"
+    } else {
+        "temperature = 1.0\ntop_p = 0.95\ntop_k = 20\nmin_p = 0.0\npresence_penalty = 0.0\nrepeat_penalty = 1.0\n"
+    };
     format!(
-        "\n[models.{key:?}]\nctx_size = 16384\nkv_cache = \"q8_0\"\nvision = true\nmmproj_on_cpu = false\nmtp = true\neffort = {effort:?}\n\n[models.{key:?}.sampling]\ntemperature = 0.6\ntop_p = 0.95\ntop_k = 20\nmin_p = 0.0\n"
+        "\n[models.{key:?}]\nctx_size = 16384\nkv_cache = \"q8_0\"\nvision = true\nmmproj_on_cpu = false\nmtp = true\neffort = {effort:?}\n\n[models.{key:?}.sampling]\n{sampling}"
     )
 }
 
@@ -1774,6 +1780,25 @@ fn settings_dialog_sampling_and_effort_menu() {
     let m = h.model_cfg().expect("model settings saved");
     assert_eq!(m["sampling"]["temperature"].as_float(), Some(0.7));
     assert_eq!(m["sampling"]["top_k"].as_integer(), Some(40));
+
+    // Qwen3.8 has recommended values for thinking and for thinking off.
+    h.set_field("s-max_tokens", "4096");
+    h.click_text(".set-buttons .btn", "Recommended (thinking off)");
+    h.wait_js("thinking-off preset", "document.querySelector('#s-presence_penalty').value === '1.5'", 5);
+    let m = h.model_cfg().unwrap();
+    let sampling = |m: &toml::Value| {
+        ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"]
+            .map(|k| m["sampling"].get(k).map(|v| v.as_float().unwrap_or_else(|| v.as_integer().unwrap() as f64)))
+    };
+    assert_eq!(sampling(&m), [0.7, 0.8, 20.0, 0.0, 1.5, 1.0].map(Some));
+    assert_eq!(m["sampling"]["max_tokens"].as_integer(), Some(4096), "a preset keeps the output limit");
+    // The buttons wrap inside the dialog instead of widening it.
+    h.js("document.querySelector('.set-buttons').scrollIntoView({block: 'center'}); return true;");
+    assert!(h.js_bool("(() => { const b = document.querySelector('.settings-content'); return b.scrollWidth <= b.clientWidth; })()"));
+    h.screenshot("presets");
+    h.click_text(".set-buttons .btn", "Recommended (thinking)");
+    h.wait_js("thinking preset", "document.querySelector('#s-temperature').value === '1'", 5);
+    assert_eq!(sampling(&h.model_cfg().unwrap()), [1.0, 0.95, 20.0, 0.0, 0.0, 1.0].map(Some));
 
     // Search filters rows across sections.
     h.click(".settings-search input");
