@@ -12,7 +12,7 @@ const VERSION = chrome.runtime.getManifest().version;
 // The version of this code. Chrome can go on running an older copy of the code
 // after the extension's files were updated (it reads the new manifest when it
 // starts, but keeps the code it had): the app checks this and has it reload.
-const CODE = '1.5.2';
+const CODE = '1.5.3';
 
 let port = null;
 
@@ -103,6 +103,9 @@ let creating = 0;
 
 async function adopt() {
   adoptUntil = Date.now() + 6000;
+  // What happened before this was Chrome starting up (its first window being
+  // created and focused, often before the app's message arrives), not the user.
+  used = false;
   for (const w of (await within(2000, chrome.windows.getAll())) || []) {
     if (!ours.has(w.id)) startup.add(w.id);
   }
