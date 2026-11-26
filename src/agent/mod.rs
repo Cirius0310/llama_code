@@ -113,12 +113,18 @@ pub fn model_run_settings(
         .map(|i| i.effort_levels)
         .unwrap_or_default();
     let effort = ms.effort.filter(|e| levels.contains(e));
-    // Summaries don't need deep reasoning.
-    let summary = levels
-        .iter()
-        .find(|l| l.as_str() == "low" || l.as_str() == "off")
-        .cloned();
-    (ms.sampling, effort, summary)
+    (ms.sampling, effort, summary_effort(&levels))
+}
+
+/// Effort for compaction summaries: medium where the template has it. A summary
+/// is permanent (whatever it gets wrong stays wrong), so it is worth some
+/// thinking, but not the long deliberation of the highest levels. Templates
+/// without a medium level get low; on/off templates get off.
+fn summary_effort(levels: &[String]) -> Option<String> {
+    ["medium", "low", "off"]
+        .into_iter()
+        .find(|l| levels.iter().any(|x| x == l))
+        .map(String::from)
 }
 
 pub use crate::tools::fs::image_data_url;
@@ -927,6 +933,15 @@ mod tests {
         assert_eq!(res.messages.last().unwrap().content.as_deref(), Some("Done."));
         let summary_req = reqs.iter().find(|r| is_summary_request(r)).unwrap();
         assert!(summary_req["max_tokens"].as_u64().is_some_and(|t| t <= 8_192));
+    }
+
+    #[test]
+    fn summaries_think_at_medium_effort_where_possible() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(summary_effort(&l(&["xhigh", "medium", "low"])).as_deref(), Some("medium"));
+        assert_eq!(summary_effort(&l(&["none", "low", "high"])).as_deref(), Some("low"));
+        assert_eq!(summary_effort(&l(&["on", "off"])).as_deref(), Some("off"));
+        assert_eq!(summary_effort(&[]), None);
     }
 
     #[test]
