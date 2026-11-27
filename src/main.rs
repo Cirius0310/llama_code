@@ -4,6 +4,7 @@ mod config;
 mod install;
 mod llama;
 mod models;
+mod scratch;
 mod session;
 mod single;
 mod tools;

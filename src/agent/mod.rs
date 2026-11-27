@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use crate::llama::client::{self, ChatMessage, ChatRequest, StreamEvent, Usage};
 use crate::tools::{self, Todo, ToolContext, ToolOutput};
 use compact::{Compaction, View, clear_target, compact_at, tokens_at};
-use permissions::{Decision, PermissionMode, decide, rule_keys};
+use permissions::{Decision, PermissionMode, decide_call, rule_keys};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PermissionReply {
@@ -326,7 +326,8 @@ pub async fn compact_messages(
 }
 
 /// Build the system prompt with environment info and project instructions.
-pub fn system_prompt(project: &Path, model_name: &str) -> String {
+/// `scratch`: the session's scratchpad (`crate::scratch`), if it has one.
+pub fn system_prompt(project: &Path, model_name: &str, scratch: Option<&Path>) -> String {
     let is_git = project.join(".git").exists();
     let mut s = format!(
         "You are Llama Code, an interactive coding agent running locally (model: {model_name}). \
@@ -358,6 +359,14 @@ This app displays images inside the conversation, so you CAN show the user image
         std::env::consts::OS,
         chrono::Local::now().format("%Y-%m-%d"),
     );
+    if let Some(dir) = scratch {
+        s.push_str(&format!(
+            "- Scratchpad directory: {}\n\n\
+# Temporary files\n\
+Put temporary files in the scratchpad directory, not in the project and not in /tmp: scripts you write to try something out, intermediate results, logs, test output, screenshots. It belongs to this session only, and Write and Edit never ask the user for permission there. It is deleted with the session, so anything the user should keep belongs in the project. When you mention a file in the scratchpad to the user, write its full absolute path.\n",
+            dir.display()
+        ));
+    }
     for name in ["AGENTS.md", "CLAUDE.md", "LLAMA.md"] {
         if let Ok(text) = std::fs::read_to_string(project.join(name)) {
             let text: String = text.chars().take(20_000).collect();
@@ -673,7 +682,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             let name = call.function.name.as_str();
             let args = tools::parse_args(&call.function.arguments).unwrap_or(Value::Null);
             let mode = *run.mode.lock().unwrap();
-            let decision = decide(mode, name, &args, &run.always_allow);
+            let decision = decide_call(mode, name, &args, &run.always_allow, &run.ctx);
 
             // Questions and plans wait for the user without a permission prompt.
             let answered = match name {

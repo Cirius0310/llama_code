@@ -388,6 +388,12 @@ async fn run_headless(
     let handle = ServerHandle::default();
     let mut ctx = ToolContext::new(project.clone());
     ctx.owner = "cli".into();
+    // No saved session to delete it with: a temporary folder, left for the user
+    // to look at (the system clears it).
+    let scratch = std::env::temp_dir().join(format!("llama_code-scratch-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&scratch).context("scratchpad directory")?;
+    eprintln!("[scratchpad: {}]", scratch.display());
+    ctx.scratch = Some(scratch.clone());
     let cancel = ctx.cancel.clone();
     // First Ctrl+C stops the agent (it finishes cleanly); a second one quits at once
     // (listening for the signal replaces the default handler for good).
@@ -405,7 +411,7 @@ async fn run_headless(
         .await?;
     // Built once: a prompt that changes between turns makes llama-server reprocess
     // the whole conversation.
-    let system_prompt = agent::system_prompt(&project, &model_alias(&spec.model));
+    let system_prompt = agent::system_prompt(&project, &model_alias(&spec.model), Some(&scratch));
     let mode = PermissionMode::from_key(mode);
     if !images.is_empty() && !info.vision {
         bail!("this model has no vision projector loaded (download an mmproj file next to it)");

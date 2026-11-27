@@ -3050,7 +3050,9 @@ fn message_actions_copy_edit_rewind() {
     h.click(".user-row .msg-btn[aria-label='Rewind to here']");
     h.wait_js("rewound", "!document.querySelector('.user-bubble') && !document.querySelector('.md')", 5);
     // Nothing is left, so the session is no longer kept.
-    let saved = std::fs::read_dir(&h.sessions).map(|d| d.count()).unwrap_or(0);
+    let saved = std::fs::read_dir(&h.sessions)
+        .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count())
+        .unwrap_or(0);
     assert_eq!(saved, 0, "emptied session removed from disk");
 }
 
@@ -4809,6 +4811,129 @@ fn model_asks_questions_with_choices() {
     assert!(tool_msg(&reqs[3], "call_port").contains("dismissed the questions"));
     sleep(Duration::from_millis(400));
     h.screenshot("done");
+}
+
+/// Each session has a scratchpad for the model's temporary files: the system
+/// prompt names it, Write there runs without a permission prompt in ask mode (a
+/// path that climbs out with `..` still asks), and deleting the session deletes
+/// it. At start, scratchpads whose session is gone are removed.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn scratchpad_for_temporary_files() {
+    use serde_json::json;
+    /// The scratchpad the system prompt names.
+    fn scratch_of(req: &Value) -> Option<String> {
+        let system = req["messages"][0]["content"].as_str()?;
+        let line = system.lines().find_map(|l| l.strip_prefix("- Scratchpad directory: "))?;
+        Some(line.trim().to_string())
+    }
+    let (port, seen) = serve_chat(|req, idx| {
+        if req.get("tools").is_none() {
+            return title_for(req, &[("parser", "Parser check"), ("Earlier question", "Earlier work")]);
+        }
+        let scratch = scratch_of(req).unwrap_or_default();
+        match idx {
+            0 => sse_call(
+                "call_probe",
+                "Write",
+                &json!({"file_path": format!("{scratch}/probe.py"), "content": "print('parsed')\n"}),
+            ),
+            1 => sse_call(
+                "call_escape",
+                "Write",
+                &json!({"file_path": format!("{scratch}/../escape.txt"), "content": "out\n"}),
+            ),
+            _ => sse_reply(&format!("The parser works; the check is in {scratch}/probe.py.")),
+        }
+    });
+    let Some(mut h) = Harness::start(
+        "scratchpad",
+        Opts { with_model: true, env: chat_env(port), ..Default::default() },
+    ) else {
+        return;
+    };
+    // One scratchpad of a session that is gone, one of a session that is kept.
+    let root = h.sessions.join("scratch");
+    std::fs::create_dir_all(root.join("gone-session")).unwrap();
+    std::fs::write(root.join("gone-session/old.txt"), "old").unwrap();
+    std::fs::create_dir_all(root.join("earlier")).unwrap();
+    std::fs::write(root.join("earlier/notes.txt"), "kept").unwrap();
+    h.open_saved_session(
+        "earlier",
+        "Earlier work",
+        json!([{"role": "user", "content": "Earlier question"}, {"role": "assistant", "content": "Earlier answer."}]),
+    );
+    h.wait_js("UI up after restart", "!!document.querySelector('.transcript')", 10);
+    let t = Instant::now();
+    while root.join("gone-session").exists() && t.elapsed() < Duration::from_secs(5) {
+        sleep(Duration::from_millis(40));
+    }
+    assert!(!root.join("gone-session").exists(), "orphaned scratchpad removed at start");
+    assert!(root.join("earlier/notes.txt").exists(), "a saved session's scratchpad stays");
+
+    h.click_text(".side-item", "New");
+    h.wait_js("new session", "!document.querySelector('.user-bubble')", 10);
+    h.send_prompt("Check that the parser handles empty input.");
+    // The write into the scratchpad runs without asking; the one that climbs out asks.
+    h.wait_js(
+        "permission card for the escaping write",
+        "document.querySelector('.perm-card')?.textContent.includes('escape.txt')",
+        15,
+    );
+    let reqs: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r.get("tools").is_some()).cloned().collect();
+    let scratch = PathBuf::from(scratch_of(&reqs[0]).expect("the system prompt names the scratchpad"));
+    assert_eq!(scratch.parent(), Some(root.as_path()), "{}", scratch.display());
+    let id = scratch.file_name().unwrap().to_string_lossy().to_string();
+    let system = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("# Temporary files") && system.contains("not in the project and not in /tmp"));
+    assert_eq!(
+        std::fs::read_to_string(scratch.join("probe.py")).ok().as_deref(),
+        Some("print('parsed')\n"),
+        "written without a permission prompt"
+    );
+    assert!(!h.sessions.join("scratch/escape.txt").exists());
+    sleep(Duration::from_millis(400));
+    h.screenshot("escape-asks");
+    h.click_text(".perm-actions .btn", "Deny");
+    h.wait_js(
+        "final reply",
+        "document.querySelector('.transcript')?.textContent.includes('The parser works')",
+        15,
+    );
+    h.wait_idle(10);
+    assert!(!h.sessions.join("scratch/escape.txt").exists(), "denied write didn't happen");
+    // Every request of the session sends the same system prompt (llama-server's cache).
+    let reqs: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r.get("tools").is_some()).cloned().collect();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs.iter().all(|r| r["messages"][0] == reqs[0]["messages"][0]));
+    h.screenshot("done");
+
+    // Deleting the session deletes its scratchpad, and only its own.
+    let t = Instant::now();
+    while !h.sessions.join(format!("{id}.json")).exists() && t.elapsed() < Duration::from_secs(5) {
+        sleep(Duration::from_millis(40));
+    }
+    h.move_to(h.point(".side-session", Some("Parser check"), 0.5, 0.5));
+    sleep(Duration::from_millis(200));
+    let p = h.js(
+        "const row = [...document.querySelectorAll('.side-session')].find(r => r.textContent.includes('Parser check'));
+         const r = row.querySelector('.dots-btn').getBoundingClientRect();
+         return [r.left + r.width / 2, r.top + r.height / 2];",
+    );
+    let (x, y, _, _) = h.geometry();
+    h.click_at((x + p[0].as_f64().unwrap() as i32, y + p[1].as_f64().unwrap() as i32));
+    h.wait_js("session menu", "!!document.querySelector('.menu.float')", 5);
+    h.key("d");
+    h.wait_js("delete confirmation", "!!document.querySelector('.confirm-modal')", 3);
+    h.click_text(".confirm-modal .btn", "Delete");
+    h.wait_js(
+        "deleted",
+        "![...document.querySelectorAll('.side-session-title')].some(e => e.textContent.includes('Parser check'))",
+        5,
+    );
+    assert!(!h.sessions.join(format!("{id}.json")).exists());
+    assert!(!scratch.exists(), "the session's scratchpad is deleted with it");
+    assert!(root.join("earlier/notes.txt").exists(), "other sessions' scratchpads stay");
 }
 
 /// Plan mode: the model is told it's on, explores (a command asks like in ask

@@ -90,6 +90,11 @@ with an NVIDIA GPU.
   whose `kind` picks its motion in `style.css`: work, think, build; `.shimmer` sweeps the status
   text beside it; keep the dots' sizes whole pixels, WebKit cuts off composited layers at
   fractional ones).
+- `src/scratch.rs`: the scratchpad, a folder per session (`<sessions>/scratch/<id>`) for the
+  model's temporary files. The system prompt names it; Write/Edit inside it run without asking
+  in every mode (`permissions::decide_call`; `contains` refuses `..` and resolves symlinks);
+  created at run start, deleted with the session (not on a rewind to empty), scratchpads of
+  missing sessions pruned at launch; `llama_code run` uses a temp folder instead.
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
   `src/cli.rs` (`llama_code run|serve|build|download|install|...`; `serve` runs llama-server
   with the app's arguments, `server::command`).

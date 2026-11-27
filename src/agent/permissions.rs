@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tools::{is_edit, is_read_only, web};
+use crate::tools::{ToolContext, is_edit, is_read_only, web};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +86,33 @@ pub fn rule_keys(tool: &str, args: &Value) -> Vec<String> {
         }
     }
     keys
+}
+
+/// [`decide`] for a call in `ctx`: Write and Edit inside the session's
+/// scratchpad run without asking in every mode (plan mode included: nothing in
+/// the project changes).
+pub fn decide_call(
+    mode: PermissionMode,
+    tool: &str,
+    args: &Value,
+    always: &HashSet<String>,
+    ctx: &ToolContext,
+) -> Decision {
+    if is_edit(tool) && writes_scratch(args, ctx) {
+        return Decision::Allow;
+    }
+    decide(mode, tool, args, always)
+}
+
+/// The call's `file_path` is inside the scratchpad.
+fn writes_scratch(args: &Value, ctx: &ToolContext) -> bool {
+    let (Some(dir), Some(path)) = (
+        ctx.scratch.as_deref(),
+        args.get("file_path").and_then(|p| p.as_str()),
+    ) else {
+        return false;
+    };
+    crate::scratch::contains(dir, &ctx.resolve(path))
 }
 
 pub fn decide(
@@ -207,6 +234,36 @@ mod tests {
         always.insert("WebSearch".to_string());
         assert_eq!(decide(PermissionMode::Ask, "WebSearch", &json!({"query": "other"}), &always), Decision::Allow);
         assert_eq!(decide(PermissionMode::Plan, "WebSearch", &q, &always), Decision::Allow);
+    }
+
+    #[test]
+    fn scratchpad_writes_never_ask() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let mut ctx = ToolContext::new(project.clone());
+        let none = HashSet::new();
+        let inside = json!({"file_path": scratch.join("probe.py").to_str().unwrap(), "content": ""});
+        let outside = json!({"file_path": "out.txt", "content": ""});
+        let escape = json!({"file_path": format!("{}/../project/out.txt", scratch.display()), "content": ""});
+        // Without a scratchpad, nothing changes.
+        assert_eq!(decide_call(PermissionMode::Ask, "Write", &inside, &none, &ctx), Decision::Ask);
+        ctx.scratch = Some(scratch.clone());
+        for mode in PermissionMode::ALL {
+            assert_eq!(decide_call(mode, "Write", &inside, &none, &ctx), Decision::Allow, "{mode:?}");
+            assert_eq!(decide_call(mode, "Edit", &inside, &none, &ctx), Decision::Allow, "{mode:?}");
+        }
+        assert_eq!(decide_call(PermissionMode::Ask, "Write", &outside, &none, &ctx), Decision::Ask);
+        assert_eq!(decide_call(PermissionMode::Ask, "Write", &escape, &none, &ctx), Decision::Ask);
+        assert!(matches!(
+            decide_call(PermissionMode::Plan, "Write", &outside, &none, &ctx),
+            Decision::Deny(_)
+        ));
+        // Only file edits: commands that mention the folder still ask.
+        let cmd = json!({"command": format!("touch {}/x", scratch.display()), "file_path": scratch.join("x").to_str().unwrap()});
+        assert_eq!(decide_call(PermissionMode::Ask, "Bash", &cmd, &none, &ctx), Decision::Ask);
     }
 
     #[test]

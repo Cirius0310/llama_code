@@ -92,6 +92,9 @@ pub struct ToolContext {
     pub cwd: Arc<Mutex<PathBuf>>,
     pub todos: Arc<Mutex<Vec<Todo>>>,
     pub cancel: CancellationToken,
+    /// The session's scratchpad (`crate::scratch`): Write and Edit there run
+    /// without asking. `None` where there is none (Terminal tabs, tests).
+    pub scratch: Option<PathBuf>,
 }
 
 impl ToolContext {
@@ -102,6 +105,7 @@ impl ToolContext {
             owner: String::new(),
             todos: Arc::new(Mutex::new(Vec::new())),
             cancel: CancellationToken::new(),
+            scratch: None,
         }
     }
 

@@ -368,6 +368,7 @@ fn start_run(live: Live, core: Arc<Core>) {
         let session_id = snapshot.id.clone();
         let mut ctx = core.tool_context(&snapshot.id, &snapshot.project);
         ctx.cancel = cancel.clone();
+        crate::scratch::ensure(&snapshot.id);
         let cfg2 = cfg.clone();
         let settings = tokio::task::spawn_blocking(move || agent::model_run_settings(&cfg2))
             .await
@@ -905,6 +906,7 @@ pub fn delete_session(app: AppState, id: &str) {
         return;
     }
     let _ = Session::delete(id);
+    crate::scratch::remove(id);
     if app.parked.peek().as_ref().is_some_and(|p| p.session.id == id) {
         app.parked.set(None);
     }

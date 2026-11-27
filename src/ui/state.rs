@@ -49,7 +49,8 @@ impl Core {
         {
             return p.text.clone();
         }
-        let text = crate::agent::system_prompt(project, model);
+        let scratch = crate::scratch::dir(session_id);
+        let text = crate::agent::system_prompt(project, model, Some(&scratch));
         map.insert(
             session_id.to_string(),
             SessionPrompt { model: model.to_string(), project: project.to_path_buf(), text: text.clone() },
@@ -64,6 +65,7 @@ impl Core {
             .or_insert_with(|| {
                 let mut c = ToolContext::new(project.to_path_buf());
                 c.owner = session_id.to_string();
+                c.scratch = Some(crate::scratch::dir(session_id));
                 c
             });
         // Fresh cancel token per run; cwd/todos are shared.

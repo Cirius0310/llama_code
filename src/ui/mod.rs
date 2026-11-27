@@ -51,6 +51,8 @@ pub fn launch(listener: Option<std::os::unix::net::UnixListener>) {
     glib::set_prgname(Some(crate::install::APP_ID));
     let native_wayland = frameclock::choose_backend();
     *INSTANCE_LISTENER.lock().unwrap() = listener;
+    // No run has started yet, so no scratchpad is in use.
+    std::thread::spawn(crate::scratch::prune);
     let saved = Config::load().window;
     let (w, h) = saved.map_or((1400.0, 900.0), |s| (s.width, s.height));
     let mut window = WindowBuilder::new()
