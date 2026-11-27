@@ -27,6 +27,8 @@ const DESCRIBED_COMMAND_CHARS: usize = 90;
 const DESCRIPTION_CHARS: usize = 100;
 /// Files restored after compacting, at most.
 const MAX_RESTORED: usize = 3;
+/// Longest approved plan kept whole.
+const PLAN_CHARS: usize = 6000;
 
 fn shorten(text: &str, max: usize) -> String {
     let n = text.chars().count();
@@ -218,6 +220,24 @@ pub fn build(
             out.push('\n');
         }
         out.push('\n');
+    }
+
+    // The plan the user approved last is what the work since then carries out.
+    let plan = calls(messages)
+        .into_iter()
+        .rev()
+        .filter(|(_, name, _)| *name == crate::tools::plan::NAME)
+        .find(|(id, _, _)| {
+            matches!(
+                results.get(*id).and_then(|r| r.display.as_ref()),
+                Some(crate::tools::Display::Plan { mode: Some(_), .. })
+            )
+        })
+        .and_then(|(_, _, args)| crate::tools::plan::parse(&args).ok());
+    if let Some(p) = plan {
+        out.push_str("### The plan the user approved (carry it out; the work since then may have done parts of it)\n");
+        out.push_str(&shorten(&p, PLAN_CHARS));
+        out.push_str("\n\n");
     }
 
     let files = changed_files(messages, results);
@@ -655,6 +675,28 @@ mod tests {
         let out = build(&msgs, &HashMap::new(), &[], &[], 10_000, false);
         assert!(!out.contains("Your reply: The toggle"), "{out}");
         assert!(!out.contains("The toggle needs a closer look"), "its text was discarded: {out}");
+    }
+
+    #[test]
+    fn approved_plan_is_kept() {
+        use crate::agent::permissions::PermissionMode;
+        use crate::tools::plan;
+        let present = |id: &str, text: &str| call(id, plan::NAME, serde_json::json!({ "plan": text }));
+        let msgs = vec![
+            ChatMessage::user("Add a cache"),
+            present("p1", "## First plan\n1. Cache everything"),
+            ChatMessage::tool("p1", "kept planning"),
+            present("p2", "## Second plan\n1. Cache the index"),
+            ChatMessage::tool("p2", "approved"),
+        ];
+        let mut r = HashMap::new();
+        r.insert("p1".into(), plan::kept_planning(Some("Only the index".into())));
+        let out = build(&msgs, &r, &[], &[], 10_000, false);
+        assert!(!out.contains("The plan the user approved"), "no plan approved yet: {out}");
+        r.insert("p2".into(), plan::approved(PermissionMode::AcceptEdits));
+        let out = build(&msgs, &r, &[], &[], 10_000, false);
+        assert!(out.contains("### The plan the user approved"), "{out}");
+        assert!(out.contains("## Second plan\n1. Cache the index") && !out.contains("First plan"), "{out}");
     }
 
     #[test]

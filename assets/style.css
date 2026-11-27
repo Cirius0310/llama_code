@@ -391,6 +391,19 @@ a.link { color: var(--clay); cursor: pointer; }
 .ask-pair-q { color: var(--muted); }
 .ask-pair-a { color: var(--text); }
 .ask-pair-a::before { content: '  →  '; white-space: pre; color: var(--faint); }
+/* Plans (ExitPlanMode): the plan in the transcript, the approval card above the composer. */
+.plan-row { display: flex; flex-direction: column; gap: 6px; }
+.plan-box { border: 1px solid var(--line-2); border-radius: 12px; overflow: hidden; }
+.plan-head { width: 100%; display: flex; align-items: center; gap: 9px; padding: 9px 14px; text-align: left; color: var(--text-2); font-size: 14px; }
+.plan-head:hover { background: var(--hover); }
+.plan-head > .icon:first-child { display: inline-flex; color: var(--clay); }
+.plan-box.open .plan-head { border-bottom: 1px solid var(--line); }
+.plan-title { color: var(--text); font-weight: 500; }
+.plan-status { flex: 1; display: inline-flex; align-items: center; justify-content: flex-end; gap: 7px; color: var(--muted); font-size: 13px; }
+.plan-status.ok .icon { display: inline-flex; color: var(--green); }
+.plan-chevron { display: inline-flex; color: var(--faint); transform: rotate(-90deg); transition: transform .12s; }
+.plan-chevron.open { transform: none; }
+.plan-body { padding: 12px 18px 14px; font-size: 15px; line-height: 1.65; }
 /* A session that can't run while another session's run is active. */
 .elsewhere { display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 14px; background: var(--raised); border: 1px solid var(--line-2); border-radius: 10px; color: var(--text-2); font-size: 13.5px; }
 .elsewhere-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

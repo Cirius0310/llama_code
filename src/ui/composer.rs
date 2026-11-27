@@ -39,7 +39,7 @@ fn mode_hint(m: PermissionMode) -> &'static str {
     match m {
         PermissionMode::Ask => "Ask before edits and commands",
         PermissionMode::AcceptEdits => "Edit files without asking",
-        PermissionMode::Plan => "Read-only exploration",
+        PermissionMode::Plan => "Explore, then propose a plan to approve",
         PermissionMode::Bypass => "Run everything without asking",
     }
 }
@@ -491,12 +491,7 @@ fn ModeMenu() -> Element {
                     let core = core.clone();
                     rsx! {
                         MenuItem { key: "{m.key()}", label: "{mode_short(m)}", hint: mode_hint(m), checked: m == mode,
-                            onclick: move |_| {
-                                let mut config = app.config;
-                                *core.mode.lock().unwrap() = m;
-                                config.write().permission_mode = m;
-                                app.save_config();
-                            }
+                            onclick: move |_| actions::set_mode(app, &core, m)
                         }
                     }
                 }

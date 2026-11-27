@@ -144,11 +144,7 @@ fn GeneralSection(q: String) -> Element {
                         let core = core.clone();
                         rsx! {
                             button { key: "{m.key()}", class: if m == cfg.permission_mode { "on" } else { "" },
-                                onclick: move |_| {
-                                    *core.mode.lock().unwrap() = m;
-                                    config.write().permission_mode = m;
-                                    app.save_config();
-                                },
+                                onclick: move |_| super::actions::set_mode(app, &core, m),
                                 "{m.label().split_whitespace().next().unwrap_or(\"\")}"
                             }
                         }

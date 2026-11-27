@@ -4701,6 +4701,151 @@ fn model_asks_questions_with_choices() {
     h.screenshot("done");
 }
 
+/// Plan mode: the model is told it's on, explores (an edit is refused), then
+/// presents a plan (ExitPlanMode). The plan shows in the transcript and a card
+/// above the composer asks whether to proceed. "Keep planning" with feedback
+/// sends it back; approving a revised plan with "accept edits" switches the mode,
+/// and the model carries the plan out without a permission prompt for the edit.
+/// Turning plan mode on and off by hand later tells the model too.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn plan_mode_plan_is_approved_then_carried_out() {
+    use serde_json::json;
+    let (port, seen) = serve_chat(|req, idx| {
+        if req.get("tools").is_none() {
+            return title_for(req, &[("greeting file", "Greeting file")]);
+        }
+        match idx {
+            0 => sse_call("call_w1", "Write", &json!({"file_path": "hello.txt", "content": "Hello!"})),
+            1 => sse_call(
+                "call_p1",
+                "ExitPlanMode",
+                &json!({"plan": "## Plan\n\n1. Create `hello.txt` with a greeting.\n2. Read it back to check it."}),
+            ),
+            2 => sse_call(
+                "call_p2",
+                "ExitPlanMode",
+                &json!({"plan": "## Plan\n\n1. Create `hello.txt` with a greeting in English and Portuguese.\n2. Read it back to check it."}),
+            ),
+            3 => sse_call("call_w2", "Write", &json!({"file_path": "hello.txt", "content": "Hello! Olá!"})),
+            4 => sse_reply("Done: hello.txt greets in both languages."),
+            5 => sse_reply("Nothing else to plan."),
+            _ => sse_reply("You're welcome."),
+        }
+    });
+    let Some(h) = Harness::start(
+        "plan-approval",
+        Opts { mode: "plan", with_model: true, env: chat_env(port), ..Default::default() },
+    ) else {
+        return;
+    };
+    assert!(h.js_bool("document.querySelector('.meta-btn.mode-plan')?.textContent === 'Plan'"));
+    h.send_prompt("Write a greeting file.");
+    h.wait_js("plan card", "!!document.querySelector('.plan-card')", 15);
+    assert!(h.js_bool("!document.querySelector('.perm-card')"), "no permission prompt");
+    // Told plan mode is on, right after the message.
+    assert!(h.js_bool(
+        "document.querySelector('.transcript .app-note')?.textContent.includes('Plan mode on: the model will propose a plan before changing anything')"
+    ));
+    // The plan, in the transcript, waiting.
+    assert!(h.js_bool(
+        "document.querySelector('.plan-row .plan-status')?.textContent === 'Waiting for your approval'"
+    ));
+    assert!(h.js_bool(
+        "(() => { const b = document.querySelector('.plan-row .plan-body'); return !!b && b.querySelector('h2')?.textContent === 'Plan' && b.textContent.includes('Create hello.txt with a greeting.'); })()"
+    ));
+    let labels = h.js("return [...document.querySelectorAll('.plan-card .ask-option .ask-label')].map(e => e.textContent);");
+    assert_eq!(labels, json!(["Yes, and accept edits", "Yes, and manually approve edits"]));
+    assert_eq!(
+        h.js("return document.querySelector('.plan-card .ask-q').textContent;"),
+        json!("Would you like to proceed?")
+    );
+    assert!(h.js_bool("document.getElementById('plan-feedback')?.placeholder === 'No, keep planning: tell the model what to change'"));
+    h.wait_js("card focused", "document.activeElement?.classList.contains('plan-card')", 5);
+    h.screenshot("plan");
+
+    // Keep planning, with feedback.
+    h.click("#plan-feedback");
+    h.type_text("Add Portuguese too.");
+    h.wait_js("feedback picked", "!!document.querySelector('.plan-card .ask-option.other.picked')", 5);
+    h.key("Return");
+    h.wait_js(
+        "revised plan",
+        "document.querySelectorAll('.plan-row').length === 2 && !!document.querySelector('.plan-card')",
+        15,
+    );
+    assert!(h.js_bool(
+        "(() => { const r = document.querySelector('.plan-row'); return r.querySelector('.plan-status').textContent === 'Not approved · kept planning' && !r.querySelector('.plan-box.open') && r.querySelector('.ask-pair-a')?.textContent === 'Add Portuguese too.'; })()"
+    ), "the first plan folds, with the feedback under it");
+    assert!(h.js_bool("document.getElementById('plan-feedback')?.value === ''"), "a new plan starts without feedback");
+    let tool_msg = |req: &Value, id: &str| -> String {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .map(|m| m["content"].to_string())
+            .unwrap_or_default()
+    };
+    let agent_reqs = || -> Vec<Value> { seen.lock().unwrap().iter().filter(|r| r.get("tools").is_some()).cloned().collect() };
+    let reqs = agent_reqs();
+    assert!(tool_msg(&reqs[1], "call_w1").contains("ExitPlanMode"), "the edit was refused in plan mode");
+    assert!(tool_msg(&reqs[2], "call_p1").contains("Their feedback: Add Portuguese too."));
+    // The folded plan opens on a click.
+    h.click(".plan-row .plan-head");
+    h.wait_js("first plan open", "!!document.querySelector('.plan-row .plan-box.open')", 5);
+    // Clicking the card gives it the focus back, for the number keys.
+    h.click(".plan-card .ask-head");
+    h.wait_js("card focused again", "document.activeElement?.classList.contains('plan-card')", 5);
+
+    // "1" approves with accept edits: the edit runs without asking.
+    h.key("1");
+    h.wait_js(
+        "carried out",
+        "document.querySelector('.transcript')?.textContent.includes('Done: hello.txt greets in both languages.')",
+        15,
+    );
+    h.wait_idle(10);
+    assert!(h.js_bool("!document.querySelector('.plan-card') && !document.querySelector('.perm-card')"));
+    assert_eq!(std::fs::read_to_string(h.project.join("hello.txt")).unwrap(), "Hello! Olá!");
+    assert!(h.js_bool("document.querySelector('.meta-btn.mode-accept_edits')?.textContent === 'Accept edits'"));
+    assert_eq!(h.config()["permission_mode"].as_str(), Some("accept_edits"));
+    assert!(h.js_bool(
+        "[...document.querySelectorAll('.plan-row .plan-status')].pop()?.textContent === 'Approved · accept edits'"
+    ));
+    let reqs = agent_reqs();
+    assert!(tool_msg(&reqs[3], "call_p2").contains("approved your plan"));
+    sleep(Duration::from_millis(400));
+    h.screenshot("approved");
+
+    // Plan mode on again by hand: the model is told at the next message...
+    let on = "Plan mode on: the model will propose a plan before changing anything";
+    let off = "Plan mode off: the model may make changes again";
+    h.click(".meta-btn.mode-accept_edits");
+    h.click_text("[data-menu='mode-menu'] .menu-item", "Plan");
+    h.wait_js("plan mode", "!!document.querySelector('.meta-btn.mode-plan')", 5);
+    h.send_prompt("Anything else?");
+    h.wait_js("reply", "document.querySelector('.transcript')?.textContent.includes('Nothing else to plan.')", 15);
+    h.wait_idle(10);
+    let reqs = agent_reqs();
+    assert_eq!(reqs[5]["messages"].to_string().matches(on).count(), 2, "told again");
+    // ...and off by hand: told once.
+    h.click(".meta-btn.mode-plan");
+    h.click_text("[data-menu='mode-menu'] .menu-item", "Ask");
+    h.wait_js("ask mode", "!!document.querySelector('.meta-btn.mode-ask')", 5);
+    h.send_prompt("Thanks.");
+    h.wait_js("last reply", "document.querySelector('.transcript')?.textContent.includes(\"You're welcome.\")", 15);
+    h.wait_idle(10);
+    let reqs = agent_reqs();
+    assert_eq!(reqs[6]["messages"].to_string().matches(off).count(), 1);
+    assert!(h.js_bool(&format!(
+        "[...document.querySelectorAll('.transcript .app-note')].pop()?.textContent.includes('{off}')"
+    )));
+    assert_eq!(h.config()["mode_before_plan"].as_str(), Some("accept_edits"));
+    sleep(Duration::from_millis(300));
+    h.screenshot("done");
+}
+
 /// While llama.cpp builds, the banner shows the building indicator (dots laid
 /// like bricks) and a sweep over "Building llama.cpp"; the build here is a fake
 /// `git clone` that prints a few lines and fails, in a temporary data dir.

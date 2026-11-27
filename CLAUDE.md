@@ -25,7 +25,14 @@ with an NVIDIA GPU.
 - `src/tools/`: tools the model gets (`definitions()` in `mod.rs`): `ask.rs` (AskUserQuestion:
   1–4 multiple-choice questions; reads the call and words the answers; the agent loop shows them
   through `AgentEvent::Question` and waits, the card is `ui/question.rs`, the transcript row
-  `transcript::QuestionRow`, and answers go into the ledger), `fs.rs` (Read/Write/Edit/LS),
+  `transcript::QuestionRow`, and answers go into the ledger), `plan.rs` (ExitPlanMode: in plan
+  mode the model presents a plan; the loop waits through `AgentEvent::PlanApproval`, the card and
+  the transcript's `PlanRow` are `ui/plan.rs`; approving switches the permission mode
+  (`actions::set_mode`, which remembers the mode before plan mode to offer Bypass), "keep
+  planning" sends feedback; the approved plan goes into the ledger. The loop tells the model
+  when plan mode goes on or off with notes of kind `note:plan-on`/`note:plan-off`
+  (`agent::plan_note`, again after a compaction hid the last one); the tool is always offered,
+  so the tool list stays fixed for the cache), `fs.rs` (Read/Write/Edit/LS),
   `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`),
   `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,

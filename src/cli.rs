@@ -41,7 +41,8 @@ pub enum Command {
         /// Model GGUF path (default: from config).
         #[arg(long)]
         model: Option<PathBuf>,
-        /// Permission mode: ask, accept_edits, plan, bypass. In `ask` mode prompts on stdin.
+        /// Permission mode: ask, accept_edits, plan, bypass. In `ask` mode prompts on stdin;
+        /// in `plan` mode the plan is shown for approval there.
         #[arg(long, default_value = "bypass")]
         mode: String,
         /// Attach an image to the prompt (needs a model with a vision projector).
@@ -427,6 +428,8 @@ async fn run_headless(
     let mut clear_before = 0;
     let mut token_ratio = None;
     let mut failed = false;
+    // Shared across turns: approving a plan switches the mode for the rest.
+    let mode = Arc::new(Mutex::new(mode));
     loop {
         let run = AgentRun {
             sampling: sampling.clone(),
@@ -443,7 +446,7 @@ async fn run_headless(
             messages: std::mem::take(&mut messages),
             tool_results: std::mem::take(&mut tool_results),
             always_allow: std::mem::take(&mut always_allow),
-            mode: Arc::new(Mutex::new(mode)),
+            mode: mode.clone(),
             ctx: ctx.clone(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -529,6 +532,28 @@ async fn run_headless(
                         tools::ask::QuestionReply::Answered(answers)
                     } else {
                         tools::ask::QuestionReply::Dismissed
+                    };
+                    if let Some(tx) = reply.lock().unwrap().take() {
+                        let _ = tx.send(r);
+                    }
+                }
+                AgentEvent::PlanApproval { plan, reply, .. } => {
+                    // A number approves; anything else is feedback for the model;
+                    // an empty line keeps planning without any.
+                    println!("\n── Plan ──\n{plan}\n──────────");
+                    println!("Would you like to proceed?");
+                    println!("  1. Yes, and accept edits");
+                    println!("  2. Yes, and manually approve edits");
+                    println!("  3. No, keep planning (or type what to change)");
+                    print!("> ");
+                    let _ = std::io::stdout().flush();
+                    let mut line = String::new();
+                    let _ = std::io::stdin().read_line(&mut line);
+                    let r = match line.trim() {
+                        "1" => tools::plan::PlanReply::Approve(PermissionMode::AcceptEdits),
+                        "2" => tools::plan::PlanReply::Approve(PermissionMode::Ask),
+                        "" | "3" => tools::plan::PlanReply::KeepPlanning(None),
+                        text => tools::plan::PlanReply::KeepPlanning(Some(text.to_string())),
                     };
                     if let Some(tx) = reply.lock().unwrap().take() {
                         let _ = tx.send(r);

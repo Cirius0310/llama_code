@@ -13,7 +13,8 @@ pub enum PermissionMode {
     Ask,
     /// Apply file edits automatically, ask before shell commands.
     AcceptEdits,
-    /// Read-only: only reading/searching tools may run.
+    /// Read-only until the user approves the model's plan (ExitPlanMode): only
+    /// reading/searching tools may run.
     Plan,
     /// Run everything without asking.
     Bypass,
@@ -101,7 +102,7 @@ pub fn decide(
         // Reading web pages and searching change nothing, so plan mode asks for
         // them like ask mode.
         PermissionMode::Plan if !matches!(tool, "WebFetch" | "WebSearch") => Decision::Deny(
-            "Plan mode is read-only: describe the changes you would make instead of making them."
+            "Plan mode is on, so nothing may change yet. Finish exploring, then present your plan with ExitPlanMode; once the user approves it, you can make changes."
                 .into(),
         ),
         PermissionMode::AcceptEdits if is_edit(tool) => Decision::Allow,

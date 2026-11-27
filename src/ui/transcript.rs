@@ -13,6 +13,7 @@ use super::highlight;
 use super::icons::{Icon, Spinner};
 use super::markdown::{to_html, to_html_in};
 use super::permission::PermissionCard;
+use super::plan::{PlanCard, PlanRow};
 use super::question::QuestionCard;
 use super::state::{Pane, use_app, use_core};
 use crate::tools::{Display, Todo, ask};
@@ -109,11 +110,7 @@ pub fn ChatView() -> Element {
         &RunView {
             running: run.running,
             running_tools: &run.running_tools,
-            pending: run
-                .pending
-                .as_ref()
-                .map(|p| p.id.as_str())
-                .or(run.question.as_ref().map(|q| q.id.as_str())),
+            pending: run.waiting_on(),
         },
     );
     // Messages can't be rewound or edited while any session runs (here, or
@@ -132,6 +129,7 @@ pub fn ChatView() -> Element {
         !todos.is_empty() && (run.running || todos.iter().any(|t| t.status != "completed"));
     let has_pending = run.pending.is_some();
     let has_question = run.question.is_some();
+    let has_plan = run.plan.is_some();
     let read_only = (app.read_only)();
     let empty = session.messages.is_empty() && !run.running;
     let project = session.project.display().to_string();
@@ -149,7 +147,7 @@ pub fn ChatView() -> Element {
                             Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{key}", idx, text, images, time, busy } },
                             Block::Reply { text, time } => rsx! { ReplyActions { key: "{key}", text, time } },
                             Block::Notice { task_id, summary, time } => rsx! { TaskNoticeRow { key: "{key}", task_id, summary, time } },
-                            Block::Note { summary, time } => rsx! { NoteRow { key: "{key}", summary, time } },
+                            Block::Note { summary, time, plan } => rsx! { NoteRow { key: "{key}", summary, time, plan } },
                             Block::Text(t) => {
                                 let images = image_versions(&t, &project_path);
                                 rsx! { Markdown { key: "{key}", text: t, images, dark, project: project_path.clone() } }
@@ -157,6 +155,7 @@ pub fn ChatView() -> Element {
                             Block::Thinking(t) => rsx! { Thinking { key: "{key}", text: t, live: false } },
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{key}", compaction: c, dark } },
                             Block::Question(step) => rsx! { QuestionRow { key: "{key}", step } },
+                            Block::Plan(step) => rsx! { PlanRow { key: "{key}", step, dark, project: project_path.clone() } },
                             Block::Tools(steps) => rsx! {
                                 ToolGroup {
                                     key: "{key}",
@@ -183,6 +182,7 @@ pub fn ChatView() -> Element {
                 }
                 if has_pending { PermissionCard {} }
                 if has_question { QuestionCard {} }
+                if has_plan { PlanCard {} }
                 if read_only { RunningElsewhere {} }
                 Composer {}
             }
@@ -327,11 +327,11 @@ fn TaskNoticeRow(task_id: String, summary: String, time: Option<DateTime<Local>>
 
 /// A note the app sent to the model (e.g. after a reply was cut off).
 #[component]
-fn NoteRow(summary: String, time: Option<DateTime<Local>>) -> Element {
+fn NoteRow(summary: String, time: Option<DateTime<Local>>, plan: bool) -> Element {
     rsx! {
         div { class: "task-notice app-note",
             span { class: "app-note-text",
-                Icon { name: "refresh", size: 15 }
+                Icon { name: if plan { "plan" } else { "refresh" }, size: 15 }
                 span { "{summary}" }
             }
             if let Some(t) = time { Ago { time: t } }

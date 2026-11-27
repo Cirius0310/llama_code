@@ -243,6 +243,8 @@ pub enum Block {
     Note {
         summary: String,
         time: Option<DateTime<Local>>,
+        /// The note says plan mode went on or off.
+        plan: bool,
     },
     /// End of a finished reply: its last text (for Copy) and when it was written.
     Reply {
@@ -255,6 +257,8 @@ pub enum Block {
     /// The model asked the user questions (AskUserQuestion): shown on its own,
     /// not inside a group of tool calls.
     Question(Step),
+    /// The model presented a plan for approval (ExitPlanMode), also on its own.
+    Plan(Step),
     /// Earlier messages were summarized at this point.
     Compacted(Compaction),
 }
@@ -338,6 +342,10 @@ pub fn build_keyed(
                     summary: tag_summary(m.content.as_deref().unwrap_or(""))
                         .unwrap_or_default(),
                     time: m.time,
+                    plan: matches!(
+                        m.kind.as_deref(),
+                        Some(crate::llama::client::PLAN_ON | crate::llama::client::PLAN_OFF)
+                    ),
                 },
             )),
             "user" => blocks.push((
@@ -399,11 +407,16 @@ pub fn build_keyed(
                             .unwrap_or_default(),
                         thought: thought.take(),
                     };
-                    if call.function.name == tools::ask::NAME {
+                    let name = call.function.name.as_str();
+                    if name == tools::ask::NAME || name == tools::plan::NAME {
                         if let Some(t) = step.thought.take() {
                             blocks.push((format!("th{i}:{k}"), Block::Thinking(t)));
                         }
-                        blocks.push((format!("q{}", call.id), Block::Question(step)));
+                        blocks.push(if name == tools::plan::NAME {
+                            (format!("p{}", call.id), Block::Plan(step))
+                        } else {
+                            (format!("q{}", call.id), Block::Question(step))
+                        });
                         continue;
                     }
                     match blocks.last_mut() {
@@ -824,6 +837,51 @@ mod tests {
             Block::Question(s) => {
                 assert_eq!(s.state, StepState::Waiting);
                 assert!(s.thought.is_none(), "its thinking is shown before it");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn plans_stand_apart_and_plan_notes_dont_end_the_turn() {
+        let plan = r###"{"plan":"## Plan\n1. Edit db.rs"}"###;
+        let msgs = vec![
+            ChatMessage::user("set up storage"),
+            ChatMessage::note_of(crate::llama::client::PLAN_ON, crate::tools::plan::ON_SUMMARY, "Plan first."),
+            assistant(None, vec![call("a", "Read", r#"{"file_path":"db.rs"}"#)]),
+            ChatMessage::tool("a", "1\tx"),
+            assistant(None, vec![call("p", tools::plan::NAME, plan)]),
+            ChatMessage::tool("p", "approved"),
+            assistant(None, vec![call("b", "Edit", r#"{"file_path":"db.rs"}"#)]),
+            ChatMessage::tool("b", "ok"),
+            assistant(Some("Done."), vec![]),
+        ];
+        let mut results = HashMap::new();
+        results.insert("p".to_string(), crate::tools::plan::approved(crate::agent::permissions::PermissionMode::AcceptEdits));
+        let idle = RunView { running: false, running_tools: &HashSet::new(), pending: None };
+        let b = build_keyed(&msgs, &results, &[], &idle);
+        let kinds: Vec<&str> = b
+            .iter()
+            .map(|(_, b)| match b {
+                Block::User { .. } => "user",
+                Block::Note { .. } => "note",
+                Block::Tools(_) => "tools",
+                Block::Plan(_) => "plan",
+                Block::Text(_) => "text",
+                Block::Reply { .. } => "reply",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "note", "tools", "plan", "tools", "text", "reply"]);
+        assert_eq!(b[3].0, "pp", "keyed by the call");
+        match &b[3].1 {
+            Block::Plan(s) => assert_eq!(s.state, StepState::Done),
+            other => panic!("{other:?}"),
+        }
+        match &b[1].1 {
+            Block::Note { summary, plan, .. } => {
+                assert_eq!(summary, crate::tools::plan::ON_SUMMARY);
+                assert!(plan);
             }
             other => panic!("{other:?}"),
         }

@@ -9,7 +9,7 @@ use dioxus::prelude::*;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{AnswerSlot, ReplySlot};
+use crate::agent::{AnswerSlot, PlanSlot, ReplySlot};
 use crate::agent::permissions::PermissionMode;
 use crate::config::Config;
 use crate::llama::server::ServerHandle;
@@ -155,6 +155,13 @@ pub struct PendingQuestion {
     pub reply: AnswerSlot,
 }
 
+/// A plan the model presented (ExitPlanMode), waiting for the user's approval.
+/// The transcript shows the plan, from the call.
+pub struct PendingPlan {
+    pub id: String,
+    pub reply: PlanSlot,
+}
+
 #[derive(Default)]
 pub struct RunState {
     pub running: bool,
@@ -165,6 +172,7 @@ pub struct RunState {
     pub tool_started: HashMap<String, Instant>,
     pub pending: Option<PendingPermission>,
     pub question: Option<PendingQuestion>,
+    pub plan: Option<PendingPlan>,
     pub status: Option<String>,
     pub error: Option<String>,
     pub cancel: Option<CancellationToken>,
@@ -175,9 +183,18 @@ impl RunState {
         self.phase = Some(Instant::now());
     }
 
-    /// The run waits for the user: a permission prompt or questions.
+    /// The run waits for the user: a permission prompt, questions or a plan.
     pub fn waiting(&self) -> bool {
-        self.pending.is_some() || self.question.is_some()
+        self.pending.is_some() || self.question.is_some() || self.plan.is_some()
+    }
+
+    /// The tool call waiting for the user, if any.
+    pub fn waiting_on(&self) -> Option<&str> {
+        self.pending
+            .as_ref()
+            .map(|p| p.id.as_str())
+            .or(self.question.as_ref().map(|q| q.id.as_str()))
+            .or(self.plan.as_ref().map(|p| p.id.as_str()))
     }
 }
 

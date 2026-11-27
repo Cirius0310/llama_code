@@ -51,6 +51,10 @@ pub struct ChatMessage {
 
 /// `kind` of a note the app wrote to the model (e.g. after a cut-off reply).
 pub const NOTE: &str = "note";
+/// `kind` of the note that tells the model plan mode is on.
+pub const PLAN_ON: &str = "note:plan-on";
+/// `kind` of the note that tells the model plan mode is off.
+pub const PLAN_OFF: &str = "note:plan-off";
 /// `kind` of an assistant reply that was cut off at the end of the context window.
 pub const CUT_OFF: &str = "cut-off";
 
@@ -108,15 +112,21 @@ impl ChatMessage {
     /// A note from the app to the model, sent as a user turn. `summary` is the
     /// line the transcript shows; `text` is what the model is told.
     pub fn note(summary: &str, text: &str) -> Self {
+        Self::note_of(NOTE, summary, text)
+    }
+    /// A note of a particular kind (`note:…`, e.g. [`PLAN_ON`]).
+    pub fn note_of(kind: &str, summary: &str, text: &str) -> Self {
         Self {
-            kind: Some(NOTE.into()),
+            kind: Some(kind.into()),
             ..Self::user(format!(
                 "<app-note>\n<summary>{summary}</summary>\n{text}\n</app-note>"
             ))
         }
     }
     pub fn is_note(&self) -> bool {
-        self.kind.as_deref() == Some(NOTE)
+        self.kind
+            .as_deref()
+            .is_some_and(|k| k == NOTE || k.starts_with("note:"))
     }
     /// A reply that was cut off: shown, but never sent to the model again.
     pub fn is_cut_off(&self) -> bool {
@@ -631,6 +641,9 @@ mod tests {
         let c = n.content.as_deref().unwrap();
         assert!(c.contains("<summary>Short line</summary>") && c.contains("Long text for the model."));
         assert!(n.to_api().get("kind").is_none(), "the kind stays local");
+        let p = ChatMessage::note_of(PLAN_ON, "Plan mode on", "Plan first.");
+        assert!(p.is_note() && p.kind.as_deref() == Some(PLAN_ON));
+        assert!(!ChatMessage::task_notice("t1", "done").is_note());
         let mut r = ChatMessage::default();
         assert!(!r.is_cut_off());
         r.kind = Some(CUT_OFF.into());

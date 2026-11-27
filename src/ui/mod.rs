@@ -13,6 +13,7 @@ mod markdown;
 mod models;
 mod panes;
 mod permission;
+mod plan;
 mod question;
 mod presentation;
 mod settings;

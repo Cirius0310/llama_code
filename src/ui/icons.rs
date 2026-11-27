@@ -76,6 +76,9 @@ fn path_for(name: &str) -> &'static str {
         "ask" => {
             r#"<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#
         }
+        "plan" => {
+            r#"<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4M12 16h4M8 11h.01M8 16h.01"/>"#
+        }
         _ => r#"<circle cx="12" cy="12" r="8"/>"#,
     }
 }

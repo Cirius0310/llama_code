@@ -1,5 +1,5 @@
 //! Tools exposed to the model: file ops, shell, search, web pages, a task list,
-//! and questions for the user.
+//! questions for the user and plans for approval.
 
 pub mod ask;
 pub mod bash;
@@ -7,6 +7,7 @@ pub mod chrome;
 pub mod extension;
 pub mod fs;
 pub mod kwin;
+pub mod plan;
 pub mod search;
 pub mod tasks;
 pub mod web;
@@ -39,6 +40,12 @@ pub enum Display {
     Image { path: String },
     /// The user's answers to AskUserQuestion.
     Answers { answers: Vec<ask::Answer> },
+    /// What the user did with a plan (ExitPlanMode): the permission mode it was
+    /// approved in (`PermissionMode::key`), or the feedback when it wasn't.
+    Plan {
+        mode: Option<String>,
+        feedback: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -122,7 +129,7 @@ impl ToolContext {
 }
 
 /// Tools that never need permission (stopping a task only ends what the agent
-/// started; a question waits for the user anyway).
+/// started; a question or a plan waits for the user anyway).
 pub const READ_ONLY_TOOLS: &[&str] = &[
     "Read",
     "LS",
@@ -133,6 +140,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "TaskStop",
     "History",
     ask::NAME,
+    plan::NAME,
 ];
 pub const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
 
@@ -270,6 +278,7 @@ pub fn definitions() -> Vec<Value> {
             }}),
         ),
         ask::definition(),
+        plan::definition(),
     ]
 }
 
@@ -333,6 +342,7 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
             format!("{n} tasks")
         }
         ask::NAME => ask::summary(args),
+        plan::NAME => plan::summary(args),
         _ => String::new(),
     }
 }
@@ -358,8 +368,9 @@ pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutpu
         "WebSearch" => web_search::run(&args, ctx).await,
         // Answered by the user through the agent loop, never run here.
         ask::NAME => ToolOutput::err(format!("{} needs the app to show the questions.", ask::NAME)),
+        plan::NAME => ToolOutput::err(format!("{} needs the app to show the plan.", plan::NAME)),
         other => ToolOutput::err(format!(
-            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History, AskUserQuestion"
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History, AskUserQuestion, ExitPlanMode"
         )),
     };
     ToolOutput {

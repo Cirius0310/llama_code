@@ -52,6 +52,8 @@ pub struct Config {
     /// Extra raw arguments appended to the llama-server command line.
     pub extra_args: String,
     pub permission_mode: PermissionMode,
+    /// The mode before plan mode was turned on (offered when approving a plan).
+    pub mode_before_plan: Option<PermissionMode>,
     pub recent_projects: Vec<PathBuf>,
     pub theme: String,
     /// Check llama.cpp master for new commits on launch.
@@ -250,6 +252,7 @@ impl Default for Config {
             n_gpu_layers: -1,
             extra_args: String::new(),
             permission_mode: PermissionMode::Ask,
+            mode_before_plan: None,
             recent_projects: Vec::new(),
             theme: "dark".into(),
             check_updates_on_launch: true,

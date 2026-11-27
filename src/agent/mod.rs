@@ -29,6 +29,8 @@ pub enum PermissionReply {
 pub type ReplySlot = Arc<Mutex<Option<oneshot::Sender<PermissionReply>>>>;
 /// Where the app sends the user's answers to AskUserQuestion.
 pub type AnswerSlot = Arc<Mutex<Option<oneshot::Sender<tools::ask::QuestionReply>>>>;
+/// Where the app sends what the user did with a plan (ExitPlanMode).
+pub type PlanSlot = Arc<Mutex<Option<oneshot::Sender<tools::plan::PlanReply>>>>;
 
 #[derive(Debug)]
 pub enum AgentEvent {
@@ -51,6 +53,13 @@ pub enum AgentEvent {
         id: String,
         questions: Vec<tools::ask::Question>,
         reply: AnswerSlot,
+    },
+    /// The model presented a plan (ExitPlanMode); the run waits for the user to
+    /// approve it or ask for changes.
+    PlanApproval {
+        id: String,
+        plan: String,
+        reply: PlanSlot,
     },
     ToolResult {
         id: String,
@@ -520,6 +529,12 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             }
             est = untrimmed_estimate(&run, overhead, ratio);
         }
+        // Plan mode went on or off since the model was last told.
+        let in_plan = *run.mode.lock().unwrap() == PermissionMode::Plan;
+        if let Some(note) = plan_note(&run, in_plan) {
+            run.messages.push(note.clone());
+            let _ = events.send(AgentEvent::Note(note));
+        }
         // Old tool outputs are only shortened as a last resort, when clearing and
         // summarizing left the request above the compaction threshold: shortening
         // loses what the model was working from (an old Read it is about to edit).
@@ -660,11 +675,19 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             let mode = *run.mode.lock().unwrap();
             let decision = decide(mode, name, &args, &run.always_allow);
 
-            let mut output = if name == tools::ask::NAME {
-                match ask_user(&events, &call.id, &args, &cancel).await {
+            // Questions and plans wait for the user without a permission prompt.
+            let answered = match name {
+                tools::ask::NAME => Some(ask_user(&events, &call.id, &args, &cancel).await),
+                tools::plan::NAME => {
+                    Some(plan_approval(&run.mode, &events, &call.id, &args, &cancel).await)
+                }
+                _ => None,
+            };
+            let mut output = if let Some(answer) = answered {
+                match answer {
                     Some(out) => out,
                     None => {
-                        // Stopped while waiting for the answers.
+                        // Stopped while waiting for the user.
                         let (m, out) = interrupted(&call.id);
                         run.messages.push(m.clone());
                         run.tool_results.insert(call.id.clone(), out.clone());
@@ -796,6 +819,78 @@ async fn ask_user(
     })
 }
 
+/// Show the model's plan in the app and wait for the user to approve it or ask
+/// for changes. Approving switches the permission mode, which ends plan mode.
+/// `None` when the run was stopped meanwhile.
+async fn plan_approval(
+    mode: &Arc<Mutex<PermissionMode>>,
+    events: &UnboundedSender<AgentEvent>,
+    id: &str,
+    args: &Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<ToolOutput> {
+    use tools::plan::{self, PlanReply};
+    let text = match plan::parse(args) {
+        Ok(p) => p,
+        Err(e) => return Some(ToolOutput::err(e)),
+    };
+    if *mode.lock().unwrap() != PermissionMode::Plan {
+        return Some(plan::not_in_plan_mode());
+    }
+    let (tx, rx) = oneshot::channel();
+    let _ = events.send(AgentEvent::PlanApproval {
+        id: id.to_string(),
+        plan: text,
+        reply: Arc::new(Mutex::new(Some(tx))),
+    });
+    let reply = tokio::select! {
+        r = rx => r.ok(),
+        _ = cancel.cancelled() => None,
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(match reply {
+        Some(PlanReply::Approve(m)) => {
+            // Approving in plan mode would leave nothing to carry the plan out with.
+            let m = if m == PermissionMode::Plan { PermissionMode::AcceptEdits } else { m };
+            *mode.lock().unwrap() = m;
+            plan::approved(m)
+        }
+        Some(PlanReply::KeepPlanning(feedback)) => plan::kept_planning(feedback),
+        None => plan::kept_planning(None),
+    })
+}
+
+/// Where the model last learned whether plan mode is on: the index of that
+/// message and `true` for on. A plan-mode note says it either way; an approved
+/// plan ends plan mode.
+fn last_plan_state(messages: &[ChatMessage], results: &HashMap<String, ToolOutput>) -> Option<(usize, bool)> {
+    messages.iter().enumerate().rev().find_map(|(i, m)| match m.kind.as_deref() {
+        Some(client::PLAN_ON) => Some((i, true)),
+        Some(client::PLAN_OFF) => Some((i, false)),
+        _ => {
+            let r = results.get(m.tool_call_id.as_deref()?)?;
+            matches!(&r.display, Some(tools::Display::Plan { mode: Some(_), .. })).then_some((i, false))
+        }
+    })
+}
+
+/// The note to send before the next request, if the model doesn't know whether
+/// plan mode is on (`in_plan`). Plan mode is told again when the note that said
+/// so went into a compaction's summary.
+fn plan_note(run: &AgentRun, in_plan: bool) -> Option<ChatMessage> {
+    let last = last_plan_state(&run.messages, &run.tool_results);
+    let seen_from = run.compactions.last().map_or(0, |c| c.at);
+    use tools::plan;
+    match last {
+        Some((i, true)) if in_plan && i >= seen_from => None,
+        _ if in_plan => Some(ChatMessage::note_of(client::PLAN_ON, plan::ON_SUMMARY, &plan::on_text())),
+        Some((_, true)) => Some(ChatMessage::note_of(client::PLAN_OFF, plan::OFF_SUMMARY, plan::OFF_TEXT)),
+        _ => None,
+    }
+}
+
 /// Run a tool. History reads the conversation, which the agent loop owns.
 async fn execute(run: &AgentRun, name: &str, raw_args: &str, args: &Value) -> ToolOutput {
     if name == "History" {
@@ -889,6 +984,8 @@ mod tests {
         Text(&'static str, u64),
         /// A tool call: name and JSON arguments.
         Call(&'static str, &'static str),
+        /// A tool call with its own id: id, name and JSON arguments.
+        CallAs(&'static str, &'static str, &'static str),
         Error(&'static str),
         /// Thinking (and maybe the start of a tool call: name, partial arguments)
         /// that ends at the token limit.
@@ -944,8 +1041,13 @@ mod tests {
                                 body.len()
                             )
                         }
-                        Reply::Call(name, args) => {
-                            let c1 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-h","type":"function","function":{"name":name,"arguments":args}}]}}]});
+                        Reply::Call(..) | Reply::CallAs(..) => {
+                            let (id, name, args) = match script(&req, idx) {
+                                Reply::CallAs(id, name, args) => (id, name, args),
+                                Reply::Call(name, args) => ("call-h", name, args),
+                                _ => unreachable!(),
+                            };
+                            let c1 = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args}}]}}]});
                             let c2 = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"
@@ -1441,6 +1543,135 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert!(res.cancelled);
         assert!(res.tool_results["call-h"].content.contains("interrupted by the user"));
+    }
+
+    /// Run the agent in plan mode, answering each plan it presents with the next
+    /// of `replies` (and failing on any permission prompt). Returns the plans shown.
+    async fn run_planning(run: AgentRun, replies: Vec<tools::plan::PlanReply>) -> (RunResult, Vec<String>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(super::run(run, tx));
+        let mut replies = replies.into_iter();
+        let mut plans = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::PlanApproval { plan, reply, .. } => {
+                    plans.push(plan);
+                    let r = replies.next().expect("a reply for each plan");
+                    let _ = reply.lock().unwrap().take().unwrap().send(r);
+                }
+                AgentEvent::PermissionRequest { name, .. } => panic!("asked permission for {name}"),
+                AgentEvent::Finished(r) => return (r, plans),
+                _ => {}
+            }
+        }
+        panic!("agent ended without Finished");
+    }
+
+    #[tokio::test]
+    async fn plan_mode_waits_for_an_approved_plan() {
+        use tools::plan::PlanReply;
+        let (url, seen) = mock_server(|_, idx| match idx {
+            0 => Reply::CallAs("w1", "Write", r#"{"file_path":"notes.txt","content":"hello"}"#),
+            1 => Reply::CallAs("p1", tools::plan::NAME, r###"{"plan":"## Plan\n1. Write notes.txt"}"###),
+            2 => Reply::CallAs("p2", tools::plan::NAME, r###"{"plan":"## Plan\n1. Write notes.txt saying hello"}"###),
+            3 => Reply::CallAs("w2", "Write", r#"{"file_path":"notes.txt","content":"hello"}"#),
+            _ => Reply::Text("Done.", 100),
+        })
+        .await;
+        let (mut run, dir) = agent(url, vec![ChatMessage::user("write notes")], 32_000);
+        let mode = Arc::new(Mutex::new(PermissionMode::Plan));
+        run.mode = mode.clone();
+        let (res, plans) = run_planning(
+            run,
+            vec![
+                PlanReply::KeepPlanning(Some("Say hello in it".into())),
+                PlanReply::Approve(PermissionMode::AcceptEdits),
+            ],
+        )
+        .await;
+        let reqs = seen.lock().unwrap().clone();
+        // Told once, right after the user's message; never told it's off (the
+        // approval said so).
+        let first = reqs[0]["messages"].as_array().unwrap();
+        assert_eq!(first.len(), 3, "system, user, note");
+        assert!(first[2]["content"].as_str().unwrap().contains("Plan mode is on"));
+        assert_eq!(sent_text(&reqs[4]).matches(tools::plan::ON_SUMMARY).count(), 1);
+        assert!(!sent_text(&reqs[4]).contains(tools::plan::OFF_SUMMARY));
+        // An edit before the plan is refused, pointing at ExitPlanMode.
+        let w1 = &res.tool_results["w1"];
+        assert!(w1.is_error && w1.content.contains("ExitPlanMode"), "{}", w1.content);
+        // The first plan comes back with the feedback; the second is approved.
+        assert_eq!(plans, ["## Plan\n1. Write notes.txt", "## Plan\n1. Write notes.txt saying hello"]);
+        assert!(sent_text(&reqs[2]).contains("Their feedback: Say hello in it"), "{}", sent_text(&reqs[2]));
+        assert!(res.tool_results["p1"].is_error);
+        let p2 = &res.tool_results["p2"];
+        assert_eq!(p2.display, Some(tools::Display::Plan { mode: Some("accept_edits".into()), feedback: None }));
+        assert!(sent_text(&reqs[3]).contains("approved your plan"));
+        // Approving switched the mode, so the edit ran without asking.
+        assert_eq!(*mode.lock().unwrap(), PermissionMode::AcceptEdits);
+        assert!(!res.tool_results["w2"].is_error, "{}", res.tool_results["w2"].content);
+        assert_eq!(std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(), "hello");
+    }
+
+    #[tokio::test]
+    async fn plan_outside_plan_mode_needs_no_approval() {
+        let (url, _) = mock_server(|_, idx| match idx {
+            0 => Reply::CallAs("p1", tools::plan::NAME, r#"{"plan":"1. Do it"}"#),
+            _ => Reply::Text("Done.", 100),
+        })
+        .await;
+        let (run, _d) = agent(url, vec![ChatMessage::user("go")], 32_000);
+        let (res, plans) = run_planning(run, vec![]).await;
+        assert!(plans.is_empty());
+        assert!(res.tool_results["p1"].content.contains("no plan to approve"));
+        assert!(!res.messages.iter().any(|m| m.is_note()), "no plan-mode notes outside plan mode");
+    }
+
+    #[test]
+    fn plan_mode_is_told_when_it_changes() {
+        let (mut run, _d) = agent(String::new(), vec![ChatMessage::user("a")], 32_000);
+        let kind = |m: Option<ChatMessage>| m.and_then(|m| m.kind);
+        // Never in plan mode: nothing to say.
+        assert_eq!(kind(plan_note(&run, false)), None);
+        let on = plan_note(&run, true).unwrap();
+        assert_eq!(on.kind.as_deref(), Some(client::PLAN_ON));
+        assert!(on.content.as_deref().unwrap().contains(tools::plan::ON_SUMMARY));
+        run.messages.push(on);
+        assert_eq!(kind(plan_note(&run, true)), None, "told already");
+        // Switched off by hand: told once.
+        let off = plan_note(&run, false).unwrap();
+        assert_eq!(off.kind.as_deref(), Some(client::PLAN_OFF));
+        run.messages.push(off);
+        assert_eq!(kind(plan_note(&run, false)), None);
+        // On again, then the note goes into a compaction's summary: told again.
+        run.messages.push(plan_note(&run, true).unwrap());
+        run.messages.push(ChatMessage::user("b"));
+        assert_eq!(kind(plan_note(&run, true)), None);
+        run.compactions.push(Compaction {
+            at: run.messages.len() - 1,
+            summary: String::new(),
+            tokens_before: 0,
+            tokens_after: 0,
+            manual: false,
+            ledger: String::new(),
+            restored: Vec::new(),
+            focus: None,
+            thinking_before: 0,
+        });
+        assert_eq!(kind(plan_note(&run, true)).as_deref(), Some(client::PLAN_ON));
+        // An approved plan ends plan mode: nothing to say once it's off.
+        run.messages.push(ChatMessage {
+            role: "assistant".into(),
+            tool_calls: Some(vec![client::ToolCall {
+                id: "p".into(),
+                kind: "function".into(),
+                function: client::FunctionCall { name: tools::plan::NAME.into(), arguments: "{}".into() },
+            }]),
+            ..Default::default()
+        });
+        run.messages.push(ChatMessage::tool("p", "approved"));
+        run.tool_results.insert("p".into(), tools::plan::approved(PermissionMode::Ask));
+        assert_eq!(kind(plan_note(&run, false)), None);
     }
 
     #[test]

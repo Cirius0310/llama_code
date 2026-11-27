@@ -8,9 +8,10 @@ use dioxus::core::spawn_forever;
 use tokio_util::sync::CancellationToken;
 
 use super::state::{
-    AppState, Core, DownloadState, Draft, Parked, PendingPermission, PendingQuestion, RunState,
+    AppState, Core, DownloadState, Draft, Parked, PendingPermission, PendingPlan, PendingQuestion, RunState,
     ServerStatus, StreamState, View,
 };
+use crate::agent::permissions::PermissionMode;
 use crate::agent::{self, AgentEvent, AgentRun, PermissionReply};
 use crate::llama::build;
 use crate::llama::client::ChatMessage;
@@ -470,6 +471,10 @@ fn start_run(live: Live, core: Arc<Core>) {
                         reply,
                     })
                 }),
+                AgentEvent::PlanApproval { id, reply, .. } => live.run(|w| {
+                    w.new_phase();
+                    w.plan = Some(PendingPlan { id, reply })
+                }),
                 AgentEvent::ToolResult {
                     id,
                     output,
@@ -485,6 +490,9 @@ fn start_run(live: Live, core: Arc<Core>) {
                         }
                         if w.question.as_ref().is_some_and(|q| q.id == id) {
                             w.question = None;
+                        }
+                        if w.plan.as_ref().is_some_and(|p| p.id == id) {
+                            w.plan = None;
                         }
                     });
                     live.session(|s| {
@@ -545,6 +553,7 @@ fn start_run(live: Live, core: Arc<Core>) {
                         w.running = false;
                         w.pending = None;
                         w.question = None;
+                        w.plan = None;
                         w.running_tools.clear();
                         w.cancel = None;
                         w.started = None;
@@ -821,6 +830,36 @@ pub fn reply_question(app: AppState, reply: crate::tools::ask::QuestionReply) {
     {
         let _ = tx.send(reply);
     }
+}
+
+/// Approve the shown session's plan (switching to the chosen mode) or ask for
+/// changes.
+pub fn reply_plan(app: AppState, core: &Core, reply: crate::tools::plan::PlanReply) {
+    let mut run = app.run;
+    let pending = run.write().plan.take();
+    let Some(p) = pending else { return };
+    if let crate::tools::plan::PlanReply::Approve(m) = reply {
+        set_mode(app, core, m);
+    }
+    if let Some(tx) = p.reply.lock().unwrap().take() {
+        let _ = tx.send(reply);
+    }
+}
+
+/// Switch the permission mode (running agents see it at their next tool call),
+/// remembering the mode before plan mode so approving a plan can offer it.
+pub fn set_mode(app: AppState, core: &Core, m: PermissionMode) {
+    let mut config = app.config;
+    let before = *core.mode.lock().unwrap();
+    *core.mode.lock().unwrap() = m;
+    {
+        let mut cfg = config.write();
+        if m == PermissionMode::Plan && before != PermissionMode::Plan {
+            cfg.mode_before_plan = Some(before);
+        }
+        cfg.permission_mode = m;
+    }
+    app.save_config();
 }
 
 /// Open a new, empty session (also while another session runs: it goes on
