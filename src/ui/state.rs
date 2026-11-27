@@ -9,7 +9,7 @@ use dioxus::prelude::*;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::ReplySlot;
+use crate::agent::{AnswerSlot, ReplySlot};
 use crate::agent::permissions::PermissionMode;
 use crate::config::Config;
 use crate::llama::server::ServerHandle;
@@ -148,6 +148,13 @@ pub struct PendingPermission {
     pub reply: ReplySlot,
 }
 
+/// Questions the model asked (AskUserQuestion), waiting for the user.
+pub struct PendingQuestion {
+    pub id: String,
+    pub questions: Vec<crate::tools::ask::Question>,
+    pub reply: AnswerSlot,
+}
+
 #[derive(Default)]
 pub struct RunState {
     pub running: bool,
@@ -157,6 +164,7 @@ pub struct RunState {
     pub running_tools: HashSet<String>,
     pub tool_started: HashMap<String, Instant>,
     pub pending: Option<PendingPermission>,
+    pub question: Option<PendingQuestion>,
     pub status: Option<String>,
     pub error: Option<String>,
     pub cancel: Option<CancellationToken>,
@@ -165,6 +173,31 @@ pub struct RunState {
 impl RunState {
     pub fn new_phase(&mut self) {
         self.phase = Some(Instant::now());
+    }
+
+    /// The run waits for the user: a permission prompt or questions.
+    pub fn waiting(&self) -> bool {
+        self.pending.is_some() || self.question.is_some()
+    }
+}
+
+/// A session's live state while another session is shown: the session whose run
+/// goes on out of sight (or ended with an error to show when it's opened again).
+pub struct Parked {
+    pub session: Session,
+    pub run: RunState,
+    pub stream: StreamState,
+    pub queue: Vec<Draft>,
+}
+
+impl Parked {
+    pub fn new(session: Session) -> Self {
+        Parked {
+            session,
+            run: RunState::default(),
+            stream: StreamState::default(),
+            queue: Vec::new(),
+        }
     }
 }
 
@@ -285,8 +318,18 @@ pub struct AppState {
     pub run: Signal<RunState>,
     /// Text of the reply being generated (updated a few times a second).
     pub stream: Signal<StreamState>,
-    /// `run.running`, for views that only need to know whether a run is active.
+    /// `run.running`: the open session's run is active (for views that only need
+    /// to know that).
     pub running: Memo<bool>,
+    /// The session with the active run, shown or not. One run at a time: the
+    /// server has a single slot.
+    pub live: Signal<Option<String>>,
+    /// The running session's state while the user looks at another session.
+    pub parked: Signal<Option<Parked>>,
+    /// Another session's run is active, so the open one can't start one.
+    pub read_only: Memo<bool>,
+    /// The session with the active run and whether it waits for the user.
+    pub live_status: Memo<Option<(String, bool)>>,
     /// Id of the open session, for views that don't depend on its contents.
     pub session_id: Memo<String>,
     pub server: Signal<ServerStatus>,
@@ -325,6 +368,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// A run is active in some session.
+    pub fn busy(&self) -> bool {
+        self.live.peek().is_some()
+    }
+
     pub fn save_config(&self) {
         if let Err(e) = self.config.read().save() {
             eprintln!("failed to save config: {e}");

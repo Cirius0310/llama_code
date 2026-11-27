@@ -252,6 +252,9 @@ pub enum Block {
     Thinking(String),
     Text(String),
     Tools(Vec<Step>),
+    /// The model asked the user questions (AskUserQuestion): shown on its own,
+    /// not inside a group of tool calls.
+    Question(Step),
     /// Earlier messages were summarized at this point.
     Compacted(Compaction),
 }
@@ -385,7 +388,7 @@ pub fn build_keyed(
                         None if run.running => StepState::Queued,
                         None => StepState::Interrupted,
                     };
-                    let step = Step {
+                    let mut step = Step {
                         args: tools::parse_args(&call.function.arguments).unwrap_or(Value::Null),
                         call: call.clone(),
                         result,
@@ -396,6 +399,13 @@ pub fn build_keyed(
                             .unwrap_or_default(),
                         thought: thought.take(),
                     };
+                    if call.function.name == tools::ask::NAME {
+                        if let Some(t) = step.thought.take() {
+                            blocks.push((format!("th{i}:{k}"), Block::Thinking(t)));
+                        }
+                        blocks.push((format!("q{}", call.id), Block::Question(step)));
+                        continue;
+                    }
                     match blocks.last_mut() {
                         Some((_, Block::Tools(steps))) => steps.push(step),
                         _ => blocks.push((format!("g{i}:{k}"), Block::Tools(vec![step]))),
@@ -774,6 +784,49 @@ mod tests {
         }
         assert!(matches!(&b[2], Block::Thinking(t) if t == "all good"), "reasoning before the reply stays");
         assert!(matches!(&b[3], Block::Text(t) if t == "done"));
+    }
+
+    #[test]
+    fn questions_stand_apart_from_tool_groups() {
+        let ask = r#"{"questions":[{"question":"Which database?","options":["PostgreSQL","SQLite"]}]}"#;
+        let mut asking = assistant(None, vec![call("q", tools::ask::NAME, ask)]);
+        asking.reasoning_content = Some("I should ask".into());
+        let msgs = vec![
+            ChatMessage::user("set up storage"),
+            assistant(None, vec![call("a", "Bash", r#"{"command":"ls"}"#)]),
+            ChatMessage::tool("a", "src"),
+            asking,
+            ChatMessage::tool("q", "answered"),
+            assistant(None, vec![call("b", "Read", r#"{"file_path":"db.rs"}"#)]),
+            ChatMessage::tool("b", "1\tx"),
+        ];
+        let waiting = RunView {
+            running: true,
+            running_tools: &HashSet::new(),
+            pending: Some("q"),
+        };
+        let mut results = HashMap::new();
+        results.insert("a".to_string(), ToolOutput::ok("src"));
+        let b = build_keyed(&msgs, &results, &[], &waiting);
+        let kinds: Vec<&str> = b
+            .iter()
+            .map(|(_, b)| match b {
+                Block::User { .. } => "user",
+                Block::Tools(_) => "tools",
+                Block::Thinking(_) => "thinking",
+                Block::Question(_) => "question",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "tools", "thinking", "question", "tools"]);
+        assert_eq!(b[3].0, "qq", "keyed by the call");
+        match &b[3].1 {
+            Block::Question(s) => {
+                assert_eq!(s.state, StepState::Waiting);
+                assert!(s.thought.is_none(), "its thinking is shown before it");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -13,8 +13,9 @@ use super::highlight;
 use super::icons::{Icon, Spinner};
 use super::markdown::{to_html, to_html_in};
 use super::permission::PermissionCard;
+use super::question::QuestionCard;
 use super::state::{Pane, use_app, use_core};
-use crate::tools::{Display, Todo};
+use crate::tools::{Display, Todo, ask};
 
 fn elapsed_label(secs: u64) -> String {
     if secs < 60 {
@@ -108,9 +109,16 @@ pub fn ChatView() -> Element {
         &RunView {
             running: run.running,
             running_tools: &run.running_tools,
-            pending: run.pending.as_ref().map(|p| p.id.as_str()),
+            pending: run
+                .pending
+                .as_ref()
+                .map(|p| p.id.as_str())
+                .or(run.question.as_ref().map(|q| q.id.as_str())),
         },
     );
+    // Messages can't be rewound or edited while any session runs (here, or
+    // out of sight: this one is read-only then).
+    let busy = run.running || (app.read_only)();
     let n = list.len();
     // When the step running right now started (for the spinner line's timer).
     let active_since = run
@@ -123,6 +131,8 @@ pub fn ChatView() -> Element {
     let show_todos =
         !todos.is_empty() && (run.running || todos.iter().any(|t| t.status != "completed"));
     let has_pending = run.pending.is_some();
+    let has_question = run.question.is_some();
+    let read_only = (app.read_only)();
     let empty = session.messages.is_empty() && !run.running;
     let project = session.project.display().to_string();
     let project_path = session.project.clone();
@@ -136,7 +146,7 @@ pub fn ChatView() -> Element {
                     }
                     for (i, (key, b)) in list.into_iter().enumerate() {
                         match b {
-                            Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{key}", idx, text, images, time, busy: run.running } },
+                            Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{key}", idx, text, images, time, busy } },
                             Block::Reply { text, time } => rsx! { ReplyActions { key: "{key}", text, time } },
                             Block::Notice { task_id, summary, time } => rsx! { TaskNoticeRow { key: "{key}", task_id, summary, time } },
                             Block::Note { summary, time } => rsx! { NoteRow { key: "{key}", summary, time } },
@@ -146,6 +156,7 @@ pub fn ChatView() -> Element {
                             }
                             Block::Thinking(t) => rsx! { Thinking { key: "{key}", text: t, live: false } },
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{key}", compaction: c, dark } },
+                            Block::Question(step) => rsx! { QuestionRow { key: "{key}", step } },
                             Block::Tools(steps) => rsx! {
                                 ToolGroup {
                                     key: "{key}",
@@ -171,6 +182,8 @@ pub fn ChatView() -> Element {
                     Icon { name: "arrow-down", size: 16 }
                 }
                 if has_pending { PermissionCard {} }
+                if has_question { QuestionCard {} }
+                if read_only { RunningElsewhere {} }
                 Composer {}
             }
         }
@@ -415,6 +428,95 @@ fn UserBubble(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Questions the model asked (AskUserQuestion) and the user's answers.
+#[component]
+fn QuestionRow(step: Step) -> Element {
+    let asked: Vec<String> = ask::parse(&step.args)
+        .map(|qs| qs.into_iter().map(|q| q.question).collect())
+        .unwrap_or_default();
+    let answers = match step.result.as_ref().and_then(|r| r.display.clone()) {
+        Some(Display::Answers { answers }) => answers,
+        _ => Vec::new(),
+    };
+    let n = asked.len().max(answers.len()).max(1);
+    let what = if n == 1 { "a question".to_string() } else { format!("{n} questions") };
+    let failed = step.state == StepState::Error && asked.is_empty();
+    let (dot, head) = match step.state {
+        StepState::Waiting | StepState::Running | StepState::Queued => {
+            ("wait", format!("Asking {what} — waiting for your answer"))
+        }
+        StepState::Done => ("", format!("Asked {what}")),
+        StepState::Interrupted => ("off", format!("Asked {what} · stopped")),
+        StepState::Error if failed => ("err", "Couldn't ask a question".to_string()),
+        StepState::Error => ("off", format!("Asked {what} · dismissed")),
+    };
+    let error = failed.then(|| step.result.as_ref().map(|r| r.content.clone()).unwrap_or_default());
+    let waiting = dot == "wait";
+    rsx! {
+        div { class: "ask-row",
+            div { class: "muted-line static",
+                if dot.is_empty() { Icon { name: "ask", size: 16 } } else { span { class: "step-dot {dot}" } }
+                span { class: "tg-text", "{head}" }
+            }
+            if !answers.is_empty() {
+                div { class: "ask-pairs",
+                    for (i, a) in answers.into_iter().enumerate() {
+                        div { key: "{i}", class: "ask-pair",
+                            span { class: "ask-pair-q", "{a.question}" }
+                            span { class: "ask-pair-a", "{a.answer}" }
+                        }
+                    }
+                }
+            } else if !waiting && !asked.is_empty() {
+                div { class: "ask-pairs",
+                    for (i, q) in asked.into_iter().enumerate() {
+                        div { key: "{i}", class: "ask-pair", span { class: "ask-pair-q", "{q}" } }
+                    }
+                }
+            }
+            if let Some(e) = error { div { class: "step-output err", pre { "{e}" } } }
+        }
+    }
+}
+
+/// Above the composer of a session that can't run now, because another session's
+/// run is active: which one, and a way to go there.
+#[component]
+fn RunningElsewhere() -> Element {
+    let app = use_app();
+    let Some((id, waiting)) = (app.live_status)() else {
+        return rsx! {};
+    };
+    // From the sidebar's list (updated on renames); the parked copy is read
+    // without subscribing to it, since the run writes it many times a second.
+    let title = app
+        .sessions
+        .read()
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.title.clone())
+        .or_else(|| {
+            app.parked
+                .peek()
+                .as_ref()
+                .filter(|p| p.session.id == id)
+                .map(|p| p.session.title.clone())
+        })
+        .unwrap_or_else(|| "Another session".into());
+    let what = if waiting {
+        "is waiting for your answer. This session can't run until that one finishes."
+    } else {
+        "is running. This session is read-only until it finishes."
+    };
+    rsx! {
+        div { class: "elsewhere",
+            if waiting { span { class: "step-dot wait" } } else { Spinner {} }
+            span { class: "elsewhere-text", span { class: "elsewhere-title", "“{title}”" } " {what}" }
+            button { class: "btn small", onclick: move |_| super::actions::open_session(app, &id), "Go to it" }
         }
     }
 }
@@ -740,7 +842,7 @@ fn Streaming(dark: bool, project: std::path::PathBuf) -> Element {
     let run = app.run.read();
     let content = &stream.content;
     let reasoning = &stream.reasoning;
-    let busy_tool = !run.running_tools.is_empty() || run.pending.is_some();
+    let busy_tool = !run.running_tools.is_empty() || run.waiting();
     let since = run.phase.or(run.started);
     // Finished blocks keep their DOM; only the last one (still growing) changes,
     // so WebKit re-lays-out and repaints just that part on each update instead

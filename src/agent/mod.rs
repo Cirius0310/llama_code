@@ -27,6 +27,8 @@ pub enum PermissionReply {
 }
 
 pub type ReplySlot = Arc<Mutex<Option<oneshot::Sender<PermissionReply>>>>;
+/// Where the app sends the user's answers to AskUserQuestion.
+pub type AnswerSlot = Arc<Mutex<Option<oneshot::Sender<tools::ask::QuestionReply>>>>;
 
 #[derive(Debug)]
 pub enum AgentEvent {
@@ -42,6 +44,13 @@ pub enum AgentEvent {
         name: String,
         args: Value,
         reply: ReplySlot,
+    },
+    /// The model asked the user questions (AskUserQuestion); the run waits for
+    /// the answers.
+    Question {
+        id: String,
+        questions: Vec<tools::ask::Question>,
+        reply: AnswerSlot,
     },
     ToolResult {
         id: String,
@@ -321,6 +330,7 @@ You help the user with software engineering tasks in their project by using the 
 - Use Bash to build, run tests and use git. Commands run in a persistent shell rooted at the project. Never start interactive programs.\n\
 - Use WebSearch to find things on the web (Google results with links and snippets) and WebFetch to read pages: documentation, issues, articles, or a URL the user gives you. Search when you don't know the address; fetch directly when you do (docs.rs, the project's repository, the package registry).\n\
 - For tasks with several steps, keep a task list with TodoWrite and update it as you go.\n\
+- When a decision is the user's to make (a choice between approaches, a preference, a requirement the request leaves open), ask with AskUserQuestion instead of guessing. Don't ask what you can find out yourself.\n\
 - After making changes, verify them (build, run tests) when possible, and report results honestly.\n\
 - Don't commit, push, or delete things unless the user asked.\n\
 - When you are done, give a short summary of what changed.\n\n\
@@ -650,28 +660,11 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             let mode = *run.mode.lock().unwrap();
             let decision = decide(mode, name, &args, &run.always_allow);
 
-            let mut output = match decision {
-                Decision::Deny(reason) => ToolOutput::err(reason),
-                Decision::Allow => {
-                    let _ = events.send(AgentEvent::ToolStart {
-                        id: call.id.clone(),
-                    });
-                    execute(&run, name, &call.function.arguments, &args).await
-                }
-                Decision::Ask => {
-                    let (tx, rx) = oneshot::channel();
-                    let slot: ReplySlot = Arc::new(Mutex::new(Some(tx)));
-                    let _ = events.send(AgentEvent::PermissionRequest {
-                        id: call.id.clone(),
-                        name: name.to_string(),
-                        args: args.clone(),
-                        reply: slot,
-                    });
-                    let reply = tokio::select! {
-                        r = rx => r.unwrap_or(PermissionReply::Deny(None)),
-                        _ = cancel.cancelled() => PermissionReply::Deny(None),
-                    };
-                    if cancel.is_cancelled() {
+            let mut output = if name == tools::ask::NAME {
+                match ask_user(&events, &call.id, &args, &cancel).await {
+                    Some(out) => out,
+                    None => {
+                        // Stopped while waiting for the answers.
                         let (m, out) = interrupted(&call.id);
                         run.messages.push(m.clone());
                         run.tool_results.insert(call.id.clone(), out.clone());
@@ -682,26 +675,61 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                         });
                         continue;
                     }
-                    match reply {
-                        PermissionReply::Deny(note) => {
-                            let mut t = format!("The user denied permission to run {name}.");
-                            if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
-                                t.push_str(&format!(" User feedback: {n}"));
-                            } else {
-                                t.push_str(
-                                    " Ask the user how to proceed or try a different approach.",
-                                );
-                            }
-                            ToolOutput::err(t)
-                        }
-                        r => {
-                            if r == PermissionReply::AlwaysAllow {
-                                run.always_allow.extend(rule_keys(name, &args));
-                            }
-                            let _ = events.send(AgentEvent::ToolStart {
+                }
+            } else {
+                match decision {
+                    Decision::Deny(reason) => ToolOutput::err(reason),
+                    Decision::Allow => {
+                        let _ = events.send(AgentEvent::ToolStart {
+                            id: call.id.clone(),
+                        });
+                        execute(&run, name, &call.function.arguments, &args).await
+                    }
+                    Decision::Ask => {
+                        let (tx, rx) = oneshot::channel();
+                        let slot: ReplySlot = Arc::new(Mutex::new(Some(tx)));
+                        let _ = events.send(AgentEvent::PermissionRequest {
+                            id: call.id.clone(),
+                            name: name.to_string(),
+                            args: args.clone(),
+                            reply: slot,
+                        });
+                        let reply = tokio::select! {
+                            r = rx => r.unwrap_or(PermissionReply::Deny(None)),
+                            _ = cancel.cancelled() => PermissionReply::Deny(None),
+                        };
+                        if cancel.is_cancelled() {
+                            let (m, out) = interrupted(&call.id);
+                            run.messages.push(m.clone());
+                            run.tool_results.insert(call.id.clone(), out.clone());
+                            let _ = events.send(AgentEvent::ToolResult {
                                 id: call.id.clone(),
+                                output: out,
+                                message: m,
                             });
-                            execute(&run, name, &call.function.arguments, &args).await
+                            continue;
+                        }
+                        match reply {
+                            PermissionReply::Deny(note) => {
+                                let mut t = format!("The user denied permission to run {name}.");
+                                if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
+                                    t.push_str(&format!(" User feedback: {n}"));
+                                } else {
+                                    t.push_str(
+                                        " Ask the user how to proceed or try a different approach.",
+                                    );
+                                }
+                                ToolOutput::err(t)
+                            }
+                            r => {
+                                if r == PermissionReply::AlwaysAllow {
+                                    run.always_allow.extend(rule_keys(name, &args));
+                                }
+                                let _ = events.send(AgentEvent::ToolStart {
+                                    id: call.id.clone(),
+                                });
+                                execute(&run, name, &call.function.arguments, &args).await
+                            }
                         }
                     }
                 }
@@ -735,6 +763,37 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
         token_ratio: Some(ratio),
         cancelled: cancelled || cancel.is_cancelled(),
     }));
+}
+
+/// Show the model's questions in the app and wait for the user's answers.
+/// `None` when the run was stopped meanwhile.
+async fn ask_user(
+    events: &UnboundedSender<AgentEvent>,
+    id: &str,
+    args: &Value,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<ToolOutput> {
+    let questions = match tools::ask::parse(args) {
+        Ok(q) => q,
+        Err(e) => return Some(ToolOutput::err(e)),
+    };
+    let (tx, rx) = oneshot::channel();
+    let _ = events.send(AgentEvent::Question {
+        id: id.to_string(),
+        questions: questions.clone(),
+        reply: Arc::new(Mutex::new(Some(tx))),
+    });
+    let reply = tokio::select! {
+        r = rx => r.ok(),
+        _ = cancel.cancelled() => None,
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(match reply {
+        Some(tools::ask::QuestionReply::Answered(a)) => tools::ask::answered(&questions, &a),
+        _ => tools::ask::dismissed(),
+    })
 }
 
 /// Run a tool. History reads the conversation, which the agent loop owns.
@@ -1306,6 +1365,82 @@ mod tests {
             "{result}"
         );
         assert!(!res.tool_results["call-h"].is_error);
+    }
+
+    const ASK: &str = r#"{"questions":[{"question":"Which database?","header":"Database","options":[{"label":"PostgreSQL"},{"label":"SQLite"}]}]}"#;
+
+    /// Run the agent, answering its questions with `answer` (and failing on any
+    /// permission prompt); with `None`, the run is stopped when they arrive.
+    async fn run_answering(
+        run: AgentRun,
+        answer: Option<tools::ask::QuestionReply>,
+    ) -> (RunResult, Vec<Vec<tools::ask::Question>>) {
+        let cancel = run.ctx.cancel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(super::run(run, tx));
+        let mut asked = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::Question { questions, reply, .. } => {
+                    asked.push(questions);
+                    match &answer {
+                        Some(a) => {
+                            let _ = reply.lock().unwrap().take().unwrap().send(a.clone());
+                        }
+                        None => cancel.cancel(),
+                    }
+                }
+                AgentEvent::PermissionRequest { name, .. } => panic!("asked permission for {name}"),
+                AgentEvent::Finished(r) => return (r, asked),
+                _ => {}
+            }
+        }
+        panic!("agent ended without Finished");
+    }
+
+    #[tokio::test]
+    async fn questions_wait_for_the_users_answers() {
+        let (url, seen) = mock_server(|_, idx| match idx {
+            0 => Reply::Call(tools::ask::NAME, ASK),
+            _ => Reply::Text("Using SQLite.", 100),
+        })
+        .await;
+        let (mut run, _d) = agent(url, vec![ChatMessage::user("set up storage")], 32_000);
+        // Asking is allowed in every mode, plan mode too, without a prompt.
+        run.mode = Arc::new(Mutex::new(PermissionMode::Plan));
+        let (res, asked) = run_answering(
+            run,
+            Some(tools::ask::QuestionReply::Answered(vec!["SQLite".into()])),
+        )
+        .await;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0][0].header, "Database");
+        let out = &res.tool_results["call-h"];
+        assert!(!out.is_error);
+        assert!(matches!(&out.display, Some(tools::Display::Answers { answers }) if answers[0].answer == "SQLite"));
+        let reqs = seen.lock().unwrap().clone();
+        assert!(sent_text(&reqs[1]).contains(r#"\"Which database?\"=\"SQLite\""#), "{}", sent_text(&reqs[1]));
+        assert!(!res.cancelled);
+    }
+
+    #[tokio::test]
+    async fn bad_questions_are_sent_back_and_stop_interrupts_waiting() {
+        let (url, _) = mock_server(|_, idx| match idx {
+            0 => Reply::Call(tools::ask::NAME, r#"{"questions":[{"question":"Sure?","options":["Yes"]}]}"#),
+            _ => Reply::Text("ok", 10),
+        })
+        .await;
+        let (run, _d) = agent(url, vec![ChatMessage::user("go")], 32_000);
+        let (res, asked) = run_answering(run, Some(tools::ask::QuestionReply::Dismissed)).await;
+        assert!(asked.is_empty(), "an invalid call isn't shown");
+        assert!(res.tool_results["call-h"].content.contains("2 to 4 options"));
+
+        let (url, _) = mock_server(|_, _| Reply::Call(tools::ask::NAME, ASK)).await;
+        let (run, _d) = agent(url, vec![ChatMessage::user("go")], 32_000);
+        let (res, asked) = run_answering(run, None).await;
+        assert_eq!(asked.len(), 1);
+        assert!(res.cancelled);
+        assert!(res.tool_results["call-h"].content.contains("interrupted by the user"));
     }
 
     #[test]

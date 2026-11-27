@@ -4407,6 +4407,300 @@ fn working_indicator_follows_the_run() {
     h.screenshot("done");
 }
 
+/// `Opts::env` that points the app at a `serve_chat` server.
+fn chat_env(port: u16) -> &'static [(&'static str, &'static str)] {
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]))
+}
+
+/// A finished reply in a `serve_chat` answer.
+fn sse_reply(text: &str) -> String {
+    use serde_json::json;
+    sse(&[
+        json!({"choices":[{"delta":{"content":text}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":20}}),
+    ])
+}
+
+/// A tool call in a `serve_chat` answer.
+fn sse_call(id: &str, name: &str, args: &Value) -> String {
+    use serde_json::json;
+    sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":40}}),
+    ])
+}
+
+/// The title request's answer: "Counting" for the counting session, else the
+/// title the session already has (so a test can find it by name).
+fn title_for(req: &Value, rules: &[(&str, &str)]) -> String {
+    let text = req["messages"].to_string();
+    let title = rules
+        .iter()
+        .find(|(needle, _)| text.contains(needle))
+        .map_or("Untitled", |(_, t)| t);
+    sse_reply(title)
+}
+
+/// While a run streams, other sessions open read-only: the composer takes text
+/// but doesn't send it, messages can't be rewound, and a notice links back to the
+/// running session, which keeps streaming out of sight and shows its live state
+/// when it's opened again. Once the run ends, the drafted message can be sent.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn sessions_open_read_only_during_a_run() {
+    use serde_json::json;
+    let (port, _seen) = serve_chat(|req, idx| {
+        if req.get("tools").is_none() {
+            return title_for(req, &[("Count slowly", "Counting"), ("Earlier question", "Earlier work")]);
+        }
+        match idx {
+            0 => {
+                sse_events(&[json!({"choices":[{"delta":{"content":"Counting: one, "}}]})])
+                    + &sse_pause(8000)
+                    + &sse_reply("two, three.")
+            }
+            _ => sse_reply("Noted for the earlier work."),
+        }
+    });
+    let Some(mut h) = Harness::start(
+        "read-only",
+        Opts { mode: "bypass", with_model: true, env: chat_env(port), ..Default::default() },
+    ) else {
+        return;
+    };
+    h.open_saved_session(
+        "earlier",
+        "Earlier work",
+        json!([{"role": "user", "content": "Earlier question"}, {"role": "assistant", "content": "Earlier answer."}]),
+    );
+    h.click_text(".side-item", "New");
+    h.wait_js("new session", "!document.querySelector('.user-bubble')", 10);
+    h.send_prompt("Count slowly.");
+    h.wait_js(
+        "reply streaming",
+        "document.querySelector('.transcript')?.textContent.includes('Counting: one') && !!document.querySelector('.cmp-icon.stop')",
+        15,
+    );
+
+    // Another session opens while the reply streams.
+    h.click_text(".side-session", "Earlier work");
+    h.wait_js(
+        "earlier session shown",
+        "document.querySelector('.transcript')?.textContent.includes('Earlier answer.')",
+        10,
+    );
+    assert!(h.js_bool("!document.querySelector('.cmp-icon.stop') && !document.querySelector('.transcript .clay-spinner')"));
+    let notice = h.js("return document.querySelector('.elsewhere')?.textContent ?? null;");
+    let notice = notice.as_str().unwrap_or_default();
+    assert!(notice.contains("“Count slowly.”") && notice.contains("is running"), "{notice}");
+    assert!(
+        h.js_bool("[...document.querySelectorAll('.side-session')].some(r => r.textContent.includes('Count slowly') && r.querySelector('.side-status .clay-spinner'))"),
+        "the running session is marked in the sidebar"
+    );
+    assert!(h.js_bool("!document.querySelector('.transcript .msg-btn[aria-label=\"Rewind to here\"]')"), "no rewinding");
+    assert!(h.js_bool("!document.querySelector('.side-item').disabled"), "New works");
+    // Typing works; sending waits for the run.
+    h.click(".cmp-input");
+    h.type_text("Add a note to the earlier work.");
+    h.key("Return");
+    sleep(Duration::from_millis(400));
+    assert!(h.js_bool(
+        "document.getElementById('cmp-input').value === 'Add a note to the earlier work.' && document.querySelectorAll('.user-bubble').length === 1 && document.querySelector('.cmp-send').disabled"
+    ));
+    h.screenshot("read-only");
+
+    // Back to the running session: its live reply and Stop are there, and the
+    // draft stays with the session it was written in.
+    h.click_text(".elsewhere button", "Go to it");
+    h.wait_js(
+        "running session again",
+        "!!document.querySelector('.cmp-icon.stop') && document.querySelector('.transcript')?.textContent.includes('Counting: one') && !document.querySelector('.elsewhere')",
+        10,
+    );
+    h.wait_js("its own empty draft", "document.getElementById('cmp-input').value === ''", 5);
+    h.screenshot("live-again");
+
+    // Away again; the run ends out of sight.
+    h.click_text(".side-session", "Earlier work");
+    h.wait_js("earlier session again", "document.querySelector('.transcript')?.textContent.includes('Earlier answer.')", 10);
+    h.wait_js(
+        "run finished out of sight",
+        "!document.querySelector('.elsewhere') && !document.querySelector('.side-status')",
+        20,
+    );
+    // The drafted message is still there and can go now.
+    h.wait_js(
+        "send ready",
+        "document.getElementById('cmp-input').value === 'Add a note to the earlier work.' && !document.querySelector('.cmp-send').disabled",
+        5,
+    );
+    h.click(".cmp-input");
+    h.key("Return");
+    h.wait_js(
+        "note answered",
+        "document.querySelector('.transcript')?.textContent.includes('Noted for the earlier work.')",
+        15,
+    );
+    h.wait_idle(10);
+
+    // The other session kept its whole reply.
+    h.click_text(".side-session", "Counting");
+    h.wait_js(
+        "whole reply kept",
+        "document.querySelector('.transcript')?.textContent.includes('Counting: one, two, three.')",
+        10,
+    );
+    h.screenshot("done");
+}
+
+/// The model asks questions with choices (AskUserQuestion), without a permission
+/// prompt: a card above the composer with a tab per question, number keys,
+/// checkboxes for several answers and "Other" for the user's own text. The
+/// answers go back to the model and stay in the transcript. A session waiting
+/// for answers says so from other sessions, and a skipped question tells the
+/// model it was dismissed.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn model_asks_questions_with_choices() {
+    use serde_json::json;
+    let (port, seen) = serve_chat(|req, idx| {
+        if req.get("tools").is_none() {
+            return title_for(req, &[("Set up the storage", "Storage setup"), ("Earlier question", "Earlier work")]);
+        }
+        match idx {
+            0 => sse_call(
+                "call_ask",
+                "AskUserQuestion",
+                &json!({"questions": [
+                    {"question": "Which database should the app use?", "header": "Database", "options": [
+                        {"label": "PostgreSQL (Recommended)", "description": "A server; best for several users"},
+                        {"label": "SQLite", "description": "A single file next to the app"}
+                    ]},
+                    {"question": "Which features do you want?", "header": "Features", "multiSelect": true, "options": [
+                        {"label": "Auth"}, {"label": "Billing"}, {"label": "Search"}
+                    ]}
+                ]}),
+            ),
+            1 => sse_reply("Using SQLite with Auth and Export."),
+            2 => sse_call(
+                "call_port",
+                "AskUserQuestion",
+                &json!({"questions": [{"question": "Which port should the server use?", "options": ["8080 (Recommended)", "3000"]}]}),
+            ),
+            _ => sse_reply("Going with 8080."),
+        }
+    });
+    let Some(mut h) = Harness::start(
+        "ask-question",
+        // Ask mode: questions never need permission.
+        Opts { with_model: true, env: chat_env(port), ..Default::default() },
+    ) else {
+        return;
+    };
+    h.open_saved_session(
+        "earlier",
+        "Earlier work",
+        json!([{"role": "user", "content": "Earlier question"}, {"role": "assistant", "content": "Earlier answer."}]),
+    );
+    h.click_text(".side-item", "New");
+    h.wait_js("new session", "!document.querySelector('.user-bubble')", 10);
+    h.send_prompt("Set up the storage.");
+    h.wait_js("question card", "!!document.querySelector('.ask-card')", 15);
+    assert!(h.js_bool("!document.querySelector('.perm-card')"), "no permission prompt");
+    let tabs = h.js("return [...document.querySelectorAll('.ask-tab')].map(t => t.textContent);");
+    assert_eq!(tabs, json!(["Database", "Features"]));
+    assert_eq!(
+        h.js("return document.querySelector('.ask-q').textContent;"),
+        json!("Which database should the app use?")
+    );
+    let labels = h.js("return [...document.querySelectorAll('.ask-option .ask-label')].map(e => e.textContent);");
+    assert_eq!(labels, json!(["PostgreSQL (Recommended)", "SQLite"]));
+    assert!(h.js_bool("document.querySelector('.ask-option .ask-desc').textContent === 'A server; best for several users'"));
+    assert!(h.js_bool("!!document.querySelector('.ask-option.other .ask-other')"), "Other is offered");
+    assert!(h.js_bool(
+        "document.querySelector('.transcript .ask-row')?.textContent.includes('Asking 2 questions — waiting for your answer')"
+    ));
+    h.wait_js("card focused", "document.activeElement?.classList.contains('ask-card')", 5);
+    h.screenshot("question");
+
+    // From another session: the waiting session is marked, and the notice says so.
+    h.click_text(".side-session", "Earlier work");
+    h.wait_js("earlier session shown", "document.querySelector('.transcript')?.textContent.includes('Earlier answer.')", 10);
+    assert!(h.js_bool("!document.querySelector('.ask-card')"));
+    assert!(h.js_bool("document.querySelector('.elsewhere')?.textContent.includes('is waiting for your answer')"));
+    assert!(h.js_bool(
+        "[...document.querySelectorAll('.side-session')].some(r => r.textContent.includes('Set up the storage') && r.querySelector('.side-status .step-dot.wait'))"
+    ));
+    h.screenshot("waiting-elsewhere");
+    h.click_text(".elsewhere button", "Go to it");
+    h.wait_js("question card again", "!!document.querySelector('.ask-card')", 10);
+    h.wait_js("card focused again", "document.activeElement?.classList.contains('ask-card')", 5);
+
+    // "2" picks SQLite and moves on to the next question.
+    h.key("2");
+    h.wait_js(
+        "second question",
+        "document.querySelector('.ask-tab.active')?.textContent === 'Features' && !!document.querySelector('.ask-tab .icon')",
+        5,
+    );
+    assert!(h.js_bool("document.querySelector('.ask-hint')?.textContent === 'Choose all that apply'"));
+    h.click_text(".ask-option", "Auth");
+    h.wait_js("Auth checked", "[...document.querySelectorAll('.ask-option.picked')].some(o => o.textContent.includes('Auth'))", 5);
+    h.click(".ask-other");
+    h.type_text("Export");
+    h.wait_js(
+        "submit ready",
+        "(() => { const b = document.querySelector('.ask-actions .btn.primary'); return b && !b.disabled && b.textContent === 'Submit'; })()",
+        5,
+    );
+    h.screenshot("answered");
+    h.click(".ask-actions .btn.primary");
+    h.wait_js(
+        "reply after answers",
+        "document.querySelector('.transcript')?.textContent.includes('Using SQLite with Auth and Export.')",
+        15,
+    );
+    h.wait_idle(10);
+    assert!(h.js_bool("!document.querySelector('.ask-card')"));
+    assert!(h.js_bool("document.querySelector('.ask-row .muted-line')?.textContent === 'Asked 2 questions'"));
+    let answers = h.js("return [...document.querySelectorAll('.ask-row .ask-pair-a')].map(e => e.textContent);");
+    assert_eq!(answers, json!(["SQLite", "Auth, Export"]));
+    let tool_msg = |req: &Value, id: &str| -> String {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .map(|m| m["content"].to_string())
+            .unwrap_or_default()
+    };
+    let reqs: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r.get("tools").is_some()).cloned().collect();
+    let sent = tool_msg(&reqs[1], "call_ask");
+    assert!(
+        sent.contains(r#"\"Which database should the app use?\"=\"SQLite\""#)
+            && sent.contains(r#"\"Which features do you want?\"=\"Auth, Export\""#),
+        "{sent}"
+    );
+
+    // Skipping tells the model the question was dismissed.
+    h.send_prompt("Start the server.");
+    h.wait_js("port question", "document.querySelector('.ask-q')?.textContent === 'Which port should the server use?'", 15);
+    assert!(h.js_bool("!document.querySelector('.ask-tabs')"), "one question: no tabs");
+    h.click_text(".ask-actions .btn", "Skip");
+    h.wait_js("reply after skipping", "document.querySelector('.transcript')?.textContent.includes('Going with 8080.')", 15);
+    h.wait_idle(10);
+    assert!(h.js_bool(
+        "[...document.querySelectorAll('.ask-row .muted-line')].pop()?.textContent === 'Asked a question · dismissed'"
+    ));
+    let reqs: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r.get("tools").is_some()).cloned().collect();
+    assert!(tool_msg(&reqs[3], "call_port").contains("dismissed the questions"));
+    sleep(Duration::from_millis(400));
+    h.screenshot("done");
+}
+
 /// While llama.cpp builds, the banner shows the building indicator (dots laid
 /// like bricks) and a sweep over "Building llama.cpp"; the build here is a fake
 /// `git clone` that prints a few lines and fails, in a temporary data dir.

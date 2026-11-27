@@ -99,10 +99,42 @@ pub fn Composer() -> Element {
     let mut text = use_signal(String::new);
     let mut images = use_signal(Vec::<String>::new);
     let running = (app.running)();
+    // Another session's run is active: this one can be typed in, not sent.
+    let read_only = (app.read_only)();
     let queue = app.queue.read().clone();
     let core_a = core.clone();
     let core_b = core.clone();
-    let can_send = !text.read().trim().is_empty() || !images.read().is_empty();
+    let can_send =
+        !read_only && (!text.read().trim().is_empty() || !images.read().is_empty());
+
+    // Each session keeps its own unsent text and images: a message drafted in a
+    // read-only session mustn't go to the running one when the user switches.
+    let mut drafts = use_signal(std::collections::HashMap::<String, Draft>::new);
+    let mut draft_of = use_signal(|| app.session_id.peek().clone());
+    use_effect(move || {
+        let id = (app.session_id)();
+        let left = draft_of.peek().clone();
+        if id == left {
+            return;
+        }
+        let draft = Draft {
+            text: text.peek().clone(),
+            images: images.peek().clone(),
+        };
+        let next = {
+            let mut d = drafts.write();
+            if draft.text.trim().is_empty() && draft.images.is_empty() {
+                d.remove(&left);
+            } else {
+                d.insert(left, draft);
+            }
+            d.remove(&id).unwrap_or_default()
+        };
+        set_input_value("cmp-input", &next.text);
+        text.set(next.text);
+        images.set(next.images);
+        draft_of.set(id);
+    });
 
     // Paste / drag-and-drop listener (installed once).
     use_hook(move || {
@@ -124,6 +156,10 @@ pub fn Composer() -> Element {
             images: images(),
         };
         if draft.text.trim().is_empty() && draft.images.is_empty() {
+            return;
+        }
+        // Kept in the composer until the other session's run ends.
+        if *app.read_only.peek() {
             return;
         }
         if !draft.images.is_empty()
@@ -168,6 +204,9 @@ pub fn Composer() -> Element {
                                         text.set(String::new());
                                         set_input_value("cmp-input", "");
                                         let d = Draft { text: cmd.to_string(), images: Vec::new() };
+                                        if *app.read_only.peek() {
+                                            return;
+                                        }
                                         if app.run.read().running {
                                             app.queue.write().push(d);
                                         } else {
@@ -263,7 +302,7 @@ pub fn Composer() -> Element {
                     textarea {
                         class: "cmp-input",
                         rows: "1",
-                        placeholder: if running { "Enter to queue" } else { "Describe a task or ask a question" },
+                        placeholder: if running { "Enter to queue" } else if read_only { "Write your next message; send it once the other session finishes" } else { "Describe a task or ask a question" },
                         id: "cmp-input",
                         autofocus: true,
                         oninput: move |e| text.set(e.value()),

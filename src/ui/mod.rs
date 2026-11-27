@@ -13,6 +13,7 @@ mod markdown;
 mod models;
 mod panes;
 mod permission;
+mod question;
 mod presentation;
 mod settings;
 mod sidebar;
@@ -103,6 +104,9 @@ fn App() -> Element {
             .map_or((Vec::new(), 0), |s| (vec![s.id.clone()], 0));
         let session = Signal::new(restored.unwrap_or_else(|| Session::new(project)));
         let run = Signal::new(state::RunState::default());
+        let live = Signal::new(None::<String>);
+        let parked = Signal::new(None::<state::Parked>);
+        let session_id = Memo::new(move || session.read().id.clone());
         AppState {
             config: Signal::new(initial.clone()),
             sessions: Signal::new(Session::list()),
@@ -110,7 +114,24 @@ fn App() -> Element {
             run,
             stream: Signal::new(Default::default()),
             running: Memo::new(move || run.read().running),
-            session_id: Memo::new(move || session.read().id.clone()),
+            live,
+            parked,
+            read_only: Memo::new(move || {
+                live.read().as_ref().is_some_and(|id| *id != session_id())
+            }),
+            live_status: Memo::new(move || {
+                let id = live.read().clone()?;
+                let waiting = if id == session_id() {
+                    run.read().waiting()
+                } else {
+                    parked
+                        .read()
+                        .as_ref()
+                        .is_some_and(|p| p.session.id == id && p.run.waiting())
+                };
+                Some((id, waiting))
+            }),
+            session_id,
             server: Signal::new(ServerStatus::Stopped),
             build: Signal::new(BuildState {
                 installed: build::installed_sha(),
@@ -213,13 +234,14 @@ fn App() -> Element {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
     });
-    // Wake the agent when a background task of the open session ends while it's idle.
+    // Wake the agent when a background task of the open session ends while it's
+    // idle (or, if another session's run is active, once that ends).
     {
         let core = core_wake;
         use_effect(move || {
             let _ = app.tasks_rev.read();
             let _ = (app.session_id)();
-            if !(app.running)() {
+            if app.live.read().is_none() {
                 actions::wake(app, core.clone());
             }
         });

@@ -8,7 +8,8 @@ use dioxus::core::spawn_forever;
 use tokio_util::sync::CancellationToken;
 
 use super::state::{
-    AppState, Core, DownloadState, Draft, PendingPermission, RunState, ServerStatus, View,
+    AppState, Core, DownloadState, Draft, Parked, PendingPermission, PendingQuestion, RunState,
+    ServerStatus, StreamState, View,
 };
 use crate::agent::{self, AgentEvent, AgentRun, PermissionReply};
 use crate::llama::build;
@@ -69,48 +70,155 @@ pub fn image_support_error(cfg: &crate::config::Config) -> Option<String> {
     None
 }
 
+/// The session a run works on, wherever its state is: in the open session's
+/// signals while it's shown, in `AppState::parked` while the user looks at
+/// another session.
+#[derive(Clone)]
+struct Live {
+    app: AppState,
+    id: String,
+}
+
+impl Live {
+    /// The open session.
+    fn shown(app: AppState) -> Live {
+        let id = app.session.peek().id.clone();
+        Live { app, id }
+    }
+
+    fn is_shown(&self) -> bool {
+        self.app.session.peek().id == self.id
+    }
+
+    fn parked<R>(&self, f: impl FnOnce(&mut Parked) -> R) -> R {
+        let mut parked = self.app.parked;
+        let mut w = parked.write();
+        match w.as_mut().filter(|p| p.session.id == self.id) {
+            Some(p) => f(p),
+            // Neither shown nor parked (it can't be: a running session can't be
+            // deleted): the update goes nowhere.
+            None => f(&mut Parked::new(Session::new(PathBuf::new()))),
+        }
+    }
+
+    fn peek_parked<R>(&self, f: impl FnOnce(Option<&Parked>) -> R) -> R {
+        let p = self.app.parked.peek();
+        f(p.as_ref().filter(|p| p.session.id == self.id))
+    }
+
+    fn session<R>(&self, f: impl FnOnce(&mut Session) -> R) -> R {
+        if self.is_shown() {
+            let mut s = self.app.session;
+            return f(&mut s.write());
+        }
+        self.parked(|p| f(&mut p.session))
+    }
+
+    fn run<R>(&self, f: impl FnOnce(&mut RunState) -> R) -> R {
+        if self.is_shown() {
+            let mut r = self.app.run;
+            return f(&mut r.write());
+        }
+        self.parked(|p| f(&mut p.run))
+    }
+
+    fn stream<R>(&self, f: impl FnOnce(&mut StreamState) -> R) -> R {
+        if self.is_shown() {
+            let mut s = self.app.stream;
+            return f(&mut s.write());
+        }
+        self.parked(|p| f(&mut p.stream))
+    }
+
+    fn queue<R>(&self, f: impl FnOnce(&mut Vec<Draft>) -> R) -> R {
+        if self.is_shown() {
+            let mut q = self.app.queue;
+            return f(&mut q.write());
+        }
+        self.parked(|p| f(&mut p.queue))
+    }
+
+    /// Read the session without subscribing to it or marking it changed.
+    fn peek_session<R>(&self, f: impl FnOnce(&Session) -> R) -> R {
+        if self.is_shown() {
+            return f(&self.app.session.peek());
+        }
+        self.peek_parked(|p| match p {
+            Some(p) => f(&p.session),
+            None => f(&Session::new(PathBuf::new())),
+        })
+    }
+
+    fn peek_run<R>(&self, f: impl FnOnce(&RunState) -> R) -> R {
+        if self.is_shown() {
+            return f(&self.app.run.peek());
+        }
+        self.peek_parked(|p| match p {
+            Some(p) => f(&p.run),
+            None => f(&RunState::default()),
+        })
+    }
+
+    fn peek_tool(&self) -> Option<String> {
+        if self.is_shown() {
+            return self.app.stream.peek().tool.clone();
+        }
+        self.peek_parked(|p| p.and_then(|p| p.stream.tool.clone()))
+    }
+}
+
 /// Handle composer input: run a slash command or send it to the agent.
 pub fn submit(app: AppState, core: Arc<Core>, draft: Draft) {
+    submit_to(Live::shown(app), core, draft);
+}
+
+fn submit_to(live: Live, core: Arc<Core>, draft: Draft) {
+    let app = live.app;
     if !draft.images.is_empty() {
-        if let Some(e) = image_support_error(&app.config.read()) {
-            let mut run = app.run;
-            run.write().error = Some(e);
+        if let Some(e) = image_support_error(&app.config.peek()) {
+            live.run(|r| r.error = Some(e));
             return;
         }
-        return send_message(app, core, draft);
+        return send_to(live, core, draft);
     }
-    let text = draft.text.clone();
-    match parse_command(&text) {
-        Some(("/compact", focus)) => compact_now(app, core, Some(focus).filter(|f| !f.is_empty())),
-        Some(("/clear", _)) => {
-            let p = app.session.read().project.clone();
+    match parse_command(&draft.text) {
+        Some(("/compact", focus)) => compact(live, core, Some(focus).filter(|f| !f.is_empty())),
+        // A new session replaces the open one, so not for a session out of sight.
+        Some(("/clear", _)) if live.is_shown() => {
+            let p = live.peek_session(|s| s.project.clone());
             new_session(app, Some(p));
         }
-        _ => send_message(app, core, draft),
+        Some(("/clear", _)) => {}
+        _ => send_to(live, core, draft),
     }
 }
 
 pub fn send_message(app: AppState, core: Arc<Core>, draft: Draft) {
+    send_to(Live::shown(app), core, draft);
+}
+
+/// Add the user's message to `live`'s session and run the agent on it.
+fn send_to(live: Live, core: Arc<Core>, draft: Draft) {
     let text = draft.text.trim().to_string();
-    if (text.is_empty() && draft.images.is_empty()) || app.run.read().running {
+    let mut app = live.app;
+    if (text.is_empty() && draft.images.is_empty()) || app.busy() {
         return;
     }
-    let mut session = app.session;
-    let mut app = app;
-
-    let project = session.read().project.clone();
+    let project = live.peek_session(|s| s.project.clone());
     let mut msg = ChatMessage::user(with_file_refs(&text, &project));
     msg.images = draft.images;
-    session.write().messages.push(msg);
-    let _ = session.write().save();
+    live.session(|s| {
+        s.messages.push(msg);
+        let _ = s.save();
+    });
     app.refresh_sessions();
-    start_run(app, core);
+    start_run(live, core);
 }
 
 /// A background task of the open session ended while the agent was idle: tell
 /// the model and let it carry on (as Claude Code does).
 pub fn wake(app: AppState, core: Arc<Core>) {
-    if app.run.peek().running {
+    if app.busy() {
         return;
     }
     let id = app.session.peek().id.clone();
@@ -121,10 +229,12 @@ pub fn wake(app: AppState, core: Arc<Core>) {
     if notices.is_empty() {
         return;
     }
-    let mut session = app.session;
-    session.write().messages.extend(notices);
-    let _ = session.write().save();
-    start_run(app, core);
+    let live = Live::shown(app);
+    live.session(|s| {
+        s.messages.extend(notices);
+        let _ = s.save();
+    });
+    start_run(live, core);
 }
 
 /// How often streamed text is pushed to the view.
@@ -156,21 +266,19 @@ impl DeltaBuf {
     }
 
     /// Append the buffered text to the live reply (one signal write).
-    fn flush(&mut self, app: AppState) {
+    fn flush(&mut self, live: &Live) {
         if self.is_empty() {
             return;
         }
-        let (mut stream, mut run) = (app.stream, app.run);
-        let started = {
-            let mut s = stream.write();
+        let started = live.stream(|s| {
             let started = (s.content.is_empty() && !self.content.is_empty())
                 || (s.reasoning.is_empty() && !self.reasoning.is_empty());
             s.reasoning.push_str(&self.reasoning);
             s.content.push_str(&self.content);
             started
-        };
+        });
         if started {
-            run.write().new_phase();
+            live.run(|r| r.new_phase());
         }
         self.content.clear();
         self.reasoning.clear();
@@ -178,76 +286,84 @@ impl DeltaBuf {
     }
 }
 
-/// Send the next queued message, if any.
-fn send_queued(app: AppState, core: Arc<Core>) {
-    let mut queue = app.queue;
-    if app.run.peek().running || queue.peek().is_empty() {
+/// A run of `live` ended. Messages typed meanwhile go out now (unless the user
+/// pressed Stop); otherwise the app is free for a run in any session.
+fn run_ended(live: &Live, core: Arc<Core>, send_next: bool) {
+    let mut app = live.app;
+    app.live.set(None);
+    if send_next && !app.busy() {
+        let next = live.queue(|q| (!q.is_empty()).then(|| q.remove(0)));
+        if let Some(next) = next {
+            submit_to(live.clone(), core, next);
+        }
+    }
+    if app.busy() {
         return;
     }
-    let next = queue.write().remove(0);
-    submit(app, core, next);
+    // A parked session that's done is on disk; keep it only for an error or
+    // queued messages to show when it's opened again.
+    let drop_parked = live.peek_parked(|p| {
+        p.is_some_and(|p| p.run.error.is_none() && p.queue.is_empty())
+    });
+    if drop_parked {
+        app.parked.set(None);
+    }
 }
 
-/// Run the agent on the open session as it stands.
-fn start_run(app: AppState, core: Arc<Core>) {
-    let mut session = app.session;
-    let mut run = app.run;
-    let mut stream = app.stream;
-    let mut app = app;
-    let cancel = CancellationToken::new();
-    *run.write() = RunState {
-        running: true,
-        started: Some(std::time::Instant::now()),
-        phase: Some(std::time::Instant::now()),
-        status: Some("Preparing…".into()),
-        cancel: Some(cancel.clone()),
-        ..Default::default()
-    };
-    stream.set(Default::default());
+/// The run is over before the agent started (no server, or stopped while the
+/// model loaded).
+fn run_failed(live: &Live, core: Arc<Core>, error: Option<String>) {
+    live.run(|w| {
+        w.running = false;
+        w.status = None;
+        w.cancel = None;
+        w.started = None;
+        w.phase = None;
+        if error.is_some() {
+            w.error = error;
+        }
+    });
+    run_ended(live, core, false);
+}
 
-    let cfg = app.config.read().clone();
+/// Run the agent on `live`'s session as it stands.
+fn start_run(live: Live, core: Arc<Core>) {
+    let mut app = live.app;
+    app.live.set(Some(live.id.clone()));
+    let cancel = CancellationToken::new();
+    live.run(|r| {
+        *r = RunState {
+            running: true,
+            started: Some(std::time::Instant::now()),
+            phase: Some(std::time::Instant::now()),
+            status: Some("Preparing…".into()),
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        }
+    });
+    live.stream(|s| *s = Default::default());
+
+    let cfg = app.config.peek().clone();
     // Not tied to the component that started it: leaving the chat view (e.g. for
     // the Models page) must not drop the run's event loop.
     spawn_forever(async move {
-        let fail = move |msg: String| {
-            let mut run = run;
-            let mut w = run.write();
-            w.running = false;
-            w.status = None;
-            w.cancel = None;
-            w.error = Some(msg);
-        };
-        let info = match start_server(app, core.clone(), &cfg, &cancel).await {
+        let info = match start_server(&live, core.clone(), &cfg, &cancel).await {
             Ok(i) => i,
-            Err(_) if cancel.is_cancelled() => {
-                // Stopped while the model was loading: back to idle, no error.
-                let mut w = run.write();
-                w.running = false;
-                w.status = None;
-                w.cancel = None;
-                return;
-            }
-            Err(e) => {
-                fail(e);
-                return;
-            }
+            // Stopped while the model was loading: back to idle, no error.
+            Err(_) if cancel.is_cancelled() => return run_failed(&live, core, None),
+            Err(e) => return run_failed(&live, core, Some(e)),
         };
         let model_name = model_alias(&info.model);
         server_ready(app, model_name.clone(), info.n_ctx);
         if cancel.is_cancelled() {
-            let mut w = run.write();
-            w.running = false;
-            w.status = None;
-            w.cancel = None;
-            return;
+            return run_failed(&live, core, None);
         }
-        {
-            let mut w = run.write();
+        live.run(|w| {
             w.status = None;
             w.new_phase();
-        }
+        });
 
-        let snapshot = session.read().clone();
+        let snapshot = live.peek_session(|s| s.clone());
         let session_id = snapshot.id.clone();
         let mut ctx = core.tool_context(&snapshot.id, &snapshot.project);
         ctx.cancel = cancel.clone();
@@ -273,7 +389,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
             mode: core.mode.clone(),
             ctx,
         };
-        session.write().model = Some(model_name);
+        live.session(|s| s.model = Some(model_name));
         let base_url = agent_run.base_url.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let agent_task = tokio::spawn(agent::run(agent_run, tx));
@@ -289,7 +405,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
                 tokio::select! {
                     ev = rx.recv() => ev,
                     _ = tokio::time::sleep_until(buf.deadline()) => {
-                        buf.flush(app);
+                        buf.flush(&live);
                         continue;
                     }
                 }
@@ -299,57 +415,67 @@ fn start_run(app: AppState, core: Arc<Core>) {
                 AgentEvent::ContentDelta(t) => {
                     buf.content.push_str(&t);
                     if buf.due() {
-                        buf.flush(app);
+                        buf.flush(&live);
                     }
                     continue;
                 }
                 AgentEvent::ReasoningDelta(t) => {
                     buf.reasoning.push_str(&t);
                     if buf.due() {
-                        buf.flush(app);
+                        buf.flush(&live);
                     }
                     continue;
                 }
-                _ => buf.flush(app),
+                _ => buf.flush(&live),
             }
             match ev {
                 AgentEvent::ContentDelta(_) | AgentEvent::ReasoningDelta(_) => {}
                 AgentEvent::ToolCallStreaming(name) => {
-                    if stream.peek().tool.as_deref() != Some(name.as_str()) {
-                        run.write().new_phase();
-                        stream.write().tool = Some(name);
+                    if live.peek_tool().as_deref() != Some(name.as_str()) {
+                        live.run(|r| r.new_phase());
+                        live.stream(|s| s.tool = Some(name));
                     }
                 }
                 AgentEvent::AssistantMessage(m) => {
-                    session.write().messages.push(m);
-                    run.write().new_phase();
-                    stream.set(Default::default());
+                    live.session(|s| s.messages.push(m));
+                    live.run(|r| r.new_phase());
+                    live.stream(|s| *s = Default::default());
                 }
-                AgentEvent::ToolStart { id } => {
-                    let mut w = run.write();
+                AgentEvent::ToolStart { id } => live.run(|w| {
                     w.tool_started.insert(id.clone(), std::time::Instant::now());
                     w.running_tools.insert(id);
-                }
+                }),
                 AgentEvent::PermissionRequest {
                     id,
                     name,
                     args,
                     reply,
-                } => {
-                    run.write().pending = Some(PendingPermission {
+                } => live.run(|w| {
+                    w.pending = Some(PendingPermission {
                         id,
                         name,
                         args,
                         reply,
-                    });
-                }
+                    })
+                }),
+                AgentEvent::Question {
+                    id,
+                    questions,
+                    reply,
+                } => live.run(|w| {
+                    w.new_phase();
+                    w.question = Some(PendingQuestion {
+                        id,
+                        questions,
+                        reply,
+                    })
+                }),
                 AgentEvent::ToolResult {
                     id,
                     output,
                     message,
                 } => {
-                    {
-                        let mut w = run.write();
+                    live.run(|w| {
                         w.running_tools.remove(&id);
                         if w.running_tools.is_empty() {
                             w.new_phase();
@@ -357,53 +483,55 @@ fn start_run(app: AppState, core: Arc<Core>) {
                         if w.pending.as_ref().is_some_and(|p| p.id == id) {
                             w.pending = None;
                         }
-                    }
-                    let mut s = session.write();
-                    s.messages.push(message);
-                    s.tool_results.insert(id, output);
-                    // Keep the turn so far on disk: a crash or closing the window
-                    // mid-run shouldn't lose it (its file edits are already made).
-                    let _ = s.save();
+                        if w.question.as_ref().is_some_and(|q| q.id == id) {
+                            w.question = None;
+                        }
+                    });
+                    live.session(|s| {
+                        s.messages.push(message);
+                        s.tool_results.insert(id, output);
+                        // Keep the turn so far on disk: a crash or closing the window
+                        // mid-run shouldn't lose it (its file edits are already made).
+                        let _ = s.save();
+                    });
                 }
-                AgentEvent::Todos(t) => session.write().todos = t,
-                AgentEvent::TaskNotice(m) | AgentEvent::Note(m) => session.write().messages.push(m),
-                AgentEvent::Usage(u) => {
-                    let mut s = session.write();
-                    s.last_usage = Some(u.keep_speed(s.last_usage));
+                AgentEvent::Todos(t) => live.session(|s| s.todos = t),
+                AgentEvent::TaskNotice(m) | AgentEvent::Note(m) => {
+                    live.session(|s| s.messages.push(m))
                 }
-                AgentEvent::Compacting => {
-                    let mut w = run.write();
+                AgentEvent::Usage(u) => live.session(|s| s.last_usage = Some(u.keep_speed(s.last_usage))),
+                AgentEvent::Compacting => live.run(|w| {
                     w.new_phase();
                     w.status = Some("Compacting conversation".into());
-                }
+                }),
                 AgentEvent::Compacted(c) => {
-                    run.write().status = None;
-                    let mut s = session.write();
-                    s.last_usage = Some(
-                        crate::llama::client::Usage::new(c.tokens_after, 0).keep_speed(s.last_usage),
-                    );
-                    s.compactions.push(c);
+                    live.run(|w| w.status = None);
+                    live.session(|s| {
+                        s.last_usage = Some(
+                            crate::llama::client::Usage::new(c.tokens_after, 0).keep_speed(s.last_usage),
+                        );
+                        s.compactions.push(c);
+                    });
                 }
                 AgentEvent::Cleared(at) => {
-                    run.write().status = None;
-                    session.write().clear_before = at;
+                    live.run(|w| w.status = None);
+                    live.session(|s| s.clear_before = at);
                 }
                 AgentEvent::Context(info) => {
                     // A compaction that turned out not to be worth it ends here.
-                    if run.peek().status.as_deref() == Some("Compacting conversation") {
-                        run.write().status = None;
+                    if live.peek_run(|r| r.status.as_deref() == Some("Compacting conversation")) {
+                        live.run(|w| w.status = None);
                     }
-                    session.write().context = Some(info);
+                    live.session(|s| s.context = Some(info));
                 }
-                AgentEvent::Error(e) => {
-                    let mut w = run.write();
+                AgentEvent::Error(e) => live.run(|w| {
                     w.status = None;
                     w.error = Some(e);
-                }
+                }),
                 AgentEvent::Finished(r) => {
                     finished = true;
-                    {
-                        let mut s = session.write();
+                    let cancelled = r.cancelled;
+                    live.session(|s| {
                         s.messages = r.messages;
                         s.tool_results = r.tool_results;
                         s.always_allow = r.always_allow;
@@ -411,23 +539,21 @@ fn start_run(app: AppState, core: Arc<Core>) {
                         s.clear_before = r.clear_before;
                         s.token_ratio = r.token_ratio;
                         let _ = s.save();
-                    }
-                    stream.set(Default::default());
-                    let mut w = run.write();
-                    w.running = false;
-                    w.pending = None;
-                    w.running_tools.clear();
-                    w.cancel = None;
-                    w.started = None;
-                    w.phase = None;
-                    let cancelled = r.cancelled;
-                    drop(w);
+                    });
+                    live.stream(|s| *s = Default::default());
+                    live.run(|w| {
+                        w.running = false;
+                        w.pending = None;
+                        w.question = None;
+                        w.running_tools.clear();
+                        w.cancel = None;
+                        w.started = None;
+                        w.phase = None;
+                    });
                     app.refresh_sessions();
                     generate_title(app, session_id.clone(), base_url.clone());
                     // Send the next queued message, unless the user pressed Stop.
-                    if !cancelled {
-                        send_queued(app, core.clone());
-                    }
+                    run_ended(&live, core.clone(), !cancelled);
                     break;
                 }
             }
@@ -446,15 +572,18 @@ fn start_run(app: AppState, core: Arc<Core>) {
                 Err(e) => e.to_string(),
                 Ok(()) => "it ended without a reply".into(),
             };
-            if session.peek().id == session_id {
-                let _ = session.write().save();
-            }
-            stream.set(Default::default());
-            *run.write() = RunState {
-                error: Some(format!("The agent stopped unexpectedly: {why}")),
-                ..Default::default()
-            };
+            live.session(|s| {
+                let _ = s.save();
+            });
+            live.stream(|s| *s = Default::default());
+            live.run(|r| {
+                *r = RunState {
+                    error: Some(format!("The agent stopped unexpectedly: {why}")),
+                    ..Default::default()
+                }
+            });
             app.refresh_sessions();
+            run_ended(&live, core, false);
         }
     });
 }
@@ -466,16 +595,11 @@ static TITLES_IN_FLIGHT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 /// Generate session titles). Leaves the first-message title on failure, and never
 /// replaces a title the user set.
 fn generate_title(app: AppState, session_id: String, base_url: String) {
-    if !app.config.read().auto_titles {
+    if !app.config.peek().auto_titles {
         return;
     }
-    let snapshot = if app.session.read().id == session_id {
-        app.session.read().clone()
-    } else {
-        match Session::load(&session_id) {
-            Ok(s) => s,
-            Err(_) => return,
-        }
+    let Some(snapshot) = session_copy(app, &session_id) else {
+        return;
     };
     // Only greetings so far: try again after the next message.
     if !snapshot.wants_generated_title()
@@ -508,7 +632,8 @@ fn generate_title(app: AppState, session_id: String, base_url: String) {
                 None
             }
         };
-        let apply = |s: &mut Session| {
+        let mut app = app;
+        update_session(app, &session_id, |s| {
             if s.title_kind != TitleKind::FirstMessage || s.is_empty() {
                 return false;
             }
@@ -518,21 +643,74 @@ fn generate_title(app: AppState, session_id: String, base_url: String) {
                 s.title_kind = TitleKind::Generated;
             }
             true
-        };
-        let mut app = app;
-        let mut session = app.session;
-        if session.read().id == session_id {
-            let mut s = session.write();
-            if apply(&mut s) {
-                let _ = s.save_meta();
-            }
-        } else if let Ok(mut s) = Session::load(&session_id)
-            && apply(&mut s)
-        {
-            let _ = s.save_meta();
-        }
+        });
         app.refresh_sessions();
     });
+}
+
+/// A copy of session `id`: the open one, the parked one, or from disk.
+fn session_copy(app: AppState, id: &str) -> Option<Session> {
+    if app.session.peek().id == id {
+        return Some(app.session.peek().clone());
+    }
+    if let Some(p) = app.parked.peek().as_ref().filter(|p| p.session.id == id) {
+        return Some(p.session.clone());
+    }
+    Session::load(id).ok()
+}
+
+/// Change session `id` wherever it is (open, parked or only on disk) and save
+/// its metadata when `f` says it changed something. A parked session is saved
+/// again as its run goes on, so changing only its file would be undone.
+fn update_session(app: AppState, id: &str, f: impl FnOnce(&mut Session) -> bool) {
+    let (mut session, mut parked) = (app.session, app.parked);
+    if session.peek().id == id {
+        let mut s = session.write();
+        if f(&mut s) {
+            let _ = s.save_meta();
+        }
+    } else if parked.peek().as_ref().is_some_and(|p| p.session.id == id) {
+        let mut w = parked.write();
+        if let Some(p) = w.as_mut()
+            && f(&mut p.session)
+        {
+            let _ = p.session.save_meta();
+        }
+    } else if let Ok(mut s) = Session::load(id)
+        && f(&mut s)
+    {
+        let _ = s.save_meta();
+    }
+}
+
+/// Show session `id` in place of the open one: the parked session if that's
+/// the one, else what `load` gives. A running session isn't stopped by this: it
+/// is parked, and its run goes on out of sight until it's shown again.
+fn show_session(
+    app: AppState,
+    id: &str,
+    load: impl FnOnce() -> anyhow::Result<Session>,
+) -> anyhow::Result<()> {
+    let mut app = app;
+    if app.session.peek().id == id {
+        return Ok(());
+    }
+    let next = if app.parked.peek().as_ref().is_some_and(|p| p.session.id == id) {
+        app.parked.write().take().expect("checked above")
+    } else {
+        Parked::new(load()?)
+    };
+    let cur = app.session.peek().id.clone();
+    let old = Parked {
+        session: std::mem::replace(&mut *app.session.write(), next.session),
+        run: std::mem::replace(&mut *app.run.write(), next.run),
+        stream: std::mem::replace(&mut *app.stream.write(), next.stream),
+        queue: std::mem::replace(&mut *app.queue.write(), next.queue),
+    };
+    if app.live.peek().as_deref() == Some(cur.as_str()) {
+        app.parked.set(Some(old));
+    }
+    Ok(())
 }
 
 /// Append a hint for `@path` mentions that point at existing files.
@@ -562,7 +740,7 @@ fn with_file_refs(text: &str, project: &std::path::Path) -> String {
 
 /// Take message `idx` and everything after it out of the conversation.
 pub fn rewind(app: AppState, idx: usize) {
-    if app.run.read().running {
+    if app.busy() {
         return;
     }
     let mut session = app.session;
@@ -609,7 +787,7 @@ pub fn edit_and_resend(app: AppState, core: Arc<Core>, idx: usize, text: String)
         .get(idx)
         .map(|m| m.images.clone())
         .unwrap_or_default();
-    if app.run.read().running || (text.trim().is_empty() && images.is_empty()) {
+    if app.busy() || (text.trim().is_empty() && images.is_empty()) {
         return;
     }
     rewind(app, idx);
@@ -635,10 +813,19 @@ pub fn reply_permission(app: AppState, reply: PermissionReply) {
     }
 }
 
-pub fn new_session(app: AppState, project: Option<PathBuf>) {
-    if app.run.read().running {
-        return;
+pub fn reply_question(app: AppState, reply: crate::tools::ask::QuestionReply) {
+    let mut run = app.run;
+    let pending = run.write().question.take();
+    if let Some(q) = pending
+        && let Some(tx) = q.reply.lock().unwrap().take()
+    {
+        let _ = tx.send(reply);
     }
+}
+
+/// Open a new, empty session (also while another session runs: it goes on
+/// out of sight).
+pub fn new_session(app: AppState, project: Option<PathBuf>) {
     let mut app = app;
     let project = project.unwrap_or_else(|| app.default_project());
     {
@@ -646,27 +833,19 @@ pub fn new_session(app: AppState, project: Option<PathBuf>) {
         cfg.add_recent_project(project.clone());
     }
     app.save_config();
-    app.session.set(Session::new(project));
+    let s = Session::new(project);
+    let id = s.id.clone();
+    let _ = show_session(app, &id, move || Ok(s));
     app.view.set(View::Chat);
-    app.run.set(RunState::default());
 }
 
+/// Show a session. Opening one while another runs is fine: the run goes on out
+/// of sight, and the session shown can't start a run until it ends.
 pub fn open_session(app: AppState, id: &str) {
     let mut app = app;
-    // The open session: just show it (also while it runs, e.g. coming back from
-    // the Models page).
-    if app.session.peek().id == id {
-        app.view.set(View::Chat);
-        return;
-    }
-    if app.run.read().running {
-        return;
-    }
-    match Session::load(id) {
-        Ok(s) => {
-            push_nav(app, &s.id);
-            app.session.set(s);
-            app.run.set(RunState::default());
+    match show_session(app, id, || Session::load(id)) {
+        Ok(()) => {
+            push_nav(app, id);
             app.view.set(View::Chat);
         }
         Err(e) => app.run.write().error = Some(format!("Could not open session: {e}")),
@@ -683,13 +862,18 @@ pub fn confirm_delete(app: AppState, id: &str) {
 pub fn delete_session(app: AppState, id: &str) {
     let mut app = app;
     // The running session can't be deleted out from under the agent.
-    if app.run.read().running && app.session.read().id == id {
+    if app.live.peek().as_deref() == Some(id) {
         return;
     }
     let _ = Session::delete(id);
-    if app.session.read().id == id {
-        let project = app.session.read().project.clone();
+    if app.parked.peek().as_ref().is_some_and(|p| p.session.id == id) {
+        app.parked.set(None);
+    }
+    if app.session.peek().id == id {
+        let project = app.session.peek().project.clone();
         app.session.set(Session::new(project));
+        app.run.set(RunState::default());
+        app.queue.set(Vec::new());
     }
     app.refresh_sessions();
 }
@@ -706,7 +890,7 @@ pub fn pick_project(app: AppState) {
         let Some(folder) = picked else { return };
         let path = folder.path().to_path_buf();
         let mut app = app;
-        if app.session.read().is_empty() && !app.run.read().running {
+        if app.session.read().is_empty() && !*app.running.peek() {
             app.session.write().project = path.clone();
             app.config.write().add_recent_project(path);
             app.save_config();
@@ -906,9 +1090,6 @@ fn push_nav(app: AppState, id: &str) {
 
 /// Move back (-1) or forward (+1) through visited sessions.
 pub fn nav_step(app: AppState, delta: i32) {
-    if app.run.read().running {
-        return;
-    }
     let mut nav = app.nav;
     let target = {
         let n = nav.read();
@@ -920,12 +1101,8 @@ pub fn nav_step(app: AppState, delta: i32) {
     };
     nav.write().1 = target.0;
     let mut app = app;
-    match Session::load(&target.1) {
-        Ok(s) => {
-            app.session.set(s);
-            app.run.set(RunState::default());
-            app.view.set(View::Chat);
-        }
+    match show_session(app, &target.1, || Session::load(&target.1)) {
+        Ok(()) => app.view.set(View::Chat),
         Err(_) => {
             nav.write().0.remove(target.0);
             let len = nav.read().0.len();
@@ -940,30 +1117,22 @@ pub fn rename_session(app: AppState, id: &str, title: String) {
         return;
     }
     let mut app = app;
-    if app.session.read().id == id {
-        let mut s = app.session.write();
+    update_session(app, id, |s| {
         s.title = title;
         s.title_kind = TitleKind::Manual;
-        let _ = s.save_meta();
-    } else if let Ok(mut s) = Session::load(id) {
-        s.title = title;
-        s.title_kind = TitleKind::Manual;
-        let _ = s.save_meta();
-    }
+        true
+    });
     app.refresh_sessions();
 }
 
 /// Copy a session under a new id and open the copy.
 pub fn fork_session(app: AppState, id: &str) {
-    if app.run.read().running {
+    // A copy of a turn still in progress would be half a turn.
+    if app.live.peek().as_deref() == Some(id) {
         return;
     }
     let mut app = app;
-    let source = if app.session.read().id == id {
-        Ok(app.session.read().clone())
-    } else {
-        Session::load(id)
-    };
+    let source = session_copy(app, id).ok_or_else(|| anyhow::anyhow!("it wasn't found"));
     match source {
         Ok(s) => {
             let mut f = s.fork();
@@ -980,13 +1149,10 @@ pub fn fork_session(app: AppState, id: &str) {
 
 pub fn set_pinned(app: AppState, id: &str, pinned: bool) {
     let mut app = app;
-    if app.session.read().id == id {
-        app.session.write().pinned = pinned;
-        let _ = app.session.read().save_meta();
-    } else if let Ok(mut s) = Session::load(id) {
+    update_session(app, id, |s| {
         s.pinned = pinned;
-        let _ = s.save_meta();
-    }
+        true
+    });
     app.refresh_sessions();
 }
 
@@ -1011,13 +1177,12 @@ fn server_ready(app: AppState, model: String, n_ctx: Option<u64>) {
 /// Start (or reuse) llama-server for the configured model, streaming status lines
 /// into the UI.
 async fn start_server(
-    app: AppState,
+    live: &Live,
     core: Arc<Core>,
     cfg: &crate::config::Config,
     cancel: &CancellationToken,
 ) -> Result<crate::llama::server::ServerInfo, String> {
-    let mut run = app.run;
-    let mut server = app.server;
+    let mut server = live.app.server;
     let Some(binary) = build::server_binary() else {
         return Err("llama.cpp isn't built yet. Use “Build now” in the banner or Settings.".into());
     };
@@ -1035,11 +1200,12 @@ async fn start_server(
     });
     while let Some(s) = srx.recv().await {
         server.set(ServerStatus::Starting(s.clone()));
-        let mut run = run.write();
-        // Keep "Stopping…" up once Stop was pressed.
-        if run.cancel.as_ref().is_none_or(|c| !c.is_cancelled()) {
-            run.status = Some(s);
-        }
+        live.run(|run| {
+            // Keep "Stopping…" up once Stop was pressed.
+            if run.cancel.as_ref().is_none_or(|c| !c.is_cancelled()) {
+                run.status = Some(s);
+            }
+        });
     }
     match ensure.await {
         Ok(Ok(i)) => Ok(i),
@@ -1057,33 +1223,38 @@ async fn start_server(
 
 /// Summarize the conversation now (the `/compact [focus]` command).
 pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
-    if app.run.read().running {
+    compact(Live::shown(app), core, focus);
+}
+
+fn compact(live: Live, core: Arc<Core>, focus: Option<String>) {
+    let mut app = live.app;
+    if app.busy() {
         return;
     }
-    let mut run = app.run;
-    let mut session = app.session;
-    let mut app = app;
-    if session.read().messages.is_empty() {
-        run.write().error = Some("Nothing to compact yet.".into());
+    if live.peek_session(|s| s.messages.is_empty()) {
+        live.run(|r| r.error = Some("Nothing to compact yet.".into()));
         return;
     }
+    app.live.set(Some(live.id.clone()));
     let cancel = CancellationToken::new();
-    *run.write() = RunState {
-        running: true,
-        started: Some(std::time::Instant::now()),
-        phase: Some(std::time::Instant::now()),
-        status: Some("Compacting conversation".into()),
-        cancel: Some(cancel.clone()),
-        ..Default::default()
-    };
-    let cfg = app.config.read().clone();
+    live.run(|r| {
+        *r = RunState {
+            running: true,
+            started: Some(std::time::Instant::now()),
+            phase: Some(std::time::Instant::now()),
+            status: Some("Compacting conversation".into()),
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        }
+    });
+    let cfg = app.config.peek().clone();
     spawn_forever(async move {
         let result: Result<Option<crate::agent::compact::Compaction>, String> = async {
-            let info = start_server(app, core.clone(), &cfg, &cancel).await?;
+            let info = start_server(&live, core.clone(), &cfg, &cancel).await?;
             let model_name = model_alias(&info.model);
             server_ready(app, model_name.clone(), info.n_ctx);
-            run.write().status = Some("Compacting conversation".into());
-            let snap = session.read().clone();
+            live.run(|r| r.status = Some("Compacting conversation".into()));
+            let snap = live.peek_session(|s| s.clone());
             let n_ctx = info.n_ctx.unwrap_or(cfg.ctx_estimate());
             let cfg2 = cfg.clone();
             let summary_effort =
@@ -1129,29 +1300,31 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
             .map_err(|e| format!("Could not compact the conversation: {e}"))
         }
         .await;
-        let mut w = run.write();
-        w.running = false;
-        w.status = None;
-        w.cancel = None;
-        w.started = None;
-        match result {
+        let error = match result {
             Ok(Some(c)) => {
-                drop(w);
-                let mut s = session.write();
-                s.last_usage = Some(crate::llama::client::Usage::new(c.tokens_after, 0).keep_speed(s.last_usage));
-                s.compactions.push(c);
-                let _ = s.save();
-                drop(s);
+                live.session(|s| {
+                    s.last_usage = Some(crate::llama::client::Usage::new(c.tokens_after, 0).keep_speed(s.last_usage));
+                    s.compactions.push(c);
+                    let _ = s.save();
+                });
                 app.refresh_sessions();
+                None
             }
-            Ok(None) => w.error = Some("Nothing older to summarize yet — the conversation is already as short as it can be.".into()),
-            Err(_) if cancel.is_cancelled() => {}
-            Err(e) => w.error = Some(e),
-        }
+            Ok(None) => Some("Nothing older to summarize yet — the conversation is already as short as it can be.".to_string()),
+            Err(_) if cancel.is_cancelled() => None,
+            Err(e) => Some(e),
+        };
+        live.run(|w| {
+            w.running = false;
+            w.status = None;
+            w.cancel = None;
+            w.started = None;
+            if error.is_some() {
+                w.error = error;
+            }
+        });
         // Messages typed while compacting go out now.
-        if !cancel.is_cancelled() {
-            send_queued(app, core.clone());
-        }
+        run_ended(&live, core, !cancel.is_cancelled());
     });
 }
 

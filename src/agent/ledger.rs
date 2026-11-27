@@ -200,6 +200,26 @@ pub fn build(
         }
     }
 
+    // Answers to AskUserQuestion are the user's decisions too.
+    let answers: Vec<String> = calls(messages)
+        .into_iter()
+        .filter(|(_, name, _)| *name == crate::tools::ask::NAME)
+        .filter_map(|(id, _, _)| match results.get(id)?.display.as_ref()? {
+            crate::tools::Display::Answers { answers } => Some(answers.clone()),
+            _ => None,
+        })
+        .flatten()
+        .map(|a| format!("- {} → {}", shorten(&a.question, REPLY_CHARS), shorten(&a.answer, USER_MESSAGE_CHARS)))
+        .collect();
+    if !answers.is_empty() {
+        out.push_str("### Questions you asked and the user's answers (oldest first)\n");
+        for a in answers {
+            out.push_str(&a);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
     let files = changed_files(messages, results);
     if !files.is_empty() {
         out.push_str("### Files changed\n");
@@ -637,4 +657,23 @@ mod tests {
         assert!(!out.contains("The toggle needs a closer look"), "its text was discarded: {out}");
     }
 
+    #[test]
+    fn answers_to_questions_are_kept() {
+        let args = serde_json::json!({"questions": [{"question": "Which database?", "options": ["PostgreSQL", "SQLite"]}]});
+        let q = crate::tools::ask::parse(&args).unwrap();
+        let msgs = vec![
+            ChatMessage::user("Set up storage"),
+            call("q1", crate::tools::ask::NAME, args),
+            ChatMessage::tool("q1", "answered"),
+            call("q2", crate::tools::ask::NAME, serde_json::json!({})),
+            ChatMessage::tool("q2", "dismissed"),
+        ];
+        let mut r = HashMap::new();
+        r.insert("q1".into(), crate::tools::ask::answered(&q, &["SQLite".into()]));
+        r.insert("q2".into(), crate::tools::ask::dismissed());
+        let out = build(&msgs, &r, &[], &[], 10_000, true);
+        assert!(out.contains("### Questions you asked and the user's answers"), "{out}");
+        assert!(out.contains("- Which database? → SQLite"), "{out}");
+        assert_eq!(out.matches(" → ").count(), 1, "a dismissed question has no answer: {out}");
+    }
 }

@@ -488,6 +488,52 @@ async fn run_headless(
                         let _ = tx.send(r);
                     }
                 }
+                AgentEvent::Question {
+                    questions, reply, ..
+                } => {
+                    // Numbers pick options (several, comma-separated, where more
+                    // than one may apply); anything else is the answer itself; an
+                    // empty line dismisses the questions.
+                    let mut answers = Vec::new();
+                    for q in &questions {
+                        println!("? {}", q.question);
+                        for (i, o) in q.options.iter().enumerate() {
+                            if o.description.is_empty() {
+                                println!("  {}. {}", i + 1, o.label);
+                            } else {
+                                println!("  {}. {} — {}", i + 1, o.label, o.description);
+                            }
+                        }
+                        print!("{} ", if q.multi_select { "Numbers or your answer:" } else { "Number or your answer:" });
+                        let _ = std::io::stdout().flush();
+                        let mut line = String::new();
+                        let _ = std::io::stdin().read_line(&mut line);
+                        let line = line.trim();
+                        if line.is_empty() {
+                            answers.clear();
+                            break;
+                        }
+                        let picked: Option<Vec<String>> = line
+                            .split(',')
+                            .map(|n| {
+                                n.trim()
+                                    .parse::<usize>()
+                                    .ok()
+                                    .and_then(|n| q.options.get(n.wrapping_sub(1)))
+                                    .map(|o| o.label.clone())
+                            })
+                            .collect();
+                        answers.push(picked.map_or_else(|| line.to_string(), |p| p.join(", ")));
+                    }
+                    let r = if answers.len() == questions.len() {
+                        tools::ask::QuestionReply::Answered(answers)
+                    } else {
+                        tools::ask::QuestionReply::Dismissed
+                    };
+                    if let Some(tx) = reply.lock().unwrap().take() {
+                        let _ = tx.send(r);
+                    }
+                }
                 AgentEvent::ToolResult { output, .. } => {
                     let mark = if output.is_error { "✗" } else { "⎿" };
                     let preview: String = output

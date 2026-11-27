@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use dioxus::prelude::*;
 
 use super::actions;
-use super::icons::Icon;
+use super::icons::{Icon, Spinner};
 use super::state::{ServerStatus, View, use_app};
 use super::widgets::{MenuItem, MenuSeparator, Popover};
 use crate::llama::build::short;
@@ -41,7 +41,6 @@ pub fn Sidebar() -> Element {
     let app = use_app();
     let mut view = app.view;
     let current_view = *view.read();
-    let running = (app.running)();
     let mut searching = use_signal(|| false);
     let mut query = use_signal(String::new);
     let mut collapsed = use_signal(HashSet::<PathBuf>::new);
@@ -60,7 +59,7 @@ pub fn Sidebar() -> Element {
     rsx! {
         aside { class: "sidebar",
             nav { class: "side-nav",
-                button { class: "side-item", disabled: running,
+                button { class: "side-item",
                     onclick: move |_| { let p = app.session.read().project.clone(); actions::new_session(app, Some(p)); },
                     Icon { name: "plus" } span { "New" }
                 }
@@ -135,7 +134,9 @@ pub fn Sidebar() -> Element {
 fn SessionRow(s: SessionSummary, renaming: Signal<Option<(String, String)>>) -> Element {
     let app = use_app();
     let current_id = (app.session_id)();
-    let running = (app.running)();
+    // The session whose run is active (shown or not), and whether it waits for
+    // the user.
+    let status = (app.live_status)().filter(|(id, _)| *id == s.id).map(|(_, w)| w);
     let active = s.id == current_id && *app.view.read() == View::Chat;
     let menu_id = format!("s-{}", s.id);
     let menu_open = app.menu.read().as_deref() == Some(menu_id.as_str());
@@ -143,16 +144,13 @@ fn SessionRow(s: SessionSummary, renaming: Signal<Option<(String, String)>>) -> 
     let mut class = String::from("side-session");
     if active {
         class.push_str(" active");
-    } else if running {
-        class.push_str(" disabled");
     }
     if menu_open {
         class.push_str(" menu-open");
     }
-    // Forking opens the copy, which can't happen mid-run; nor can the running
-    // session be deleted.
-    let can_fork = !running;
-    let can_delete = !(running && s.id == current_id);
+    // The running session can't be copied mid-turn or deleted under the agent.
+    let can_fork = status.is_none();
+    let can_delete = status.is_none();
     let pinned = s.pinned;
 
     let id = s.id.clone();
@@ -191,6 +189,11 @@ fn SessionRow(s: SessionSummary, renaming: Signal<Option<(String, String)>>) -> 
                 }
             } else {
                 span { class: "side-session-title", title: "{s.title}", "{s.title}" }
+            }
+            match status {
+                Some(true) => rsx! { span { class: "side-status", title: "Waiting for your answer", span { class: "step-dot wait" } } },
+                Some(false) => rsx! { span { class: "side-status", title: "Running", Spinner {} } },
+                None => rsx! {},
             }
             div { class: "side-session-menu", onclick: move |e: MouseEvent| e.stop_propagation(),
                 Popover { id: menu_id.clone(), placement: "float",

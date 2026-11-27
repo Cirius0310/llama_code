@@ -1,5 +1,7 @@
-//! Tools exposed to the model: file ops, shell, search, web pages, and a task list.
+//! Tools exposed to the model: file ops, shell, search, web pages, a task list,
+//! and questions for the user.
 
+pub mod ask;
 pub mod bash;
 pub mod chrome;
 pub mod extension;
@@ -35,6 +37,8 @@ pub enum Display {
     Todos { todos: Vec<Todo> },
     /// Read returned an image (the image itself travels on the tool message).
     Image { path: String },
+    /// The user's answers to AskUserQuestion.
+    Answers { answers: Vec<ask::Answer> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -117,7 +121,8 @@ impl ToolContext {
     }
 }
 
-/// Tools that never need permission (stopping a task only ends what the agent started).
+/// Tools that never need permission (stopping a task only ends what the agent
+/// started; a question waits for the user anyway).
 pub const READ_ONLY_TOOLS: &[&str] = &[
     "Read",
     "LS",
@@ -127,6 +132,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "TaskOutput",
     "TaskStop",
     "History",
+    ask::NAME,
 ];
 pub const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
 
@@ -138,7 +144,7 @@ pub fn is_edit(name: &str) -> bool {
     EDIT_TOOLS.contains(&name)
 }
 
-fn tool(name: &str, description: &str, parameters: Value) -> Value {
+pub(crate) fn tool(name: &str, description: &str, parameters: Value) -> Value {
     json!({
         "type": "function",
         "function": { "name": name, "description": description, "parameters": parameters }
@@ -263,6 +269,7 @@ pub fn definitions() -> Vec<Value> {
                 "offset":{"type":"integer","description":"Character offset for reading a long message in pages"}
             }}),
         ),
+        ask::definition(),
     ]
 }
 
@@ -325,6 +332,7 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
                 .unwrap_or(0);
             format!("{n} tasks")
         }
+        ask::NAME => ask::summary(args),
         _ => String::new(),
     }
 }
@@ -348,8 +356,10 @@ pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutpu
         "TaskStop" => bash::task_stop(&args, ctx).await,
         "WebFetch" => web::run(&args, ctx).await,
         "WebSearch" => web_search::run(&args, ctx).await,
+        // Answered by the user through the agent loop, never run here.
+        ask::NAME => ToolOutput::err(format!("{} needs the app to show the questions.", ask::NAME)),
         other => ToolOutput::err(format!(
-            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History"
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History, AskUserQuestion"
         )),
     };
     ToolOutput {

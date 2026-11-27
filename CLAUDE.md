@@ -22,7 +22,10 @@ with an NVIDIA GPU.
   `ledger.rs` (state the app records itself at compaction: user messages + final replies,
   files changed, commands, todos), `history.rs` (History tool over the full conversation,
   run inside the agent loop).
-- `src/tools/`: tools the model gets (`definitions()` in `mod.rs`): `fs.rs` (Read/Write/Edit/LS),
+- `src/tools/`: tools the model gets (`definitions()` in `mod.rs`): `ask.rs` (AskUserQuestion:
+  1–4 multiple-choice questions; reads the call and words the answers; the agent loop shows them
+  through `AgentEvent::Question` and waits, the card is `ui/question.rs`, the transcript row
+  `transcript::QuestionRow`, and answers go into the ledger), `fs.rs` (Read/Write/Edit/LS),
   `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`),
   `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,
@@ -69,7 +72,10 @@ with an NVIDIA GPU.
   (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`).
 - `src/models/`: Hugging Face search/downloads, GGUF metadata.
 - `src/ui/`: `mod.rs` (launch, root `App`), `state.rs` (signals), `actions.rs` (sending, runs,
-  wake-ups, rewind/edit), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
+  wake-ups, rewind/edit; one run at a time in the whole app (`AppState::live`, the server has one
+  slot), but any session can be opened meanwhile: the running session's state is parked
+  (`AppState::parked`) and the run writes through `actions::Live` wherever it is; sessions shown
+  meanwhile are read-only (`read_only`) and keep their own composer draft), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
   unit-tested), `transcript.rs`, `composer.rs`, `panes/` (info, diff, terminal, files, tasks),
   `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`). Styles: `assets/style.css` (palette in CSS variables at the top).
   Icons: `ui/icons.rs` (Lucide paths; `Spinner` is the clay working indicator, a 3×3 dot grid
