@@ -305,8 +305,8 @@ fn Banner() -> Element {
     let content = if s.building {
         rsx! {
             div { class: "strip",
-                Spinner {}
-                span { class: "strip-text", "Building llama.cpp " span { class: "muted mono", "{last}" } }
+                Spinner { kind: "build" }
+                span { class: "strip-text", span { class: "shimmer", "Building llama.cpp" } " " span { class: "muted mono", "{last}" } }
                 button { class: "btn small ghost", onclick: toggle_log, if s.show_log { "Hide log" } else { "Show log" } }
             }
         }

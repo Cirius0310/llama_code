@@ -72,7 +72,10 @@ with an NVIDIA GPU.
   wake-ups, rewind/edit), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
   unit-tested), `transcript.rs`, `composer.rs`, `panes/` (info, diff, terminal, files, tasks),
   `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`). Styles: `assets/style.css` (palette in CSS variables at the top).
-  Icons: `ui/icons.rs` (Lucide paths).
+  Icons: `ui/icons.rs` (Lucide paths; `Spinner` is the clay working indicator, a 3×3 dot grid
+  whose `kind` picks its motion in `style.css`: work, think, build; `.shimmer` sweeps the status
+  text beside it; keep the dots' sizes whole pixels, WebKit cuts off composited layers at
+  fractional ones).
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
   `src/cli.rs` (`llama_code run|serve|build|download|install|...`; `serve` runs llama-server
   with the app's arguments, `server::command`).
@@ -114,6 +117,8 @@ reinstall the release build so the KDE menu launcher runs the new version.
   them; tests that don't run a model go in parallel. `Server::Own` makes the app start its own
   real server (stops the shared one: two copies don't fit in VRAM). Server flags are checked
   with the fake server (`fake_server_env`) and validated with the real binary's `--version`.
+  `serve_chat` scripts the chat API without a model (`sse`, `sse_events`; `sse_pause` holds the
+  rest of a reply back, to look at the app mid-stream).
   The shared server's log is `target/tmp/gui-shared-server/server.log`; each test prints
   `[name] took Ns` (its own time; the runner's includes waiting for the GPU) with `--nocapture`.
   `LLAMA_CODE_GUI_TRACE=1` also prints when each wait ended and any bridge or xdotool call over

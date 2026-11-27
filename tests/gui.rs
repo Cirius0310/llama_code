@@ -4086,11 +4086,29 @@ fn serve_chat(
                 }
                 _ => ("text/plain", String::new()),
             };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
+            // The body in pieces, each followed by its pause (see `sse_pause`).
+            let mut pieces: Vec<(String, u64)> = Vec::new();
+            let mut rest = body.as_str();
+            while let Some(i) = rest.find(": pause ") {
+                let after = &rest[i + ": pause ".len()..];
+                let end = after.find("\n\n").expect("pause line");
+                pieces.push((rest[..i].to_string(), after[..end].parse().expect("pause ms")));
+                rest = &after[end + 2..];
+            }
+            pieces.push((rest.to_string(), 0));
+            let len: usize = pieces.iter().map(|(p, _)| p.len()).sum();
+            // Written on its own thread, so a paused reply doesn't hold up others.
+            std::thread::spawn(move || {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                for (piece, ms) in pieces {
+                    let _ = stream.write_all(piece.as_bytes());
+                    let _ = stream.flush();
+                    sleep(Duration::from_millis(ms));
+                }
+            });
         }
     });
     (port, log)
@@ -4098,7 +4116,18 @@ fn serve_chat(
 
 /// An SSE body from these chunks.
 fn sse(chunks: &[Value]) -> String {
-    chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n"
+    sse_events(chunks) + "data: [DONE]\n\n"
+}
+
+/// These chunks as SSE events, without the end of the stream.
+fn sse_events(chunks: &[Value]) -> String {
+    chunks.iter().map(|c| format!("data: {c}\n\n")).collect()
+}
+
+/// In a `serve_chat` answer: the server holds the rest of the reply back for `ms`
+/// here, so the app shows the reply so far as still streaming.
+fn sse_pause(ms: u64) -> String {
+    format!(": pause {ms}\n\n")
 }
 
 /// A reply that filled the window while thinking is kept in the transcript, the
@@ -4279,4 +4308,164 @@ fn automatic_context_size_is_remembered() {
     assert!(h.js_bool("document.body.innerText.includes('what llama.cpp picked last time')"));
     assert!(h.js_bool("document.body.innerText.includes('Compacts automatically at ~41.6k tokens')"));
     h.screenshot("ring-remembered");
+}
+
+/// Whether the dots of the working indicator at `sel` move: their computed
+/// opacity and transform differ between two looks 300 ms apart.
+fn indicator_moves(h: &Harness, sel: &str) -> bool {
+    let look = format!(
+        "return [...document.querySelector({sel:?})?.children ?? []].map(i => {{ const c = getComputedStyle(i); return c.opacity + ' ' + c.transform; }}).join('|');"
+    );
+    let a = h.js(&look);
+    sleep(Duration::from_millis(300));
+    let b = h.js(&look);
+    a.as_str().is_some_and(|a| a.split('|').count() == 9) && a != b
+}
+
+/// The working indicator's motion follows what the agent does: dots that light
+/// up at their own rates while it thinks, a light running around the edge while
+/// a tool runs, and a highlight sweeping over the status text; none once it's done.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn working_indicator_follows_the_run() {
+    use serde_json::json;
+    let (port, _seen) = serve_chat(|req, idx| {
+        if req.get("tools").is_none() {
+            return sse(&[
+                json!({"choices":[{"delta":{"content":"Waiting"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]);
+        }
+        match idx {
+            0 => {
+                sse_events(&[json!({"choices":[{"delta":{"reasoning_content":"The user wants me to wait a moment, so I will run sleep."}}]})])
+                    + &sse_pause(5000)
+                    + &sse(&[
+                        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"sleep 5\",\"description\":\"Wait five seconds\"}"}}]}}]}),
+                        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                        json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":40}}),
+                    ])
+            }
+            _ => sse(&[
+                json!({"choices":[{"delta":{"content":"Waited five seconds."}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3600,"completion_tokens":10}}),
+            ]),
+        }
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(h) = Harness::start(
+        "indicator",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            env,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    h.send_prompt("Wait a moment.");
+    // Thinking: the twinkling grid and the sweep over "Thinking".
+    let think = ".thinking.live .muted-line .clay-spinner.think";
+    h.wait_js("thinking indicator", &format!("!!document.querySelector({think:?})"), 10);
+    assert!(h.js_bool(&format!(
+        "getComputedStyle(document.querySelector('{think} i')).animationName === 'sp-twinkle'"
+    )));
+    assert!(h.js_bool(
+        "(() => { const s = document.querySelector('.thinking.live .muted-line .shimmer'); return s && s.textContent === 'Thinking' && getComputedStyle(s).animationName === 'shimmer'; })()"
+    ));
+    assert!(indicator_moves(&h, think), "thinking dots should move");
+    h.screenshot("thinking");
+
+    // A tool running: the light around the edge and the sweep over its headline.
+    let work = ".tool-group .muted-line.active .clay-spinner.work";
+    h.wait_js("tool indicator", &format!("!!document.querySelector({work:?})"), 10);
+    assert!(h.js_bool(&format!(
+        "getComputedStyle(document.querySelector('{work} i')).animationName === 'sp-trail' && getComputedStyle(document.querySelector('{work} i:nth-child(5)')).animationName === 'sp-core'"
+    )));
+    assert!(h.js_bool(
+        "getComputedStyle(document.querySelector('.tool-group .muted-line.active .tg-text.shimmer')).animationName === 'shimmer'"
+    ));
+    // The thinking row has stopped: "Thought", no indicator, no sweep.
+    assert!(h.js_bool("!document.querySelector('.thinking .clay-spinner') && !document.querySelector('.thinking .shimmer')"));
+    assert!(indicator_moves(&h, work), "working dots should move");
+    h.screenshot("working");
+
+    h.wait_idle(20);
+    h.wait_js(
+        "final reply",
+        "document.querySelector('.transcript')?.textContent.includes('Waited five seconds.')",
+        10,
+    );
+    assert!(h.js_bool(
+        "!document.querySelector('.transcript .clay-spinner') && !document.querySelector('.transcript .shimmer')"
+    ));
+    h.screenshot("done");
+}
+
+/// While llama.cpp builds, the banner shows the building indicator (dots laid
+/// like bricks) and a sweep over "Building llama.cpp"; the build here is a fake
+/// `git clone` that prints a few lines and fails, in a temporary data dir.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn build_banner_shows_build_indicator() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real_git = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
+    // Only a clone is faked; nothing may fetch into or check out a real checkout.
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  clone)\n    echo \"Cloning into '$7'...\" >&2\n    for i in 41 58 77 102 131 160 188 215; do echo \"[$i/314] Building CXX object ggml/src/ggml-cuda/ggml-cuda.cu.o\"; sleep 0.8; done\n    echo 'fatal: fake clone for the test' >&2; exit 1 ;;\n  fetch|checkout|pull|reset) echo 'refused in the test' >&2; exit 1 ;;\n  *) exec {} \"$@\" ;;\nesac\n",
+            real_git.trim()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path: &'static str = Box::leak(format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()).into_boxed_str());
+    let data: &'static str = Box::leak(dir.path().join("data").display().to_string().into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("PATH", path), ("LLAMA_CODE_DATA_DIR", data)]));
+    let Some(h) = Harness::start("build-indicator", Opts { env, ..Default::default() }) else {
+        return;
+    };
+
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "llama.cpp");
+    // The temporary data dir is in use: nothing is built there.
+    h.wait_js(
+        "llama.cpp section",
+        "document.querySelector('.settings-content').textContent.includes('Commit not built')",
+        5,
+    );
+    h.click_text(".settings-content .btn", "Build latest");
+    h.wait_js("building", "!!document.querySelector('.strip .clay-spinner.build')", 10);
+    h.click(".settings-modal .tb-btn[title='Close']");
+    h.wait_js("dialog closed", "!document.querySelector('.settings-modal')", 5);
+    h.wait_js(
+        "build output",
+        "document.querySelector('.strip .strip-text')?.textContent.includes('/314] Building CXX')",
+        10,
+    );
+    let build = ".strip .clay-spinner.build";
+    assert!(h.js_bool(&format!(
+        "getComputedStyle(document.querySelector('{build} i')).animationName === 'sp-brick'"
+    )));
+    assert!(h.js_bool(
+        "(() => { const s = document.querySelector('.strip .shimmer'); return s && s.textContent === 'Building llama.cpp' && getComputedStyle(s).animationName === 'shimmer'; })()"
+    ));
+    assert!(indicator_moves(&h, build), "building dots should move");
+    h.screenshot("building");
+
+    // The fake clone fails: the banner says so, without the indicator.
+    h.wait_js("build failed", "!!document.querySelector('.strip.error')", 20);
+    assert!(h.js_bool("!document.querySelector('.strip .clay-spinner')"));
+    assert!(!dir.path().join("data/builds").exists());
 }

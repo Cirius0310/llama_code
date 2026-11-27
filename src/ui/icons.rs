@@ -86,12 +86,16 @@ pub fn Icon(name: String, #[props(default = 18)] size: u32) -> Element {
     rsx! { span { class: "icon", dangerous_inner_html: "{svg}" } }
 }
 
-/// The clay "working" spinner (rotating dots).
+/// The clay "working" indicator: a 3×3 grid of dots whose motion says what is
+/// going on (`kind`): "work" (a light runs around the edge while the center
+/// breathes: tools, waiting for the model), "think" (the dots light up at their
+/// own rates: reasoning), "build" (rows laid from the bottom up like bricks, then
+/// cleared: building llama.cpp). The motion lives in `style.css`.
 #[component]
-pub fn Spinner() -> Element {
+pub fn Spinner(#[props(default = "work")] kind: &'static str) -> Element {
     rsx! {
-        span { class: "clay-spinner",
-            dangerous_inner_html: r#"<svg width="16" height="16" viewBox="0 0 16 16"><circle cx="3" cy="12.5" r="1.7"/><circle cx="6.5" cy="9" r="1.7"/><circle cx="10" cy="5.5" r="1.7"/><circle cx="13" cy="2.8" r="1.4"/></svg>"#
+        span { class: "clay-spinner {kind}", "aria-hidden": "true",
+            dangerous_inner_html: "<i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>"
         }
     }
 }

@@ -425,8 +425,8 @@ fn Thinking(text: String, live: bool) -> Element {
     rsx! {
         div { class: "thinking",
             button { class: "muted-line", onclick: move |_| open.set(!open()),
-                if live { Spinner {} }
-                span { if live { "Thinking" } else { "Thought" } }
+                if live { Spinner { kind: "think" } }
+                span { class: if live { "shimmer" } else { "" }, if live { "Thinking" } else { "Thought" } }
                 Icon { name: if open() { "chevron-down" } else { "chevron-right" }, size: 14 }
             }
             if open() { div { class: "thinking-text", "{text}" } }
@@ -461,6 +461,8 @@ fn ToolGroup(steps: Vec<Step>, since: Option<Instant>, dark: bool) -> Element {
     // The last image the group looked at, shown small on the summary line.
     let thumb = steps.iter().rev().find_map(|s| s.images.last().cloned());
     let is_active = active.is_some();
+    // The headline sweeps while a step works, not while it waits for the user.
+    let shimmer = active.is_some_and(|s| s.state != StepState::Waiting);
     // "2 of 4" positions for steps that show an image.
     let image_total = steps.iter().filter(|s| !s.images.is_empty()).count();
     let mut seen = 0;
@@ -477,7 +479,7 @@ fn ToolGroup(steps: Vec<Step>, since: Option<Instant>, dark: bool) -> Element {
         div { class: "tool-group",
             button { class: if is_active { "muted-line active" } else { "muted-line" }, onclick: move |_| open.set(!open()),
                 if is_active { Spinner {} }
-                span { class: "tg-text",
+                span { class: if shimmer { "tg-text shimmer" } else { "tg-text" },
                     for (i, (t, name)) in headline.into_iter().enumerate() {
                         if name { span { key: "{i}", class: "tg-name", "{t}" } } else { span { key: "{i}", "{t}" } }
                     }
@@ -775,7 +777,7 @@ fn Streaming(dark: bool, project: std::path::PathBuf) -> Element {
         if let Some(l) = line {
             div { class: "muted-line active",
                 Spinner {}
-                span { class: "tg-text", "{l}" }
+                span { class: "tg-text shimmer", "{l}" }
                 if let Some(t) = since { Elapsed { since: t } }
             }
         }
@@ -816,8 +818,8 @@ fn LiveThinking(text: String, active: bool, since: Option<Instant>) -> Element {
     rsx! {
         div { class: "thinking live",
             button { class: "muted-line", onclick: move |_| open.set(!open()),
-                if active { Spinner {} }
-                span { if active { "Thinking" } else { "Thought" } }
+                if active { Spinner { kind: "think" } }
+                span { class: if active { "shimmer" } else { "" }, if active { "Thinking" } else { "Thought" } }
                 if let Some(t) = since.filter(|_| active) { Elapsed { since: t } }
                 Icon { name: if open() { "chevron-down" } else { "chevron-right" }, size: 14 }
             }
