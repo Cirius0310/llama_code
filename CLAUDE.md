@@ -13,7 +13,8 @@ with an NVIDIA GPU.
   (`Compaction::thinking_before`) or a clearing point is never sent again, since Qwen3.8's
   template would resend all of it; tool-aware trimming only as a last resort; thresholds come from untrimmed estimates so the prompt prefix stays stable
   for llama-server's cache; no cap on agent steps). Every request sends a thinking budget
-  (`reasoning_budget`: half the free window, at most 16k tokens; llama-server then closes the
+  (`reasoning_budget`: half the free window, at most 16k tokens, 8k at medium, 4k at low (the
+  template's default level when none is chosen); llama-server then closes the
   thinking with `client::BUDGET_MESSAGE`), because Qwen3.8 at Extra high or Medium would
   otherwise draft whole programs in its head until the window is full. A reply cut off at the
   end of the window is kept for the transcript as kind `cut-off` (never sent again), and the

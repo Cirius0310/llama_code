@@ -19,6 +19,12 @@ const USER_MESSAGE_CHARS: usize = 1500;
 const REPLY_CHARS: usize = 400;
 /// Bash commands listed (the most recent ones).
 const MAX_COMMANDS: usize = 25;
+/// Longest command line listed, about.
+const COMMAND_CHARS: usize = 150;
+/// Longest command line listed after its description, about.
+const DESCRIBED_COMMAND_CHARS: usize = 90;
+/// Longest command description listed.
+const DESCRIPTION_CHARS: usize = 100;
 /// Files restored after compacting, at most.
 const MAX_RESTORED: usize = 3;
 
@@ -222,7 +228,7 @@ pub fn build(
         .into_iter()
         .filter(|(_, name, _)| *name == "Bash")
         .map(|(id, _, args)| {
-            let cmd = command_line(args.get("command").and_then(Value::as_str).unwrap_or(""));
+            let raw = args.get("command").and_then(Value::as_str).unwrap_or("");
             let mark = match ok(results, id) {
                 Some(true) => "✓",
                 Some(false) => "✗",
@@ -233,7 +239,21 @@ pub fn build(
             } else {
                 ""
             };
-            format!("- {mark} `{}`{bg}", cmd.replace('`', "'"))
+            // The model's own description says what a command was for, which a
+            // script's first line doesn't; the command itself then gets less room.
+            let description = args
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|d| !d.is_empty());
+            match description {
+                Some(d) => format!(
+                    "- {mark} {}: `{}`{bg}",
+                    shorten(&d, DESCRIPTION_CHARS),
+                    command_line(raw, DESCRIBED_COMMAND_CHARS).replace('`', "'")
+                ),
+                None => format!("- {mark} `{}`{bg}", command_line(raw, COMMAND_CHARS).replace('`', "'")),
+            }
         })
         .collect();
     if !commands.is_empty() {
@@ -272,20 +292,20 @@ pub fn build(
     out.trim_end().to_string()
 }
 
-/// A command on one line for the ledger. A long script (a heredoc) shows its first
-/// line and how many more there are, rather than a cut through its middle.
-fn command_line(cmd: &str) -> String {
-    const MAX: usize = 150;
+/// A command on one line for the ledger, in about `max` characters. A long script
+/// (a heredoc) shows its first line and how many more there are, rather than a cut
+/// through its middle.
+fn command_line(cmd: &str, max: usize) -> String {
     let flat = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let lines: Vec<&str> = cmd.lines().filter(|l| !l.trim().is_empty()).collect();
-    if flat.chars().count() <= MAX || lines.len() < 2 {
-        return shorten(&flat, MAX);
+    if flat.chars().count() <= max || lines.len() < 2 {
+        return shorten(&flat, max);
     }
     let first = lines[0].split_whitespace().collect::<Vec<_>>().join(" ");
     let more = lines.len() - 1;
     format!(
         "{} … (+{more} more line{})",
-        shorten(&first, MAX),
+        shorten(&first, max),
         if more == 1 { "" } else { "s" }
     )
 }
@@ -522,10 +542,57 @@ mod tests {
         let script = "python - <<'EOF'\nimport os\nos.environ['X'] = '1'\n".to_string()
             + &"print('a very long line of the script body')\n".repeat(8)
             + "EOF";
-        assert_eq!(command_line(&script), "python - <<'EOF' … (+11 more lines)");
-        assert_eq!(command_line("cargo   test\n --quiet"), "cargo test --quiet");
+        assert_eq!(command_line(&script, COMMAND_CHARS), "python - <<'EOF' … (+11 more lines)");
+        assert_eq!(command_line("cargo   test\n --quiet", COMMAND_CHARS), "cargo test --quiet");
         let long = "x".repeat(400);
-        assert!(command_line(&long).contains("[…]"));
+        assert!(command_line(&long, COMMAND_CHARS).contains("[…]"));
+    }
+
+    #[test]
+    fn commands_are_listed_with_their_descriptions() {
+        let script = "  .venv/bin/python - <<'EOF'\nfrom PIL import Image\n".to_string()
+            + &"print(Image.open('reference.png').getpixel((10, 10)))\n".repeat(5)
+            + "EOF";
+        let m = vec![
+            ChatMessage::user("Copy the page."),
+            call(
+                "b1",
+                "Bash",
+                serde_json::json!({"command": script, "description": "Sample colors\n from the reference"}),
+            ),
+            ChatMessage::tool("b1", "ok"),
+            call(
+                "b2",
+                "Bash",
+                serde_json::json!({"command": "python3 -m http.server 8000", "description": "Serve the page", "run_in_background": true}),
+            ),
+            ChatMessage::tool("b2", "started"),
+            call("b3", "Bash", serde_json::json!({"command": "ls -la", "description": "  "})),
+            ChatMessage::tool("b3", "ok"),
+        ];
+        let mut r = HashMap::new();
+        r.insert("b1".into(), ToolOutput::ok("ok"));
+        r.insert("b2".into(), ToolOutput::ok("started"));
+        r.insert("b3".into(), ToolOutput::ok("ok"));
+        let l = build(&m, &r, &[], &[], 10_000, false);
+        assert!(
+            l.contains("- ✓ Sample colors from the reference: `.venv/bin/python - <<'EOF' … (+7 more lines)`\n"),
+            "{l}"
+        );
+        assert!(l.contains("- ✓ Serve the page: `python3 -m http.server 8000` (background)\n"), "{l}");
+        // A blank description is no description.
+        assert!(l.ends_with("\n- ✓ `ls -la`"), "{l}");
+        // Long ones are shortened, the command more than without a description.
+        let long = "word ".repeat(60);
+        let m = vec![
+            ChatMessage::user("go"),
+            call("b4", "Bash", serde_json::json!({"command": format!("echo {long}"), "description": long})),
+            ChatMessage::tool("b4", "ok"),
+        ];
+        let l = build(&m, &HashMap::new(), &[], &[], 10_000, false);
+        let line = l.lines().find(|x| x.starts_with("- ? ")).unwrap();
+        assert!(line.chars().count() < 220, "{line}");
+        assert_eq!(line.matches("[…]").count(), 2, "{line}");
     }
 
     #[test]

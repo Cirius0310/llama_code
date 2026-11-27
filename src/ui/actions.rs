@@ -193,7 +193,6 @@ fn start_run(app: AppState, core: Arc<Core>) {
     let mut session = app.session;
     let mut run = app.run;
     let mut stream = app.stream;
-    let mut server = app.server;
     let mut app = app;
     let cancel = CancellationToken::new();
     *run.write() = RunState {
@@ -234,10 +233,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
             }
         };
         let model_name = model_alias(&info.model);
-        server.set(ServerStatus::Ready {
-            model: model_name.clone(),
-            n_ctx: info.n_ctx,
-        });
+        server_ready(app, model_name.clone(), info.n_ctx);
         if cancel.is_cancelled() {
             let mut w = run.write();
             w.running = false;
@@ -256,14 +252,14 @@ fn start_run(app: AppState, core: Arc<Core>) {
         let mut ctx = core.tool_context(&snapshot.id, &snapshot.project);
         ctx.cancel = cancel.clone();
         let cfg2 = cfg.clone();
-        let (sampling, effort, summary_effort) =
-            tokio::task::spawn_blocking(move || agent::model_run_settings(&cfg2))
-                .await
-                .unwrap_or_default();
+        let settings = tokio::task::spawn_blocking(move || agent::model_run_settings(&cfg2))
+            .await
+            .unwrap_or_default();
         let agent_run = AgentRun {
-            sampling,
-            effort,
-            summary_effort,
+            sampling: settings.sampling,
+            effort: settings.effort,
+            default_effort: settings.default_effort,
+            summary_effort: settings.summary_effort,
             n_ctx: info.n_ctx.unwrap_or(cfg.ctx_estimate()),
             compactions: snapshot.compactions,
             clear_before: snapshot.clear_before,
@@ -999,6 +995,19 @@ pub fn rename_current(app: AppState, title: String) {
     rename_session(app, &id, title);
 }
 
+/// Show the server as ready, and remember the context size if llama.cpp picked it.
+fn server_ready(app: AppState, model: String, n_ctx: Option<u64>) {
+    let mut server = app.server;
+    server.set(ServerStatus::Ready { model, n_ctx });
+    let Some(n) = n_ctx else { return };
+    let mut config = app.config;
+    // Checked on a copy first: writing the signal re-renders everything that reads it.
+    if config.peek().clone().record_ctx(n) {
+        config.write().record_ctx(n);
+        app.save_config();
+    }
+}
+
 /// Start (or reuse) llama-server for the configured model, streaming status lines
 /// into the UI.
 async fn start_server(
@@ -1053,7 +1062,6 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
     }
     let mut run = app.run;
     let mut session = app.session;
-    let mut server = app.server;
     let mut app = app;
     if session.read().messages.is_empty() {
         run.write().error = Some("Nothing to compact yet.".into());
@@ -1073,18 +1081,16 @@ pub fn compact_now(app: AppState, core: Arc<Core>, focus: Option<String>) {
         let result: Result<Option<crate::agent::compact::Compaction>, String> = async {
             let info = start_server(app, core.clone(), &cfg, &cancel).await?;
             let model_name = model_alias(&info.model);
-            server.set(ServerStatus::Ready {
-                model: model_name.clone(),
-                n_ctx: info.n_ctx,
-            });
+            server_ready(app, model_name.clone(), info.n_ctx);
             run.write().status = Some("Compacting conversation".into());
             let snap = session.read().clone();
             let n_ctx = info.n_ctx.unwrap_or(cfg.ctx_estimate());
             let cfg2 = cfg.clone();
-            let (_, _, summary_effort) =
+            let summary_effort =
                 tokio::task::spawn_blocking(move || agent::model_run_settings(&cfg2))
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .summary_effort;
             let before = snap
                 .last_usage
                 .map_or(0, |u| u.prompt_tokens + u.completion_tokens);

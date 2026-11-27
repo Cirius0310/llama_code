@@ -87,6 +87,8 @@ pub struct AgentRun {
     pub sampling: crate::config::Sampling,
     /// Reasoning effort for the chat template (`None` = template default).
     pub effort: Option<String>,
+    /// The template's default effort (sizes the thinking budget when `effort` is `None`).
+    pub default_effort: Option<String>,
     /// Effort used when writing compaction summaries (e.g. "low"), if supported.
     pub summary_effort: Option<String>,
     pub ctx: ToolContext,
@@ -102,20 +104,34 @@ pub struct AgentRun {
     pub vision: bool,
 }
 
-/// Sampling, effort and summary effort for the configured model.
+/// What a run needs to know about the configured model's sampling and effort.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunSettings {
+    pub sampling: crate::config::Sampling,
+    /// Effort chosen for the model; `None` leaves it to the chat template.
+    pub effort: Option<String>,
+    /// The level the chat template uses when none is given.
+    pub default_effort: Option<String>,
+    pub summary_effort: Option<String>,
+}
+
+/// Sampling and effort settings for the configured model.
 /// Effort values the model's chat template doesn't know are dropped.
-pub fn model_run_settings(
-    cfg: &crate::config::Config,
-) -> (crate::config::Sampling, Option<String>, Option<String>) {
+pub fn model_run_settings(cfg: &crate::config::Config) -> RunSettings {
     let ms = cfg.model_settings();
-    let levels = cfg
+    let info = cfg
         .model_path
         .as_deref()
-        .and_then(crate::models::gguf::cached_info)
-        .map(|i| i.effort_levels)
+        .and_then(crate::models::gguf::cached_info);
+    let (levels, default_effort) = info
+        .map(|i| (i.effort_levels, i.default_effort))
         .unwrap_or_default();
-    let effort = ms.effort.filter(|e| levels.contains(e));
-    (ms.sampling, effort, summary_effort(&levels))
+    RunSettings {
+        effort: ms.effort.filter(|e| levels.contains(e)),
+        summary_effort: summary_effort(&levels),
+        default_effort,
+        sampling: ms.sampling,
+    }
 }
 
 /// Effort for compaction summaries: medium where the template has it. A summary
@@ -399,15 +415,28 @@ fn try_clear(run: &mut AgentRun, overhead: usize, ratio: f64, n_ctx: f64, must_f
 const MAX_REASONING: u32 = 16_384;
 const MIN_REASONING: u32 = 512;
 
+/// Most thinking one response may do at an effort level. Only the highest levels
+/// get [`MAX_REASONING`]: templates' lower levels often just ask for less thinking
+/// (Qwen3.8's medium asks for nothing at all), and the model may not listen.
+fn effort_cap(effort: Option<&str>) -> u32 {
+    match effort {
+        Some("none" | "minimal") => 2_048,
+        Some("low") => 4_096,
+        Some("medium") => 8_192,
+        _ => MAX_REASONING,
+    }
+}
+
 /// Thinking budget for a request of `prompt` tokens: half of what is left of the
-/// window (the other half is for the answer that follows), within
-/// [`MIN_REASONING`]..=[`MAX_REASONING`]. `None` when thinking is off.
+/// window (the other half is for the answer that follows), at most the cap of the
+/// effort level (`effort`: the level in use, the template's default if none was
+/// chosen) and at least [`MIN_REASONING`]. `None` when thinking is off.
 pub fn reasoning_budget(n_ctx: f64, prompt: u64, effort: Option<&str>) -> Option<u32> {
     if effort == Some("off") {
         return None;
     }
     let free = (n_ctx - prompt as f64).max(0.0);
-    Some(((free / 2.0) as u32).clamp(MIN_REASONING, MAX_REASONING))
+    Some(((free / 2.0) as u32).clamp(MIN_REASONING, effort_cap(effort).max(MIN_REASONING)))
 }
 
 /// The note that tells the model its reply was cut off at the end of the window
@@ -506,7 +535,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                 reasoning_budget: reasoning_budget(
                     n_ctx,
                     tokens_at(sent_chars, ratio),
-                    run.effort.as_deref(),
+                    run.effort.as_deref().or(run.default_effort.as_deref()),
                 ),
             },
             &cancel,
@@ -911,6 +940,7 @@ mod tests {
             mode: Arc::new(Mutex::new(PermissionMode::Bypass)),
             sampling: Default::default(),
             effort: None,
+            default_effort: None,
             summary_effort: None,
             ctx: ToolContext::new(dir.path().to_path_buf()),
             n_ctx,
@@ -1295,6 +1325,15 @@ mod tests {
         assert_eq!(reasoning_budget(52_000.0, 60_000, None), Some(MIN_REASONING));
         // Thinking off: no budget.
         assert_eq!(reasoning_budget(52_000.0, 4_000, Some("off")), None);
+        // Lower effort levels think less: a lower cap, still half the free window
+        // when that is less, never under the floor.
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("medium")), Some(8_192));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("low")), Some(4_096));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("minimal")), Some(2_048));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("high")), Some(MAX_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("on")), Some(MAX_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 46_000, Some("medium")), Some(3_000));
+        assert_eq!(reasoning_budget(52_000.0, 51_900, Some("low")), Some(MIN_REASONING));
         assert_eq!(thousands(51_234), "51,234");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000_000), "1,000,000");
@@ -1329,6 +1368,24 @@ mod tests {
         for req in seen.iter() {
             assert_eq!(req["reasoning_budget_tokens"], MAX_REASONING);
             assert_eq!(req["reasoning_budget_message"], client::BUDGET_MESSAGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_follows_the_effort_or_the_template_default() {
+        for (effort, default, budget) in [
+            (Some("low"), Some("xhigh"), json!(4_096)),
+            (None, Some("medium"), json!(8_192)),
+            (None, Some("xhigh"), json!(MAX_REASONING)),
+            (Some("off"), Some("xhigh"), Value::Null),
+        ] {
+            let (url, seen) = mock_server(|_, _| Reply::Text("Done.", 10)).await;
+            let (mut run, _d) = agent(url, vec![ChatMessage::user("go")], 52_000);
+            run.effort = effort.map(String::from);
+            run.default_effort = default.map(String::from);
+            run_collect(run).await;
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[0]["reasoning_budget_tokens"], budget, "{effort:?} / {default:?}");
         }
     }
 

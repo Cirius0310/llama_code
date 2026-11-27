@@ -4199,3 +4199,84 @@ fn thinking_cut_off_is_retried() {
         .collect();
     assert_eq!(kinds, [None, Some("cut-off"), Some("note"), None]);
 }
+
+/// With an automatic context size, the ring and the session details show
+/// "automatic" until the server first reports a size, then the size it reported;
+/// after a restart, before the model loads again, the size from last time ("~").
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn automatic_context_size_is_remembered() {
+    use serde_json::json;
+    let (port, _seen) = serve_chat(|req, _| {
+        let text = if req.get("tools").is_none() { "Greeting" } else { "Hello there." };
+        sse(&[
+            json!({"choices":[{"delta":{"content":text}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":40}}),
+        ])
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url), ("LLAMA_CODE_PANE", "info")]));
+    let Some(mut h) = Harness::start(
+        "auto-ctx",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            env,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    // Automatic context size for the test model.
+    h.stop_app();
+    let cfg = std::fs::read_to_string(&h.cfg_file).unwrap();
+    std::fs::write(&h.cfg_file, cfg.replace("ctx_size = 16384", "ctx_size = 0")).unwrap();
+    h.launch_app();
+
+    let ring = "document.querySelector('.ctx-ring')?.getAttribute('title')";
+    let size = "document.querySelector('#ctx-size')?.textContent";
+    h.wait_js("info pane", "!!document.querySelector('#ctx-size')", 10);
+    assert_eq!(h.js(&format!("return {ring};")), json!("Context: 0 tokens (automatic size)"));
+    assert_eq!(h.js(&format!("return {size};")), json!("0 tokens · automatic size"));
+    h.click(".ctx-ring");
+    h.wait_js("context menu", "!!document.querySelector('#ctx-label')", 5);
+    assert!(h.js_bool("document.querySelector('.menu, .popover, body').innerText.includes('Compacts automatically at 80% of the window')"));
+    h.screenshot("ring-never-seen");
+    h.key("Escape");
+
+    // The server reports its size: shown exactly, and remembered for the model.
+    h.send_prompt("Say hi.");
+    h.wait_idle(30);
+    h.wait_js(
+        "reported size",
+        &format!("{ring} === 'Context: 3540 / 52000 tokens (7%)' && {size} === '3540 of 52000 tokens'"),
+        10,
+    );
+    let key = h.model.as_ref().unwrap().file_stem().unwrap().to_string_lossy().to_string();
+    let t = Instant::now();
+    loop {
+        let c = h.config();
+        let saved = c.get("last_auto_ctx").and_then(|m| m.get(&key)).and_then(|v| v.as_integer());
+        if saved == Some(52000) && c.get("last_session").is_some() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(8), "size not saved: {c:?}");
+        sleep(Duration::from_millis(200));
+    }
+
+    // Next launch, before the model loads: the size from last time.
+    h.stop_app();
+    h.launch_app();
+    h.wait_js(
+        "remembered size",
+        &format!("{ring} === 'Context: 3540 / ~52000 tokens (7%)' && {size} === '3540 of ~52000 tokens'"),
+        10,
+    );
+    h.click(".ctx-ring");
+    h.wait_js("context menu", "document.querySelector('#ctx-label')?.textContent === '3.5k of ~52.0k tokens (7%)'", 5);
+    assert!(h.js_bool("document.body.innerText.includes('what llama.cpp picked last time')"));
+    assert!(h.js_bool("document.body.innerText.includes('Compacts automatically at ~41.6k tokens')"));
+    h.screenshot("ring-remembered");
+}

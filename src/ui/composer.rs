@@ -6,7 +6,7 @@ use dioxus::prelude::*;
 
 use super::actions;
 use super::icons::Icon;
-use super::state::{Draft, ServerStatus, View, use_app, use_core};
+use super::state::{Draft, View, use_app, use_core};
 use super::widgets::{MenuHeading, MenuItem, MenuSeparator, Popover, set_input_value};
 use crate::agent::permissions::PermissionMode;
 use crate::llama::server::model_alias;
@@ -482,15 +482,12 @@ fn ContextRing() -> Element {
         )
     });
     let (usage, compactions, freed, info) = ring();
-    let n_ctx = match &*app.server.read() {
-        ServerStatus::Ready { n_ctx: Some(n), .. } => *n,
-        _ => app.config.read().ctx_estimate(),
-    };
+    let window = crate::ui::state::ctx_window(&app.server.read(), &app.config.read());
     let running = (app.running)();
     let used = usage
         .map(|u| u.prompt_tokens + u.completion_tokens)
         .unwrap_or(0);
-    let frac = (used as f64 / n_ctx.max(1) as f64).min(1.0);
+    let frac = window.map_or(0.0, |(n, _)| (used as f64 / n.max(1) as f64).min(1.0));
     let r = 7.0;
     let circ = 2.0 * std::f64::consts::PI * r;
     let dash = circ * frac;
@@ -499,7 +496,6 @@ fn ContextRing() -> Element {
     } else {
         "var(--blue)"
     };
-    let title = format!("Context: {used} / {n_ctx} tokens ({:.0}%)", frac * 100.0);
     let core = use_core();
     let k = |n: u64| {
         if n >= 1000 {
@@ -508,8 +504,33 @@ fn ContextRing() -> Element {
             n.to_string()
         }
     };
-    let label = format!("{} of {} tokens ({:.0}%)", k(used), k(n_ctx), frac * 100.0);
-    let auto_at = k((n_ctx as f64 * crate::agent::compact::compact_at()) as u64);
+    let pct = frac * 100.0;
+    // An automatic size is only known once the model loads; until then the ring
+    // uses the size llama.cpp picked last time (marked "~"), if there was one.
+    let (title, label, size_note) = match window {
+        Some((n, exact)) => {
+            let approx = if exact { "" } else { "~" };
+            (
+                format!("Context: {used} / {approx}{n} tokens ({pct:.0}%)"),
+                format!("{} of {approx}{} tokens ({pct:.0}%)", k(used), k(n)),
+                (!exact).then_some("Automatic size: what llama.cpp picked last time. It is set again when the model loads."),
+            )
+        }
+        None => (
+            format!("Context: {used} tokens (automatic size)"),
+            format!("{} tokens", k(used)),
+            Some("Automatic size: llama.cpp picks it when the model loads."),
+        ),
+    };
+    let compact_at = crate::agent::compact::compact_at();
+    let auto_at = match window {
+        Some((n, exact)) => format!(
+            "{}{} tokens",
+            if exact { "" } else { "~" },
+            k((n as f64 * compact_at) as u64)
+        ),
+        None => format!("{:.0}% of the window", compact_at * 100.0),
+    };
     let rows: Vec<(&str, String)> = info
         .as_ref()
         .map(|i| {
@@ -554,7 +575,10 @@ fn ContextRing() -> Element {
                 }
             },
             MenuHeading { label: "Context" }
-            div { class: "menu-note", "{label}" }
+            div { class: "menu-note", id: "ctx-label", "{label}" }
+            if let Some(n) = size_note {
+                div { class: "menu-note muted", "{n}" }
+            }
             if !rows.is_empty() {
                 div { class: "ctx-rows",
                     for (label, value) in rows.into_iter() {
@@ -568,7 +592,7 @@ fn ContextRing() -> Element {
             if let Some(n) = saving {
                 div { class: "menu-note muted ctx-saving", "{n}" }
             }
-            div { class: "menu-note muted", "Compacts automatically at {auto_at} tokens" }
+            div { class: "menu-note muted", "Compacts automatically at {auto_at}" }
             if let Some(n) = compacted_note {
                 div { class: "menu-note muted", "{n}" }
             }

@@ -150,7 +150,8 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   Face / llama.cpp caches.
 - **Per-model settings** (Settings → Model and Sampling):
   - context size, or 0 for automatic: llama.cpp picks the largest context that keeps the
-    model in VRAM (at least 16k). The default is 64k.
+    model in VRAM (at least 16k). The default is 64k. With an automatic size, the context
+    ring shows the size llama.cpp picked last time ("~52.7k") until the model loads.
   - KV cache type (f16 or q8_0), GPU layers, extra llama-server arguments.
   - **Multi-token prediction**: GGUFs with an MTP head (e.g. Qwen3.8) draft tokens with it
     (`--spec-type draft-mtp`), on by default.
@@ -159,7 +160,9 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   - sampling (temperature, top-p/k, min-p, penalties, max output tokens, no cap by default),
     with vendor presets for known families; empty fields fall back to the GGUF's defaults.
   - reasoning effort for chat templates that support it, also in the model menu under the
-    input (e.g. Off / Low / Medium / Extra high for Qwen3.8).
+    input (e.g. Off / Low / Medium / Extra high for Qwen3.8). Each reply may think for at
+    most half of the free context, and at most 4k tokens at Low, 8k at Medium and 16k at
+    higher levels; llama-server then ends the thinking so the model acts.
 - llama-server runs with one slot and `--cache-reuse`, so the conversation stays cached
   between turns. Settings → llama.cpp shows its log, also while a model is loading, and
   **Stop** works during a load too.

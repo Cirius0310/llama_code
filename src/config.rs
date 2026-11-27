@@ -64,6 +64,10 @@ pub struct Config {
     pub window: Option<WindowState>,
     /// Per-model settings, keyed by model file name (without `.gguf`).
     pub models: BTreeMap<String, ModelSettings>,
+    /// Context size llama.cpp picked the last time it chose one automatically, per
+    /// model (keyed like `models`). It changes with free VRAM, so this is only
+    /// what the app shows until the server reports the size again.
+    pub last_auto_ctx: BTreeMap<String, u64>,
     /// Where WebFetch loads pages when plain requests aren't enough.
     pub web_browser: BrowserMode,
 }
@@ -82,6 +86,17 @@ pub enum BrowserMode {
     Separate,
     /// No browser: such pages are reported as blocked.
     Off,
+}
+
+/// The context window as known before the server reports it ([`Config::ctx_guess`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtxGuess {
+    /// A fixed size (`-c`).
+    Fixed(u64),
+    /// Automatic: the size llama.cpp picked the last time.
+    LastAuto(u64),
+    /// Automatic, and never seen for this model.
+    Auto,
 }
 
 /// Window geometry remembered between launches (logical pixels).
@@ -242,6 +257,7 @@ impl Default for Config {
             last_session: None,
             window: None,
             models: BTreeMap::new(),
+            last_auto_ctx: BTreeMap::new(),
             web_browser: BrowserMode::Yours,
         }
     }
@@ -367,12 +383,36 @@ impl Config {
         self.model_settings().ctx_size.unwrap_or(self.ctx_size)
     }
 
+    /// What is known about the context window before the server reports it.
+    pub fn ctx_guess(&self) -> CtxGuess {
+        match self.effective_ctx() {
+            0 => self
+                .model_path
+                .as_deref()
+                .and_then(|p| self.last_auto_ctx.get(&model_key(p)).copied())
+                .map_or(CtxGuess::Auto, CtxGuess::LastAuto),
+            n => CtxGuess::Fixed(n as u64),
+        }
+    }
+
     /// Context size to assume before the server reports the real one.
     pub fn ctx_estimate(&self) -> u64 {
-        match self.effective_ctx() {
-            0 => AUTO_CTX_MIN as u64,
-            n => n as u64,
+        match self.ctx_guess() {
+            CtxGuess::Fixed(n) | CtxGuess::LastAuto(n) => n,
+            CtxGuess::Auto => AUTO_CTX_MIN as u64,
         }
+    }
+
+    /// Remember the context size the server reported, if llama.cpp chose it
+    /// (automatic size). Returns whether that changed the config.
+    pub fn record_ctx(&mut self, n_ctx: u64) -> bool {
+        if self.effective_ctx() != 0 {
+            return false;
+        }
+        let Some(key) = self.model_path.as_deref().map(model_key) else {
+            return false;
+        };
+        self.last_auto_ctx.insert(key, n_ctx) != Some(n_ctx)
     }
 
     pub fn effective_gpu_layers(&self) -> i32 {
@@ -453,6 +493,27 @@ mod tests {
         assert!(m.mtp);
         assert_eq!(m.kv_cache, None);
         assert_eq!(c.ctx_estimate(), AUTO_CTX_MIN as u64);
+    }
+
+    #[test]
+    fn automatic_context_remembers_the_size_llama_cpp_picked() {
+        let mut c: Config = toml::from_str("model_path = \"/m/Qwen-Q4.gguf\"\nctx_size = 0\n").unwrap();
+        assert_eq!(c.ctx_guess(), CtxGuess::Auto);
+        assert!(c.record_ctx(52_736));
+        assert!(!c.record_ctx(52_736), "same size: nothing to save");
+        assert_eq!(c.ctx_guess(), CtxGuess::LastAuto(52_736));
+        assert_eq!(c.ctx_estimate(), 52_736);
+        // Kept across saves, per model.
+        let c2: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c2.ctx_guess(), CtxGuess::LastAuto(52_736));
+        let mut other = c2.clone();
+        other.model_path = Some("/m/Other.gguf".into());
+        assert_eq!(other.ctx_guess(), CtxGuess::Auto);
+        // A fixed size is what it is; reported sizes aren't recorded then.
+        let mut fixed = c2;
+        fixed.models.entry("Qwen-Q4".into()).or_default().ctx_size = Some(16_384);
+        assert_eq!(fixed.ctx_guess(), CtxGuess::Fixed(16_384));
+        assert!(!fixed.record_ctx(16_384));
     }
 
     #[test]

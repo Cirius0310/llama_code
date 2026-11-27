@@ -413,7 +413,12 @@ async fn run_headless(
     for img in &images {
         first.images.push(agent::image_data_url(img)?);
     }
-    let (sampling, cfg_effort, summary_effort) = agent::model_run_settings(&cfg);
+    let agent::RunSettings {
+        sampling,
+        effort: cfg_effort,
+        default_effort,
+        summary_effort,
+    } = agent::model_run_settings(&cfg);
     let effort = effort.or(cfg_effort);
     let mut messages = vec![first];
     let mut tool_results = HashMap::new();
@@ -426,6 +431,7 @@ async fn run_headless(
         let run = AgentRun {
             sampling: sampling.clone(),
             effort: effort.clone(),
+            default_effort: default_effort.clone(),
             summary_effort: summary_effort.clone(),
             n_ctx: info.n_ctx.unwrap_or(cfg.ctx_estimate()),
             compactions: std::mem::take(&mut compactions),

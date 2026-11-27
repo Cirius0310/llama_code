@@ -38,15 +38,23 @@ pub fn InfoPane() -> Element {
         ServerStatus::Ready { model, .. } => ("dot-ok", model.clone()),
         ServerStatus::Error(e) => ("dot-err", e.clone()),
     };
-    let n_ctx = match &server {
-        ServerStatus::Ready { n_ctx: Some(n), .. } => *n,
-        _ => app.config.read().ctx_estimate(),
-    };
+    let window = crate::ui::state::ctx_window(&server, &app.config.read());
     let used = session
         .last_usage
         .map(|u| u.prompt_tokens + u.completion_tokens)
         .unwrap_or(0);
-    let pct = (used as f64 / n_ctx.max(1) as f64 * 100.0).min(100.0);
+    let pct = window.map_or(0.0, |(n, _)| (used as f64 / n.max(1) as f64 * 100.0).min(100.0));
+    let (ctx_text, ctx_tip) = match window {
+        Some((n, true)) => (format!("{used} of {n} tokens"), String::new()),
+        Some((n, false)) => (
+            format!("{used} of ~{n} tokens"),
+            "Automatic context size: the size llama.cpp picked last time. It is set again when the model loads.".to_string(),
+        ),
+        None => (
+            format!("{used} tokens · automatic size"),
+            "Automatic context size: llama.cpp picks it when the model loads.".to_string(),
+        ),
+    };
     // Speed of the last reply, and how well speculative decoding (MTP) drafted.
     let speed = session.last_usage.and_then(|u| {
         let tps = u.gen_tps?;
@@ -134,7 +142,7 @@ pub fn InfoPane() -> Element {
                         span { class: "mini-bar", span { class: "mini-fill", style: "width: {pct:.0}%" } }
                     }
                 }
-                div { class: "muted small", "{used} of {n_ctx} tokens" }
+                div { class: "muted small", id: "ctx-size", title: "{ctx_tip}", "{ctx_text}" }
                 if let Some((text, tip)) = speed {
                     div { class: "muted small", id: "gen-speed", title: "{tip}", "{text}" }
                 }

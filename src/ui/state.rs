@@ -128,6 +128,19 @@ pub enum ServerStatus {
     Error(String),
 }
 
+/// The context window to show: the server's once it reports one, else what the
+/// config knows. `(size, exact)`, where `exact` is false for the size llama.cpp
+/// picked the last time; `None` for an automatic size never seen yet.
+pub fn ctx_window(server: &ServerStatus, cfg: &Config) -> Option<(u64, bool)> {
+    use crate::config::CtxGuess;
+    match (server, cfg.ctx_guess()) {
+        (ServerStatus::Ready { n_ctx: Some(n), .. }, _) => Some((*n, true)),
+        (_, CtxGuess::Fixed(n)) => Some((n, true)),
+        (_, CtxGuess::LastAuto(n)) => Some((n, false)),
+        (_, CtxGuess::Auto) => None,
+    }
+}
+
 pub struct PendingPermission {
     pub id: String,
     pub name: String,
