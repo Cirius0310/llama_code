@@ -7,7 +7,10 @@
 //!    [`clear_target`], that's done (no model call).
 //! 2. Otherwise older turns are replaced by a model-written summary plus a
 //!    ledger the app builds itself (user messages, files changed, commands run),
-//!    and the latest turns are kept verbatim.
+//!    and the latest turns are kept verbatim, without their thinking, aiming to
+//!    leave [`after_target`] of the window.
+//!
+//! Thinking from before a compaction or a clearing point is never sent again.
 //! 3. If the request is still above [`compact_at`] after that (the latest step
 //!    alone is that big, or summarizing failed), old tool outputs are shortened
 //!    per tool as a last resort (a Bash run keeps its command, error lines and
@@ -61,10 +64,12 @@ pub fn clear_target() -> f64 {
     compact_at() * 0.75
 }
 
-/// What a compaction aims to leave (about 55% by default), so it doesn't fire
-/// again a few steps later.
+/// What a compaction aims to leave (about 36% by default): low, so that it doesn't
+/// fire again a few steps later (with 55% a 52k window compacted every 10–20
+/// messages), but with room for the summary, the ledger, a few recent steps and
+/// the files being edited.
 pub fn after_target() -> f64 {
-    compact_at() * 0.69
+    compact_at() * 0.45
 }
 
 /// One compaction: messages before `at` are represented by `summary` + `ledger`.
@@ -86,6 +91,10 @@ pub struct Compaction {
     /// What the user asked the summary to focus on (`/compact <focus>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
+    /// The thinking of messages before this index is not sent: the messages kept
+    /// verbatim lose theirs when compacting (`0` in sessions from before this).
+    #[serde(default)]
+    pub thinking_before: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -100,7 +109,8 @@ pub struct RestoredFile {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct View<'a> {
     pub compaction: Option<&'a Compaction>,
-    /// Tool outputs of messages before this index are replaced by one-line stubs.
+    /// Tool outputs of messages before this index are replaced by one-line stubs,
+    /// and their thinking is not sent.
     pub clear_before: usize,
     pub trim: bool,
 }
@@ -449,6 +459,19 @@ pub fn build_context(messages: &[ChatMessage], view: &View) -> Vec<ChatMessage> 
             out[i].content = Some(r);
         }
     }
+    // Old thinking is most of what a long run sends (this model's template resends
+    // all of it), and the steps themselves, the summary and the ledger say what
+    // was done. It goes where the prompt changes anyway, so the cache isn't
+    // invalidated any earlier: at a compaction (the messages kept verbatim) and
+    // where old tool outputs are cleared.
+    let thinking_before = view
+        .clear_before
+        .max(view.compaction.map_or(0, |c| c.thinking_before));
+    for (i, m) in out.iter_mut().enumerate() {
+        if start + i < thinking_before {
+            m.reasoning_content = None;
+        }
+    }
     // A reply cut off at the end of the window is shown in the transcript but
     // never sent again: it was discarded (the note after it tells the model).
     out.retain(|m| !m.is_cut_off());
@@ -537,7 +560,13 @@ pub fn next_clear_point(messages: &[ChatMessage], view: &View) -> Option<usize> 
 /// turn. Returns `None` if nothing older than the latest step can be dropped.
 pub fn split_point(messages: &[ChatMessage], start: usize, keep_chars: usize) -> Option<usize> {
     let n = messages.len();
-    let suffix = |i: usize| messages_chars(&messages[i..]);
+    // The kept messages lose their thinking (see `Compaction::thinking_before`).
+    let suffix = |i: usize| {
+        messages[i..]
+            .iter()
+            .map(|m| message_chars(m) - m.reasoning_content.as_ref().map_or(0, |r| r.len()))
+            .sum::<usize>()
+    };
     let users: Vec<usize> = (start + 1..n)
         .filter(|&i| messages[i].role == "user")
         .collect();
@@ -837,7 +866,50 @@ mod tests {
             ledger: String::new(),
             restored: Vec::new(),
             focus: None,
+            thinking_before: 0,
         }
+    }
+
+    #[test]
+    fn thinking_is_dropped_before_compaction_and_clear_points() {
+        let m: Vec<ChatMessage> = (0..8)
+            .map(|i| ChatMessage {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: Some(format!("m{i}")),
+                reasoning_content: Some(format!("THINK{i}")),
+                ..Default::default()
+            })
+            .collect();
+        let thinking = |ctx: &[ChatMessage]| -> Vec<String> {
+            ctx.iter().filter_map(|m| m.reasoning_content.clone()).collect()
+        };
+        let mut c = compaction(2, "S");
+        c.thinking_before = 5;
+        let view = View { compaction: Some(&c), clear_before: 0, trim: false };
+        assert_eq!(thinking(&build_context(&m, &view)), ["THINK5", "THINK6", "THINK7"]);
+        // A later clearing point moves it on.
+        let view = View { compaction: Some(&c), clear_before: 7, trim: false };
+        assert_eq!(thinking(&build_context(&m, &view)), ["THINK7"]);
+        // Sessions from before the field: nothing dropped.
+        let old = compaction(2, "S");
+        let view = View { compaction: Some(&old), clear_before: 0, trim: false };
+        assert_eq!(thinking(&build_context(&m, &view)).len(), 6);
+    }
+
+    #[test]
+    fn split_ignores_thinking_the_kept_part_loses() {
+        let mut m = vec![ChatMessage::user("go")];
+        for i in 0..6 {
+            m.push(ChatMessage {
+                role: "assistant".into(),
+                content: Some(format!("step {i}")),
+                reasoning_content: Some("r".repeat(5000)),
+                ..Default::default()
+            });
+            m.push(ChatMessage::tool(format!("t{i}"), "o".repeat(300)));
+        }
+        // Without their thinking, the last three steps take ~1k characters.
+        assert_eq!(split_point(&m, 0, 1200), Some(7));
     }
 
     #[test]

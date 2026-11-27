@@ -172,8 +172,9 @@ pub fn tool_overhead() -> usize {
 
 /// Summarize everything before a new split point. `Ok(None)` if nothing can be dropped.
 ///
-/// The split keeps about a quarter of the window verbatim, less when that would
-/// leave the context above [`compact::after_target`]. The summary comes with a
+/// The split keeps about an eighth of the window verbatim (measured without the
+/// thinking, which the kept messages lose), less when that would leave the
+/// context above [`compact::after_target`]. The summary comes with a
 /// ledger the app builds from the full history and with the current contents of
 /// recently edited files, as far as they fit.
 pub async fn compact_messages(
@@ -205,7 +206,7 @@ pub async fn compact_messages(
         )
     };
     let mut plan: Option<Compaction> = None;
-    for keep in [0.25, 0.15, 0.08] {
+    for keep in [0.12, 0.08, 0.04] {
         let keep_chars = (n * keep / job.ratio) as usize;
         let Some(at) = compact::split_point(job.messages, start, keep_chars) else {
             break;
@@ -232,6 +233,8 @@ pub async fn compact_messages(
             ),
             restored: Vec::new(),
             focus: job.focus.map(str::to_string),
+            // The messages kept verbatim go without their thinking.
+            thinking_before: job.messages.len(),
         };
         let fits = size(&c) as f64 <= compact::after_target() * n;
         plan = Some(c);
@@ -1357,5 +1360,75 @@ mod tests {
         assert!(r.messages[1].is_cut_off() && r.messages[1].tool_calls.is_none());
         let note = r.messages[2].content.as_deref().unwrap();
         assert!(note.contains("did not run"), "not thinking-only: {note}");
+    }
+
+    /// A long autonomous turn whose steps think a lot: `n` steps, each with
+    /// `thinking` characters of reasoning and an output of `output` characters.
+    fn thinking_history(n: usize, thinking: usize, output: usize) -> Vec<ChatMessage> {
+        let mut history = bash_history(n);
+        for (i, m) in history.iter_mut().filter(|m| m.role == "assistant").enumerate() {
+            m.reasoning_content = Some(format!("THINK{i} {}", "r".repeat(thinking)));
+        }
+        for (i, m) in history.iter_mut().filter(|m| m.role == "tool").enumerate() {
+            m.content = Some(format!("STEP{i}-OUTPUT {}", "q".repeat(output)));
+        }
+        history
+    }
+
+    #[tokio::test]
+    async fn clearing_also_drops_old_thinking() {
+        let (url, seen) = mock_server(|_, _| Reply::Text("ok", 100)).await;
+        let history = thinking_history(10, 4000, 1500);
+        let n_ctx = (estimate_of(&history) as f64 / 0.85) as u64;
+        // Clearing the old outputs alone wouldn't be enough (it would take a summary).
+        let mut outputs_only = history.clone();
+        for m in outputs_only.iter_mut().take(15).filter(|m| m.role == "tool") {
+            m.content = Some("x".repeat(200));
+        }
+        assert!(estimate_of(&outputs_only) as f64 > clear_target() * n_ctx as f64);
+
+        let (run, _d) = agent(url, history, n_ctx);
+        let (res, notes) = run_collect(run).await;
+        assert_eq!(notes, vec!["cleared"], "no model summary needed");
+        let sent = sent_text(&seen.lock().unwrap()[0]);
+        assert!(!sent.contains("THINK0 ") && !sent.contains("THINK6 "), "old thinking dropped");
+        assert!(sent.contains("THINK8 ") && sent.contains("THINK9 "), "the newest steps keep theirs");
+        assert!(res.compactions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn compaction_keeps_recent_steps_without_their_thinking() {
+        let (url, seen) = mock_server(|req, _| {
+            if is_summary_request(req) {
+                Reply::Text(
+                    "## Goal\nBuild everything. SUMMARY-MARKER\n## Key facts\nNone.\n## Current state\nSteps done.\n## Next steps\nContinue.",
+                    900,
+                )
+            } else {
+                Reply::Text("Built.", 500)
+            }
+        })
+        .await;
+        // Small outputs (nothing worth clearing): only a summary can help.
+        let history = thinking_history(12, 5000, 400);
+        let len = history.len();
+        let n_ctx = (estimate_of(&history) as f64 / 0.85) as u64;
+        let (run, _d) = agent(url, history, n_ctx);
+        let (res, notes) = run_collect(run).await;
+        assert_eq!(notes, vec!["compacting", "compacted"]);
+        let c = &res.compactions[0];
+        assert_eq!(c.thinking_before, len);
+        assert!(
+            (c.tokens_after as f64) <= compact::after_target() * n_ctx as f64,
+            "{} of {n_ctx} left",
+            c.tokens_after
+        );
+        // Several recent steps are kept verbatim, measured without their thinking.
+        assert!(len - c.at >= 6, "kept {} messages", len - c.at);
+        let reqs = seen.lock().unwrap().clone();
+        let next = sent_text(reqs.iter().rfind(|r| !is_summary_request(r)).unwrap());
+        assert!(next.contains("SUMMARY-MARKER"));
+        assert!(next.contains("make step11"), "latest step kept");
+        assert!(!next.contains("THINK"), "kept steps go without their thinking");
     }
 }

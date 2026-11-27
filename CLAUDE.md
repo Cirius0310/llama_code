@@ -8,8 +8,10 @@ with an NVIDIA GPU.
 ## Map
 
 - `src/agent/`: agent loop (`run`), system prompt, permissions, context compaction
-  (`compact.rs`: at 80% clear old tool outputs or write a model summary; tool-aware trimming only
-  as a last resort; thresholds come from untrimmed estimates so the prompt prefix stays stable
+  (`compact.rs`: at 80% clear old tool outputs or write a model summary that keeps about an
+  eighth of the window verbatim and aims to leave ~36%; thinking from before a compaction
+  (`Compaction::thinking_before`) or a clearing point is never sent again, since Qwen3.8's
+  template would resend all of it; tool-aware trimming only as a last resort; thresholds come from untrimmed estimates so the prompt prefix stays stable
   for llama-server's cache; no cap on agent steps). Every request sends a thinking budget
   (`reasoning_budget`: half the free window, at most 16k tokens; llama-server then closes the
   thinking with `client::BUDGET_MESSAGE`), because Qwen3.8 at Extra high or Medium would
