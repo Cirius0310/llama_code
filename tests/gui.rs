@@ -2461,6 +2461,16 @@ impl Harness {
             "messages": messages,
         });
         std::fs::write(self.sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+        self.reopen_session(id);
+        self.wait_js(
+            "saved session open",
+            &format!("!!document.querySelector('.user-bubble') && document.title !== '' && document.body.innerText.includes({title:?})"),
+            30,
+        );
+    }
+
+    /// Restart the app on the saved session `id`.
+    fn reopen_session(&mut self, id: &str) {
         self.stop_app();
         let cfg: String = std::fs::read_to_string(&self.cfg_file)
             .unwrap()
@@ -2470,11 +2480,6 @@ impl Harness {
             .join("\n");
         std::fs::write(&self.cfg_file, format!("last_session = \"{id}\"\n{cfg}\n")).unwrap();
         self.launch_app();
-        self.wait_js(
-            "saved session open",
-            &format!("!!document.querySelector('.user-bubble') && document.title !== '' && document.body.innerText.includes({title:?})"),
-            30,
-        );
     }
 
     fn config(&self) -> toml::Value {
@@ -4405,6 +4410,111 @@ fn working_indicator_follows_the_run() {
         "!document.querySelector('.transcript .clay-spinner') && !document.querySelector('.transcript .shimmer')"
     ));
     h.screenshot("done");
+}
+
+/// A long code block in a reply is highlighted as it streams in (each update only
+/// highlights the lines added since the last one), and ends up exactly as the
+/// same block drawn from scratch when the session is opened again.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn streamed_code_block_is_highlighted_like_a_saved_one() {
+    use serde_json::json;
+    // Constructs over several lines, so each update must go on from the
+    // highlighter's state at the end of the last one.
+    let mut code = String::from("/* Parses the input,\n   one line at a time. */\nconst GREETING: &str = \"hello\n   world\";\n");
+    for i in 0..60 {
+        code.push_str(&format!(
+            "fn step_{i}(x: u32) -> u32 {{\n    x * {i} + 1 // step {i}\n}}\n"
+        ));
+    }
+    let reply = format!("Here is the parser:\n\n```rust\n{code}```\n\nThat's all of it.");
+    assert!(reply.is_ascii());
+    // The reply in small pieces (most lines cut somewhere), held back for a while
+    // in the middle of a line.
+    let code_start = reply.find("```rust\n").unwrap() + "```rust\n".len();
+    let pause_at = reply.find("fn step_30(x: u32").unwrap() + "fn step_30(x: ".len();
+    let mut cuts: Vec<usize> = (0..reply.len()).step_by(23).chain([pause_at, reply.len()]).collect();
+    cuts.sort();
+    cuts.dedup();
+    let mut body = String::new();
+    for w in cuts.windows(2) {
+        body += &sse_events(&[json!({"choices":[{"delta":{"content":&reply[w[0]..w[1]]}}]})]);
+        body += &sse_pause(if w[1] == pause_at { 4000 } else { 10 });
+    }
+    body += &sse(&[
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":3000,"completion_tokens":1500}}),
+    ]);
+    let (port, _seen) = serve_chat(move |req, _| {
+        if req.get("tools").is_none() {
+            return sse(&[
+                json!({"choices":[{"delta":{"content":"Parser code"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]);
+        }
+        body.clone()
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(mut h) = Harness::start(
+        "streamed-code",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            env,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    h.send_prompt("Show me the parser.");
+    // Held back in the middle of `fn step_30`: the block so far is highlighted,
+    // its last line cut where the reply stopped.
+    let live = ".md-part .code-block code";
+    h.wait_js(
+        "block streamed up to the pause",
+        &format!("document.querySelector({live:?})?.textContent.endsWith('fn step_30(x: ')"),
+        20,
+    );
+    let text = h.js(&format!("return document.querySelector({live:?}).textContent;"));
+    assert_eq!(text.as_str(), Some(&reply[code_start..pause_at]), "the code streamed so far");
+    let mid = h.js(&format!("return document.querySelector({live:?}).innerHTML;"));
+    let mid: Vec<&str> = mid.as_str().unwrap().split('\n').collect();
+    // Comment and string (two lines each), 30 functions, and the cut line.
+    assert_eq!(mid.len(), 4 + 30 * 3 + 1);
+    // Second lines of the comment and the string keep their colors (dark theme).
+    assert!(mid[1].to_lowercase().contains("#7f848e"), "comment color: {}", mid[1]);
+    assert!(mid[3].to_lowercase().contains("#98c379"), "string color: {}", mid[3]);
+    // The window paints a moment after the page changes.
+    sleep(Duration::from_millis(300));
+    h.screenshot("streaming");
+
+    h.wait_idle(30);
+    let done = ".transcript .md .code-block code";
+    h.wait_js(
+        "finished reply",
+        &format!("!document.querySelector('.md-part') && document.querySelector({done:?})?.textContent.endsWith('// step 59\\n}}')"),
+        10,
+    );
+    let streamed = h.js(&format!("return document.querySelector({done:?}).innerHTML;"));
+    let streamed = streamed.as_str().unwrap().to_string();
+    let lines: Vec<&str> = streamed.split('\n').collect();
+    assert_eq!(lines.len(), 4 + 60 * 3);
+    assert_eq!(&lines[..mid.len() - 1], &mid[..mid.len() - 1], "whole lines don't change as more streams in");
+    h.screenshot("done");
+
+    // From scratch in a new process: the same HTML.
+    let id = std::fs::read_dir(&h.sessions)
+        .unwrap()
+        .flatten()
+        .find_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_string))
+        .expect("session saved");
+    h.reopen_session(&id);
+    h.wait_js("reopened reply", &format!("!!document.querySelector({done:?})"), 30);
+    let fresh = h.js(&format!("return document.querySelector({done:?}).innerHTML;"));
+    assert_eq!(fresh.as_str(), Some(streamed.as_str()), "streamed and saved blocks differ");
 }
 
 /// `Opts::env` that points the app at a `serve_chat` server.
