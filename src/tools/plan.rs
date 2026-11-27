@@ -98,7 +98,7 @@ pub const OFF_SUMMARY: &str = "Plan mode off: the model may make changes again";
 /// What the model is told when plan mode goes on.
 pub fn on_text() -> String {
     format!(
-        "Plan mode is on. The user wants to see and approve a plan before anything changes. Until they approve it, change nothing: no file edits, no commands that modify files or state, no commits or installs (the app refuses edits and commands). Read files, search the code and the web, and ask with AskUserQuestion where a decision is the user's. Then call {NAME} with your plan: what you will change and where, in what order, and how you will verify it. If the user only asked a question, answer it instead."
+        "Plan mode is on. The user wants to see and approve a plan before anything changes. Until they approve it, change nothing: no file edits (the app refuses them), and no commands that modify files or state, such as builds that write output, commits or installs. Read files, search the code and the web, run commands that only read (git log, ls, cargo tree; the user approves each command), and ask with AskUserQuestion where a decision is the user's. Then call {NAME} with your plan: what you will change and where, in what order, and how you will verify it. If the user only asked a question, answer it instead."
     )
 }
 

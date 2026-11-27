@@ -26,7 +26,8 @@ with an NVIDIA GPU.
   1–4 multiple-choice questions; reads the call and words the answers; the agent loop shows them
   through `AgentEvent::Question` and waits, the card is `ui/question.rs`, the transcript row
   `transcript::QuestionRow`, and answers go into the ledger), `plan.rs` (ExitPlanMode: in plan
-  mode the model presents a plan; the loop waits through `AgentEvent::PlanApproval`, the card and
+  mode file edits are refused, commands and web access ask like ask mode (`permissions::decide`),
+  and the model presents a plan; the loop waits through `AgentEvent::PlanApproval`, the card and
   the transcript's `PlanRow` are `ui/plan.rs`; approving switches the permission mode
   (`actions::set_mode`, which remembers the mode before plan mode to offer Bypass), "keep
   planning" sends feedback; the approved plan goes into the ledger. The loop tells the model

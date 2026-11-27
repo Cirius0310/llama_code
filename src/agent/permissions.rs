@@ -13,8 +13,8 @@ pub enum PermissionMode {
     Ask,
     /// Apply file edits automatically, ask before shell commands.
     AcceptEdits,
-    /// Read-only until the user approves the model's plan (ExitPlanMode): only
-    /// reading/searching tools may run.
+    /// No file edits until the user approves the model's plan (ExitPlanMode):
+    /// reading tools run, commands and web access ask like `Ask`.
     Plan,
     /// Run everything without asking.
     Bypass,
@@ -99,9 +99,10 @@ pub fn decide(
     }
     match mode {
         PermissionMode::Bypass => Decision::Allow,
-        // Reading web pages and searching change nothing, so plan mode asks for
-        // them like ask mode.
-        PermissionMode::Plan if !matches!(tool, "WebFetch" | "WebSearch") => Decision::Deny(
+        // Reading web pages and searching change nothing, and commands are often
+        // just reads (git log, ls, cargo tree), so plan mode asks for them like
+        // ask mode; file edits wait for the approved plan.
+        PermissionMode::Plan if !matches!(tool, "WebFetch" | "WebSearch" | "Bash") => Decision::Deny(
             "Plan mode is on, so nothing may change yet. Finish exploring, then present your plan with ExitPlanMode; once the user approves it, you can make changes."
                 .into(),
         ),
@@ -152,6 +153,19 @@ mod tests {
             decide(PermissionMode::Plan, "Write", &json!({}), &none),
             Decision::Deny(_)
         ));
+        assert!(matches!(
+            decide(PermissionMode::Plan, "Edit", &json!({}), &none),
+            Decision::Deny(_)
+        ));
+        // Plan mode asks for commands instead of refusing them, rules included.
+        assert_eq!(decide(PermissionMode::Plan, "Bash", &bash, &none), Decision::Ask);
+        let mut cargo = HashSet::new();
+        cargo.insert("Bash(cargo)".to_string());
+        assert_eq!(decide(PermissionMode::Plan, "Bash", &bash, &cargo), Decision::Allow);
+        assert_eq!(
+            decide(PermissionMode::Plan, "Bash", &json!({"command":"cargo build; rm x"}), &cargo),
+            Decision::Ask
+        );
         assert_eq!(
             decide(PermissionMode::Bypass, "Bash", &bash, &none),
             Decision::Allow

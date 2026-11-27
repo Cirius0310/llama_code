@@ -4701,7 +4701,8 @@ fn model_asks_questions_with_choices() {
     h.screenshot("done");
 }
 
-/// Plan mode: the model is told it's on, explores (an edit is refused), then
+/// Plan mode: the model is told it's on, explores (a command asks like in ask
+/// mode, an edit is refused), then
 /// presents a plan (ExitPlanMode). The plan shows in the transcript and a card
 /// above the composer asks whether to proceed. "Keep planning" with feedback
 /// sends it back; approving a revised plan with "accept edits" switches the mode,
@@ -4716,20 +4717,21 @@ fn plan_mode_plan_is_approved_then_carried_out() {
             return title_for(req, &[("greeting file", "Greeting file")]);
         }
         match idx {
-            0 => sse_call("call_w1", "Write", &json!({"file_path": "hello.txt", "content": "Hello!"})),
-            1 => sse_call(
+            0 => sse_call("call_b1", "Bash", &json!({"command": "ls", "description": "List the project files"})),
+            1 => sse_call("call_w1", "Write", &json!({"file_path": "hello.txt", "content": "Hello!"})),
+            2 => sse_call(
                 "call_p1",
                 "ExitPlanMode",
                 &json!({"plan": "## Plan\n\n1. Create `hello.txt` with a greeting.\n2. Read it back to check it."}),
             ),
-            2 => sse_call(
+            3 => sse_call(
                 "call_p2",
                 "ExitPlanMode",
                 &json!({"plan": "## Plan\n\n1. Create `hello.txt` with a greeting in English and Portuguese.\n2. Read it back to check it."}),
             ),
-            3 => sse_call("call_w2", "Write", &json!({"file_path": "hello.txt", "content": "Hello! Olá!"})),
-            4 => sse_reply("Done: hello.txt greets in both languages."),
-            5 => sse_reply("Nothing else to plan."),
+            4 => sse_call("call_w2", "Write", &json!({"file_path": "hello.txt", "content": "Hello! Olá!"})),
+            5 => sse_reply("Done: hello.txt greets in both languages."),
+            6 => sse_reply("Nothing else to plan."),
             _ => sse_reply("You're welcome."),
         }
     });
@@ -4740,7 +4742,16 @@ fn plan_mode_plan_is_approved_then_carried_out() {
         return;
     };
     assert!(h.js_bool("document.querySelector('.meta-btn.mode-plan')?.textContent === 'Plan'"));
+    std::fs::write(h.project.join("notes.md"), "notes").unwrap();
     h.send_prompt("Write a greeting file.");
+    // A command asks, as in ask mode, instead of being refused.
+    h.wait_js(
+        "permission card for ls",
+        "(() => { const c = document.querySelector('.perm-card'); return !!c && c.textContent.includes('Allow this command?') && c.textContent.includes('ls'); })()",
+        15,
+    );
+    h.screenshot("command");
+    h.click(".perm-card .btn.primary");
     h.wait_js("plan card", "!!document.querySelector('.plan-card')", 15);
     assert!(h.js_bool("!document.querySelector('.perm-card')"), "no permission prompt");
     // Told plan mode is on, right after the message.
@@ -4789,8 +4800,9 @@ fn plan_mode_plan_is_approved_then_carried_out() {
     };
     let agent_reqs = || -> Vec<Value> { seen.lock().unwrap().iter().filter(|r| r.get("tools").is_some()).cloned().collect() };
     let reqs = agent_reqs();
-    assert!(tool_msg(&reqs[1], "call_w1").contains("ExitPlanMode"), "the edit was refused in plan mode");
-    assert!(tool_msg(&reqs[2], "call_p1").contains("Their feedback: Add Portuguese too."));
+    assert!(tool_msg(&reqs[1], "call_b1").contains("notes.md"), "the command ran once allowed");
+    assert!(tool_msg(&reqs[2], "call_w1").contains("ExitPlanMode"), "the edit was refused in plan mode");
+    assert!(tool_msg(&reqs[3], "call_p1").contains("Their feedback: Add Portuguese too."));
     // The folded plan opens on a click.
     h.click(".plan-row .plan-head");
     h.wait_js("first plan open", "!!document.querySelector('.plan-row .plan-box.open')", 5);
@@ -4814,7 +4826,7 @@ fn plan_mode_plan_is_approved_then_carried_out() {
         "[...document.querySelectorAll('.plan-row .plan-status')].pop()?.textContent === 'Approved · accept edits'"
     ));
     let reqs = agent_reqs();
-    assert!(tool_msg(&reqs[3], "call_p2").contains("approved your plan"));
+    assert!(tool_msg(&reqs[4], "call_p2").contains("approved your plan"));
     sleep(Duration::from_millis(400));
     h.screenshot("approved");
 
@@ -4828,7 +4840,7 @@ fn plan_mode_plan_is_approved_then_carried_out() {
     h.wait_js("reply", "document.querySelector('.transcript')?.textContent.includes('Nothing else to plan.')", 15);
     h.wait_idle(10);
     let reqs = agent_reqs();
-    assert_eq!(reqs[5]["messages"].to_string().matches(on).count(), 2, "told again");
+    assert_eq!(reqs[6]["messages"].to_string().matches(on).count(), 2, "told again");
     // ...and off by hand: told once.
     h.click(".meta-btn.mode-plan");
     h.click_text("[data-menu='mode-menu'] .menu-item", "Ask");
@@ -4837,7 +4849,7 @@ fn plan_mode_plan_is_approved_then_carried_out() {
     h.wait_js("last reply", "document.querySelector('.transcript')?.textContent.includes(\"You're welcome.\")", 15);
     h.wait_idle(10);
     let reqs = agent_reqs();
-    assert_eq!(reqs[6]["messages"].to_string().matches(off).count(), 1);
+    assert_eq!(reqs[7]["messages"].to_string().matches(off).count(), 1);
     assert!(h.js_bool(&format!(
         "[...document.querySelectorAll('.transcript .app-note')].pop()?.textContent.includes('{off}')"
     )));
