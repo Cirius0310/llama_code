@@ -10,7 +10,12 @@ with an NVIDIA GPU.
 - `src/agent/`: agent loop (`run`), system prompt, permissions, context compaction
   (`compact.rs`: at 80% clear old tool outputs or write a model summary; tool-aware trimming only
   as a last resort; thresholds come from untrimmed estimates so the prompt prefix stays stable
-  for llama-server's cache; no cap on agent steps),
+  for llama-server's cache; no cap on agent steps). Every request sends a thinking budget
+  (`reasoning_budget`: half the free window, at most 16k tokens; llama-server then closes the
+  thinking with `client::BUDGET_MESSAGE`), because Qwen3.8 at Extra high or Medium would
+  otherwise draft whole programs in its head until the window is full. A reply cut off at the
+  end of the window is kept for the transcript as kind `cut-off` (never sent again), and the
+  step is retried once after a `note` to the model; two in a row end the run. Also
   `ledger.rs` (state the app records itself at compaction: user messages + final replies,
   files changed, commands, todos), `history.rs` (History tool over the full conversation,
   run inside the agent loop).

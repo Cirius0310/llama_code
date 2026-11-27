@@ -449,6 +449,9 @@ pub fn build_context(messages: &[ChatMessage], view: &View) -> Vec<ChatMessage> 
             out[i].content = Some(r);
         }
     }
+    // A reply cut off at the end of the window is shown in the transcript but
+    // never sent again: it was discarded (the note after it tells the model).
+    out.retain(|m| !m.is_cut_off());
     if view.trim {
         // Reasoning from older turns is not needed to continue.
         let last_user = out.iter().rposition(|m| m.role == "user").unwrap_or(0);
@@ -569,7 +572,8 @@ pub fn transcript(messages: &[ChatMessage], previous: Option<&str>, max_chars: u
             s.push_str(p);
             s.push_str("\n\n## Conversation since then\n");
         }
-        for m in messages {
+        // A cut-off reply was discarded; the note after it says so.
+        for m in messages.iter().filter(|m| !m.is_cut_off()) {
             match m.role.as_str() {
                 "user" => s.push_str(&format!("\nUSER: {}\n", m.content.as_deref().unwrap_or(""))),
                 "assistant" => {
@@ -754,6 +758,8 @@ pub async fn summarize(
                     ..Default::default()
                 },
                 template_kwargs: template_kwargs.clone(),
+                // Thinking may use half of the cap; the rest is for the summary.
+                reasoning_budget: Some(limits.max_tokens / 2),
             },
             cancel,
             |_| {},

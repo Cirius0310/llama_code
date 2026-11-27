@@ -239,6 +239,11 @@ pub enum Block {
         summary: String,
         time: Option<DateTime<Local>>,
     },
+    /// The app told the model something (e.g. that its reply was cut off).
+    Note {
+        summary: String,
+        time: Option<DateTime<Local>>,
+    },
     /// End of a finished reply: its last text (for Copy) and when it was written.
     Reply {
         text: String,
@@ -304,6 +309,7 @@ pub fn build_keyed(
         // A user message ends the reply before it; so does a task notice that
         // arrives after the agent had finished (it starts a new turn).
         let ends_turn = m.role == "user"
+            && !m.is_note()
             && (m.notice_task().is_none()
                 || i.checked_sub(1).is_some_and(|p| {
                     messages[p].role == "assistant" && messages[p].tool_calls.is_none()
@@ -320,6 +326,14 @@ pub fn build_keyed(
                 Block::Notice {
                     task_id: m.notice_task().unwrap_or_default().to_string(),
                     summary: notice_summary(m.content.as_deref().unwrap_or("")),
+                    time: m.time,
+                },
+            )),
+            "user" if m.is_note() => blocks.push((
+                format!("n{i}"),
+                Block::Note {
+                    summary: tag_summary(m.content.as_deref().unwrap_or(""))
+                        .unwrap_or_default(),
                     time: m.time,
                 },
             )),
@@ -342,7 +356,12 @@ pub fn build_keyed(
                     .cloned();
                 // Reasoning that only leads to tool calls goes with the first call.
                 let mut thought = (has_calls && !has_text).then(|| reasoning.clone()).flatten();
-                match (m.content.as_ref().filter(|t| !t.trim().is_empty()), turn.as_mut()) {
+                // A cut-off reply's text was discarded: it isn't the turn's reply.
+                let reply_text = m
+                    .content
+                    .as_ref()
+                    .filter(|t| !t.trim().is_empty() && !m.is_cut_off());
+                match (reply_text, turn.as_mut()) {
                     (Some(t), _) => turn = Some((t.clone(), m.time)),
                     (None, Some(cur)) => cur.1 = m.time.or(cur.1),
                     (None, None) => {}
@@ -403,11 +422,15 @@ pub fn build_keyed(
 
 /// The `<summary>` line of a task notification.
 pub fn notice_summary(text: &str) -> String {
+    tag_summary(text).unwrap_or_else(|| "A background command ended.".into())
+}
+
+/// The text between `<summary>` and `</summary>`, if any.
+fn tag_summary(text: &str) -> Option<String> {
     text.split("<summary>")
         .nth(1)
         .and_then(|r| r.split("</summary>").next())
-        .unwrap_or("A background command ended.")
-        .to_string()
+        .map(str::to_string)
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -782,6 +805,40 @@ mod tests {
         }
         assert!(matches!(b.last(), Some(Block::Reply { text, .. }) if text == "Build passed."));
         assert!(!b.iter().any(|x| matches!(x, Block::User { idx: 2, .. })));
+    }
+
+    #[test]
+    fn cut_off_reply_shows_its_thinking_then_the_note() {
+        let mut cut = assistant(Some("Half an answer"), vec![]);
+        cut.reasoning_content = Some("Planning everything".into());
+        cut.kind = Some(crate::llama::client::CUT_OFF.into());
+        let msgs = vec![
+            ChatMessage::user("build it"),
+            cut,
+            ChatMessage::note("Reply cut off after 51,234 tokens of thinking.", "Act now."),
+            assistant(Some("Built it."), vec![]),
+        ];
+        let idle = RunView {
+            running: false,
+            running_tools: &HashSet::new(),
+            pending: None,
+        };
+        let b = build(&msgs, &HashMap::new(), &[], &idle);
+        let kinds: Vec<&str> = b
+            .iter()
+            .map(|x| match x {
+                Block::User { .. } => "user",
+                Block::Thinking(_) => "thinking",
+                Block::Text(_) => "text",
+                Block::Note { .. } => "note",
+                Block::Reply { .. } => "reply",
+                _ => "other",
+            })
+            .collect();
+        // One turn: the note doesn't end it, and only the real answer is its reply.
+        assert_eq!(kinds, ["user", "thinking", "text", "note", "text", "reply"]);
+        assert!(matches!(&b[3], Block::Note { summary, .. } if summary == "Reply cut off after 51,234 tokens of thinking."));
+        assert!(matches!(b.last(), Some(Block::Reply { text, .. }) if text == "Built it."));
     }
 
     #[test]

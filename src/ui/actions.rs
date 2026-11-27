@@ -370,7 +370,7 @@ fn start_run(app: AppState, core: Arc<Core>) {
                     let _ = s.save();
                 }
                 AgentEvent::Todos(t) => session.write().todos = t,
-                AgentEvent::TaskNotice(m) => session.write().messages.push(m),
+                AgentEvent::TaskNotice(m) | AgentEvent::Note(m) => session.write().messages.push(m),
                 AgentEvent::Usage(u) => {
                     let mut s = session.write();
                     s.last_usage = Some(u.keep_speed(s.last_usage));

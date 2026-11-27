@@ -163,6 +163,9 @@ pub async fn generate(
                 "enable_thinking": false,
                 "reasoning_effort": "low",
             })),
+            // A template that thinks anyway stops in time to leave room for the
+            // title in the token cap.
+            reasoning_budget: Some(128),
         },
         cancel,
         |_| {},

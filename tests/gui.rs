@@ -4030,3 +4030,169 @@ fn mtp_drafts_and_speed_shown() {
     );
     h.screenshot("info-pane");
 }
+
+/// A stand-in llama-server for the chat API: `/health`, `/props` (a 52k window),
+/// and every POST to `/v1/chat/completions` answered with the SSE body
+/// `answer(request, index)` gives, where `index` counts the agent's requests (the
+/// ones with tools). Keeps every chat request body.
+fn serve_chat(
+    answer: impl Fn(&Value, usize) -> String + Send + 'static,
+) -> (u16, std::sync::Arc<Mutex<Vec<Value>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        let mut agent_requests = 0;
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 65536];
+            let head_end = loop {
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(i + 4);
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                .unwrap_or(0);
+            while buf.len() < head_end + len {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (ctype, body) = match path.as_str() {
+                "/health" => ("application/json", r#"{"status":"ok"}"#.to_string()),
+                "/props" => ("application/json", r#"{"default_generation_settings":{"n_ctx":52000}}"#.to_string()),
+                "/v1/chat/completions" => {
+                    let req: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+                    seen.lock().unwrap().push(req.clone());
+                    let idx = agent_requests;
+                    if req.get("tools").is_some() {
+                        agent_requests += 1;
+                    }
+                    ("text/event-stream", answer(&req, idx))
+                }
+                _ => ("text/plain", String::new()),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    (port, log)
+}
+
+/// An SSE body from these chunks.
+fn sse(chunks: &[Value]) -> String {
+    chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n"
+}
+
+/// A reply that filled the window while thinking is kept in the transcript, the
+/// model is told and asked again, and the run ends normally; every request carries
+/// a thinking budget and the retry doesn't resend the cut-off thinking.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn thinking_cut_off_is_retried() {
+    use serde_json::json;
+    let (port, seen) = serve_chat(|req, idx| {
+        if req.get("tools").is_none() {
+            // The title.
+            return sse(&[
+                json!({"choices":[{"delta":{"content":"Calculator"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]);
+        }
+        match idx {
+            0 => sse(&[
+                json!({"choices":[{"delta":{"reasoning_content":"Planning the whole program in my head: the lexer first, "}}]}),
+                json!({"choices":[{"delta":{"reasoning_content":"then the parser, then every test, draft after draft."}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":51234}}),
+            ]),
+            _ => sse(&[
+                json!({"choices":[{"delta":{"content":"Wrote the files and the tests pass."}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3600,"completion_tokens":40}}),
+            ]),
+        }
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(mut h) = Harness::start(
+        "cut-off",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            env,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+
+    h.send_prompt("Build a calculator.");
+    // wait_js fails if the app shows an error line.
+    h.wait_idle(30);
+    h.wait_js(
+        "final reply",
+        "document.querySelector('.transcript')?.textContent.includes('Wrote the files and the tests pass.')",
+        10,
+    );
+    let note = h.js("return document.querySelector('.app-note-text')?.textContent ?? null;");
+    assert_eq!(
+        note.as_str(),
+        Some("Reply cut off after 51,234 tokens of thinking, before it did anything. Asked the model to act in smaller steps."),
+    );
+    // The cut-off thinking is still there to look at: a thinking row before the note.
+    assert!(h.js_bool(
+        "(() => { const t = document.querySelector('.transcript-inner'); const th = t.querySelector('.thinking'); const n = t.querySelector('.app-note'); return th && n && (th.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING); })()"
+    ));
+    // The run takes milliseconds here; let the webview paint its last frame.
+    sleep(Duration::from_millis(500));
+    h.screenshot("after-cut-off");
+
+    let reqs: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.get("tools").is_some())
+        .cloned()
+        .collect();
+    assert_eq!(reqs.len(), 2, "one retry");
+    for r in &reqs {
+        assert!(r["reasoning_budget_tokens"].as_u64().is_some_and(|b| b > 0), "budget sent: {r}");
+        assert!(r["reasoning_budget_message"].is_string());
+    }
+    let retry = reqs[1]["messages"].to_string();
+    assert!(!retry.contains("Planning the whole program"), "cut-off thinking resent");
+    assert!(retry.contains("Your previous reply was cut off"), "the model is told");
+
+    // The session keeps the cut-off reply (marked) and the note.
+    h.stop_app();
+    let file = std::fs::read_dir(&h.sessions)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .expect("session file");
+    let saved: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let kinds: Vec<Option<&str>> = saved["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["kind"].as_str())
+        .collect();
+    assert_eq!(kinds, [None, Some("cut-off"), Some("note"), None]);
+}

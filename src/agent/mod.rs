@@ -51,6 +51,8 @@ pub enum AgentEvent {
     Todos(Vec<Todo>),
     /// A background task ended; this message tells the model.
     TaskNotice(ChatMessage),
+    /// A note from the app to the model (e.g. after a reply was cut off).
+    Note(ChatMessage),
     Usage(Usage),
     /// The context is being summarized.
     Compacting,
@@ -388,6 +390,53 @@ fn try_clear(run: &mut AgentRun, overhead: usize, ratio: f64, n_ctx: f64, must_f
     true
 }
 
+/// The largest thinking budget of one response: about the longest useful thinking
+/// seen in practice (13–17k tokens), well short of the 45–51k a model spends when
+/// it drafts a whole program in its head and never acts.
+const MAX_REASONING: u32 = 16_384;
+const MIN_REASONING: u32 = 512;
+
+/// Thinking budget for a request of `prompt` tokens: half of what is left of the
+/// window (the other half is for the answer that follows), within
+/// [`MIN_REASONING`]..=[`MAX_REASONING`]. `None` when thinking is off.
+pub fn reasoning_budget(n_ctx: f64, prompt: u64, effort: Option<&str>) -> Option<u32> {
+    if effort == Some("off") {
+        return None;
+    }
+    let free = (n_ctx - prompt as f64).max(0.0);
+    Some(((free / 2.0) as u32).clamp(MIN_REASONING, MAX_REASONING))
+}
+
+/// The note that tells the model its reply was cut off at the end of the window
+/// (and discarded). `thinking_only`: it never got past thinking.
+fn cut_off_note(tokens: u64, thinking_only: bool) -> ChatMessage {
+    let n = thousands(tokens);
+    if thinking_only {
+        ChatMessage::note(
+            &format!("Reply cut off after {n} tokens of thinking, before it did anything. Asked the model to act in smaller steps."),
+            &format!("Your previous reply was cut off: you thought for {n} tokens without acting, until the context window was full, so that reply was discarded. Don't plan everything in advance. Take the next concrete step now with a tool call, and write each file as soon as you know its content."),
+        )
+    } else {
+        ChatMessage::note(
+            &format!("Reply cut off after {n} tokens at the end of the context window. Asked the model to continue in smaller steps."),
+            &format!("Your previous reply was cut off after {n} tokens because it reached the end of the context window, so it was discarded and any tool call in it did not run. Continue in smaller steps: keep each reply short, and write a large file in parts (Write the first part, then add the rest with Edit)."),
+        )
+    }
+}
+
+/// 51234 -> "51,234".
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let cancel = run.ctx.cancel.clone();
     let tool_defs = tools::definitions();
@@ -396,6 +445,9 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let mut cancelled = false;
     let n_ctx = run.n_ctx.max(2048) as f64;
     let mut overflow_retried = false;
+    // The last reply was cut off at the end of the window and retried; a second
+    // cut-off in a row ends the run.
+    let mut cut_off_retried = false;
     // The "context is full" warning is shown once per run.
     let mut warned_full = false;
     // Untrimmed estimate when compaction last failed. It isn't tried again until the
@@ -448,6 +500,11 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                 tools: &tool_defs,
                 sampling: &run.sampling,
                 template_kwargs: effort_kwargs(run.effort.as_deref()),
+                reasoning_budget: reasoning_budget(
+                    n_ctx,
+                    tokens_at(sent_chars, ratio),
+                    run.effort.as_deref(),
+                ),
             },
             &cancel,
             move |e| {
@@ -504,16 +561,39 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             }
             let _ = events.send(AgentEvent::Usage(u));
         }
+        if finish.as_deref() == Some("length") {
+            // The reply filled the window. Keep it for the transcript but never send
+            // it again (its thinking alone can be most of the window), drop tool
+            // calls cut off mid-arguments, tell the model and try once more.
+            let mut msg = msg;
+            let thinking_only = msg.content.as_deref().is_none_or(|c| c.trim().is_empty())
+                && msg.tool_calls.as_ref().is_none_or(|c| c.is_empty());
+            let tokens = usage.map_or_else(
+                || tokens_at(compact::messages_chars(std::slice::from_ref(&msg)), ratio),
+                |u| u.completion_tokens,
+            );
+            msg.kind = Some(client::CUT_OFF.into());
+            msg.tool_calls = None;
+            run.messages.push(msg.clone());
+            let _ = events.send(AgentEvent::AssistantMessage(msg));
+            if cut_off_retried {
+                let _ = events.send(AgentEvent::Error(format!(
+                    "The reply was cut off again at the end of the context window ({} tokens). Ask for a smaller step, or try a lower effort.",
+                    thousands(tokens)
+                )));
+                break;
+            }
+            cut_off_retried = true;
+            let note = cut_off_note(tokens, thinking_only);
+            run.messages.push(note.clone());
+            let _ = events.send(AgentEvent::Note(note));
+            continue;
+        }
+        cut_off_retried = false;
         let calls = msg.tool_calls.clone().unwrap_or_default();
         run.messages.push(msg.clone());
         let _ = events.send(AgentEvent::AssistantMessage(msg));
 
-        if finish.as_deref() == Some("length") && calls.is_empty() {
-            let _ = events.send(AgentEvent::Error(
-                "The response hit the token limit (context full?). Start a new session or raise the context size.".into(),
-            ));
-            break;
-        }
         if calls.is_empty() {
             break;
         }
@@ -719,6 +799,9 @@ mod tests {
         /// A tool call: name and JSON arguments.
         Call(&'static str, &'static str),
         Error(&'static str),
+        /// Thinking (and maybe the start of a tool call: name, partial arguments)
+        /// that ends at the token limit.
+        CutOff(&'static str, Option<(&'static str, &'static str)>),
     }
 
     /// A fake llama-server: records request bodies, answers via `script(request, index)`.
@@ -775,6 +858,18 @@ mod tests {
                             let c2 = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n"
+                            )
+                        }
+                        Reply::CutOff(thinking, call) => {
+                            let mut chunks = vec![json!({"choices":[{"delta":{"reasoning_content": thinking}}]})];
+                            if let Some((name, args)) = call {
+                                chunks.push(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-cut","type":"function","function":{"name":name,"arguments":args}}]}}]}));
+                            }
+                            chunks.push(json!({"choices":[{"delta":{},"finish_reason":"length"}]}));
+                            chunks.push(json!({"choices":[],"usage":{"prompt_tokens": 100, "completion_tokens": 51234}}));
+                            let data: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{data}data: [DONE]\n\n"
                             )
                         }
                         Reply::Text(text, prompt_tokens) => {
@@ -1184,5 +1279,83 @@ mod tests {
     fn history_is_a_read_only_tool() {
         assert!(tools::is_read_only("History"));
         assert!(tools::definitions().iter().any(|d| d["function"]["name"] == "History"));
+    }
+
+    #[test]
+    fn reasoning_budget_is_half_the_free_window() {
+        // A fresh task in a 52k window: the full budget.
+        assert_eq!(reasoning_budget(52_000.0, 4_000, None), Some(MAX_REASONING));
+        // 70% full: half of the 15.6k left, so the answer keeps the other half.
+        assert_eq!(reasoning_budget(52_000.0, 36_400, Some("xhigh")), Some(7_800));
+        // Nearly or over full: a small floor (compaction comes first anyway).
+        assert_eq!(reasoning_budget(52_000.0, 51_900, None), Some(MIN_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 60_000, None), Some(MIN_REASONING));
+        // Thinking off: no budget.
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("off")), None);
+        assert_eq!(thousands(51_234), "51,234");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+    }
+
+    #[tokio::test]
+    async fn cut_off_reply_is_kept_out_and_retried() {
+        let (url, seen) = mock_server(|_, idx| match idx {
+            0 => Reply::CutOff("PLANNING EVERYTHING IN MY HEAD", None),
+            _ => Reply::Text("Wrote the files.", 120),
+        })
+        .await;
+        let (run, _d) = agent(url, vec![ChatMessage::user("build a calculator")], 52_000);
+        let (r, notes) = run_collect(run).await;
+        assert!(notes.iter().all(|n| !n.starts_with("error")), "recovered: {notes:?}");
+        let roles: Vec<(&str, Option<&str>)> =
+            r.messages.iter().map(|m| (m.role.as_str(), m.kind.as_deref())).collect();
+        assert_eq!(
+            roles,
+            [("user", None), ("assistant", Some(client::CUT_OFF)), ("user", Some(client::NOTE)), ("assistant", None)]
+        );
+        // The cut-off thinking stays in the transcript ...
+        assert_eq!(r.messages[1].reasoning_content.as_deref(), Some("PLANNING EVERYTHING IN MY HEAD"));
+        let note = r.messages[2].content.as_deref().unwrap();
+        assert!(note.contains("51,234 tokens of thinking"), "{note}");
+        // ... but the retry doesn't send it: only the note about it.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(!sent_text(&seen[1]).contains("PLANNING"));
+        assert!(sent_text(&seen[1]).contains("Your previous reply was cut off"));
+        // Every request carries a thinking budget.
+        for req in seen.iter() {
+            assert_eq!(req["reasoning_budget_tokens"], MAX_REASONING);
+            assert_eq!(req["reasoning_budget_message"], client::BUDGET_MESSAGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn second_cut_off_in_a_row_ends_the_run() {
+        let (url, seen) = mock_server(|_, _| Reply::CutOff("again", None)).await;
+        let (run, _d) = agent(url, vec![ChatMessage::user("go")], 52_000);
+        let (r, notes) = run_collect(run).await;
+        assert_eq!(seen.lock().unwrap().len(), 2, "one retry, then stop");
+        assert!(
+            notes.iter().any(|n| n.contains("cut off again") && n.contains("51,234 tokens")),
+            "{notes:?}"
+        );
+        assert!(r.messages.iter().filter(|m| m.is_cut_off()).count() == 2);
+    }
+
+    #[tokio::test]
+    async fn cut_off_tool_call_never_runs() {
+        let (url, _seen) = mock_server(|_, idx| match idx {
+            0 => Reply::CutOff("", Some(("Bash", r#"{"command":"touch made-by-cut-off"#))),
+            _ => Reply::Text("Done.", 120),
+        })
+        .await;
+        let (run, dir) = agent(url, vec![ChatMessage::user("go")], 52_000);
+        let (r, notes) = run_collect(run).await;
+        assert!(notes.iter().all(|n| !n.starts_with("error")), "{notes:?}");
+        assert!(!dir.path().join("made-by-cut-off").exists(), "the cut-off call didn't run");
+        assert!(r.tool_results.is_empty());
+        assert!(r.messages[1].is_cut_off() && r.messages[1].tool_calls.is_none());
+        let note = r.messages[2].content.as_deref().unwrap();
+        assert!(note.contains("did not run"), "not thinking-only: {note}");
     }
 }

@@ -42,10 +42,17 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<chrono::DateTime<chrono::Local>>,
     /// Set on messages the app wrote rather than the user: `task:<id>` for a
-    /// background task notification. Not sent to the model.
+    /// background task notification, [`NOTE`] for a note from the app. On an
+    /// assistant message, [`CUT_OFF`]: a reply that ran out of room, kept for the
+    /// transcript but never sent to the model again. The field itself is not sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
 }
+
+/// `kind` of a note the app wrote to the model (e.g. after a cut-off reply).
+pub const NOTE: &str = "note";
+/// `kind` of an assistant reply that was cut off at the end of the context window.
+pub const CUT_OFF: &str = "cut-off";
 
 impl ChatMessage {
     /// OpenAI wire format; messages with images use content parts.
@@ -97,6 +104,23 @@ impl ChatMessage {
     /// The task id if this is a background task notification.
     pub fn notice_task(&self) -> Option<&str> {
         self.kind.as_deref()?.strip_prefix("task:")
+    }
+    /// A note from the app to the model, sent as a user turn. `summary` is the
+    /// line the transcript shows; `text` is what the model is told.
+    pub fn note(summary: &str, text: &str) -> Self {
+        Self {
+            kind: Some(NOTE.into()),
+            ..Self::user(format!(
+                "<app-note>\n<summary>{summary}</summary>\n{text}\n</app-note>"
+            ))
+        }
+    }
+    pub fn is_note(&self) -> bool {
+        self.kind.as_deref() == Some(NOTE)
+    }
+    /// A reply that was cut off: shown, but never sent to the model again.
+    pub fn is_cut_off(&self) -> bool {
+        self.kind.as_deref() == Some(CUT_OFF)
     }
     pub fn tool(id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
@@ -348,7 +372,14 @@ pub struct ChatRequest<'a> {
     pub sampling: &'a crate::config::Sampling,
     /// Extra variables for the chat template (e.g. `reasoning_effort`).
     pub template_kwargs: Option<Value>,
+    /// Most tokens the model may think before llama-server ends its thinking
+    /// (with [`BUDGET_MESSAGE`]); `None` leaves thinking unlimited.
+    pub reasoning_budget: Option<u32>,
 }
+
+/// What the model "says" when llama-server closes its thinking at the budget, so
+/// the answer that follows starts from a decision to act.
+pub const BUDGET_MESSAGE: &str = "\n\nI have thought about this long enough. Now I act: I take the next concrete step with a tool call, and write each file as soon as I know its content instead of drafting it here.\n";
 
 /// Request body for llama-server's /v1/chat/completions.
 pub fn request_body(req: &ChatRequest<'_>) -> Value {
@@ -377,6 +408,10 @@ pub fn request_body(req: &ChatRequest<'_>) -> Value {
     set("presence_penalty", s.presence_penalty.map(|x| json!(x)));
     set("max_tokens", s.max_tokens.map(|x| json!(x)));
     set("chat_template_kwargs", req.template_kwargs.clone());
+    if let Some(b) = req.reasoning_budget {
+        body["reasoning_budget_tokens"] = json!(b);
+        body["reasoning_budget_message"] = json!(BUDGET_MESSAGE);
+    }
     body
 }
 
@@ -556,6 +591,7 @@ mod tests {
             tools: &[],
             sampling: &sampling,
             template_kwargs: Some(json!({"reasoning_effort": "low"})),
+            reasoning_budget: None,
         });
         assert_eq!(body["temperature"], 1.0);
         assert_eq!(body["top_k"], 0);
@@ -571,6 +607,34 @@ mod tests {
         assert_eq!(parts[1]["text"], "what is this?");
         assert!(body["messages"][1].get("images").is_none());
         assert!(body["messages"][1].get("time").is_none(), "timestamps stay local");
+        assert!(body.get("reasoning_budget_tokens").is_none(), "no budget: unlimited");
+    }
+
+    #[test]
+    fn reasoning_budget_goes_with_its_message() {
+        let msgs = [ChatMessage::user("hi")];
+        let body = request_body(&ChatRequest {
+            messages: &msgs,
+            tools: &[],
+            sampling: &Default::default(),
+            template_kwargs: None,
+            reasoning_budget: Some(4096),
+        });
+        assert_eq!(body["reasoning_budget_tokens"], 4096);
+        assert_eq!(body["reasoning_budget_message"], BUDGET_MESSAGE);
+    }
+
+    #[test]
+    fn notes_and_cut_off_replies_are_marked() {
+        let n = ChatMessage::note("Short line", "Long text for the model.");
+        assert!(n.is_note() && n.role == "user" && n.notice_task().is_none());
+        let c = n.content.as_deref().unwrap();
+        assert!(c.contains("<summary>Short line</summary>") && c.contains("Long text for the model."));
+        assert!(n.to_api().get("kind").is_none(), "the kind stays local");
+        let mut r = ChatMessage::default();
+        assert!(!r.is_cut_off());
+        r.kind = Some(CUT_OFF.into());
+        assert!(r.is_cut_off());
     }
 
     #[test]

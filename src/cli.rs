@@ -507,7 +507,7 @@ async fn run_headless(
                     result = Some(r);
                     break;
                 }
-                AgentEvent::TaskNotice(m) => {
+                AgentEvent::TaskNotice(m) | AgentEvent::Note(m) => {
                     let summary = m.content.as_deref().unwrap_or("");
                     let line = summary
                         .split("<summary>")

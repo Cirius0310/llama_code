@@ -656,6 +656,7 @@ select.input { appearance: none; -webkit-appearance: none; }
 .task-notice-btn { display: inline-flex; align-items: center; gap: 9px; color: var(--muted); font-size: 14.5px; text-align: left; border: 1px solid var(--line); border-radius: 10px; padding: 7px 12px; }
 .task-notice-btn:hover { color: var(--text-2); background: var(--hover); }
 .task-notice-btn.failed .icon { color: var(--red); }
+.app-note-text { display: inline-flex; align-items: center; gap: 9px; color: var(--muted); font-size: 14.5px; border: 1px solid var(--line); border-radius: 10px; padding: 7px 12px; }
 .task-notice .msg-time { opacity: 0; transition: opacity .12s; }
 .task-notice:hover .msg-time { opacity: 1; }
 .step.thought .thinking { margin: 0; }

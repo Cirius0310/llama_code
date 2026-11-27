@@ -131,6 +131,12 @@ pub fn build(
                     });
                 }
             }
+            // A cut-off reply is no final reply, and its text was discarded.
+            "assistant" if m.is_cut_off() => {
+                if let Some(turn) = turns.last_mut() {
+                    turn.ended = false;
+                }
+            }
             "assistant" => {
                 if let Some(turn) = turns.last_mut() {
                     turn.ended = m.tool_calls.as_ref().is_none_or(|c| c.is_empty());
@@ -549,4 +555,19 @@ mod tests {
         ));
         assert!(restore_files(&m, at, &r, dir.path(), 5000, 20_000).is_empty());
     }
+
+    #[test]
+    fn cut_off_reply_is_no_final_reply() {
+        let mut cut = ChatMessage {
+            role: "assistant".into(),
+            content: Some("The toggle needs a closer look.".into()),
+            ..Default::default()
+        };
+        cut.kind = Some(crate::llama::client::CUT_OFF.into());
+        let msgs = vec![ChatMessage::user("recreate the page"), cut];
+        let out = build(&msgs, &HashMap::new(), &[], &[], 10_000, false);
+        assert!(!out.contains("Your reply: The toggle"), "{out}");
+        assert!(!out.contains("The toggle needs a closer look"), "its text was discarded: {out}");
+    }
+
 }

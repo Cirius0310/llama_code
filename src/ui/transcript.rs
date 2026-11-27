@@ -139,6 +139,7 @@ pub fn ChatView() -> Element {
                             Block::User { idx, text, images, time } => rsx! { UserBubble { key: "{key}", idx, text, images, time, busy: run.running } },
                             Block::Reply { text, time } => rsx! { ReplyActions { key: "{key}", text, time } },
                             Block::Notice { task_id, summary, time } => rsx! { TaskNoticeRow { key: "{key}", task_id, summary, time } },
+                            Block::Note { summary, time } => rsx! { NoteRow { key: "{key}", summary, time } },
                             Block::Text(t) => {
                                 let images = image_versions(&t, &project_path);
                                 rsx! { Markdown { key: "{key}", text: t, images, dark, project: project_path.clone() } }
@@ -304,6 +305,20 @@ fn TaskNoticeRow(task_id: String, summary: String, time: Option<DateTime<Local>>
                 title: "Show output",
                 onclick: move |_| app.open_tasks(Some(task_id.clone())),
                 Icon { name: "tasks", size: 15 }
+                span { "{summary}" }
+            }
+            if let Some(t) = time { Ago { time: t } }
+        }
+    }
+}
+
+/// A note the app sent to the model (e.g. after a reply was cut off).
+#[component]
+fn NoteRow(summary: String, time: Option<DateTime<Local>>) -> Element {
+    rsx! {
+        div { class: "task-notice app-note",
+            span { class: "app-note-text",
+                Icon { name: "refresh", size: 15 }
                 span { "{summary}" }
             }
             if let Some(t) = time { Ago { time: t } }
