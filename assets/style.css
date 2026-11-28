@@ -568,6 +568,7 @@ select.input { appearance: none; -webkit-appearance: none; }
 .set-heading:not(:first-child) { margin-top: 30px; }
 .set-note { color: var(--muted); font-size: 13.5px; margin: 0 0 6px; }
 .set-note.err { color: var(--red); margin-top: 8px; }
+.set-subheading { font-size: 14px; font-weight: 500; color: var(--text-2); margin: 18px 0 0; overflow-wrap: anywhere; }
 .ext-status { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; color: var(--text-2); }
 .set-steps { margin: 10px 0 4px; padding: 12px 16px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--raised); font-size: 13.5px; color: var(--text-2); line-height: 1.5; }
 .set-steps ol { margin: 0; padding-left: 20px; }
@@ -647,6 +648,13 @@ select.input { appearance: none; -webkit-appearance: none; }
 .user-edit { width: 100%; min-width: 420px; background: var(--raised); border: 1px solid var(--line-2); border-radius: 16px; padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 8px; }
 .user-edit-input { width: 100%; background: transparent; border: none; outline: none; resize: vertical; font-size: 16px; line-height: 1.6; min-height: 52px; }
 .user-edit-bar { display: flex; justify-content: flex-end; gap: 8px; }
+/* Before rewinding past file changes: restore them or keep them. */
+.restore-ask { width: 100%; min-width: 420px; background: var(--raised); border: 1px solid var(--line-2); border-radius: 16px; padding: 14px 16px 12px; display: flex; flex-direction: column; gap: 10px; }
+.restore-q { font-size: 15.5px; font-weight: 500; }
+.restore-files { display: flex; flex-direction: column; gap: 4px; }
+.restore-file { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-family: "Noto Sans Mono", "JetBrains Mono", "DejaVu Sans Mono", ui-monospace, monospace; font-size: 13.5px; overflow-wrap: anywhere; }
+.restore-file svg { flex-shrink: 0; color: var(--muted); }
+.restore-more, .restore-note { color: var(--muted); font-size: 13.5px; }
 
 /* ---------- Info pane extras ---------- */
 .info-row .add { color: var(--green); }

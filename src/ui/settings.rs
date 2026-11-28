@@ -8,7 +8,7 @@ use super::actions;
 use super::composer::effort_label;
 use super::icons::Icon;
 use super::state::{AppState, ServerStatus, View, use_app, use_core};
-use crate::agent::permissions::PermissionMode;
+use crate::agent::permissions::{PermissionMode, rule_label};
 use crate::config::{
     AUTO_CTX_MIN, BrowserMode, KV_CACHE_TYPES, Sampling, model_key, recommended_sampling,
     recommended_sampling_no_thinking,
@@ -25,6 +25,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("sampling", "Sampling", "list"),
     ("llama", "llama.cpp", "server"),
     ("web", "Web", "globe"),
+    ("permissions", "Permissions", "shield"),
 ];
 
 pub fn open(app: AppState, section: &'static str) {
@@ -72,6 +73,7 @@ pub fn SettingsDialog() -> Element {
                         if searching || section == "sampling" { SamplingSection { q: q.clone() } }
                         if searching || section == "llama" { LlamaSection { q: q.clone() } }
                         if searching || section == "web" { WebSection { q: q.clone() } }
+                        if searching || section == "permissions" { PermissionsSection { q: q.clone() } }
                     }
                 }
             }
@@ -535,6 +537,51 @@ fn LlamaSection(q: String) -> Element {
         }
         if !logs.read().is_empty() && q.is_empty() {
             div { class: "log", pre { "{logs.read().join(\"\\n\")}" } }
+        }
+    }
+}
+
+/// The always-allow rules saved per project folder, each removable.
+#[component]
+fn PermissionsSection(q: String) -> Element {
+    let app = use_app();
+    let mut config = app.config;
+    let allowed = config.read().allowed.clone();
+    let home = dirs::home_dir();
+    let shown = move |project: &str| match home.as_deref().and_then(|h| std::path::Path::new(project).strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => project.to_string(),
+    };
+    rsx! {
+        Heading { title: "Permissions", q: q.clone() }
+        if q.is_empty() {
+            p { class: "set-note",
+                "Commands, sites and web searches you chose to always allow, per project folder: the agent runs them there without asking. Remove one to be asked again. \"Allow all edits\" lasts only for its session."
+            }
+            if allowed.is_empty() {
+                p { class: "set-note", id: "no-allow-rules",
+                    "Nothing is always allowed yet. Choosing \"Always allow\" on a permission prompt adds it here."
+                }
+            }
+        }
+        for (project, rules) in allowed.into_iter() {
+            div { key: "{project}", class: "allow-project",
+                if q.is_empty() { h3 { class: "set-subheading", "{shown(&project)}" } }
+                for rule in rules.into_iter() {
+                    Row { key: "{rule}", title: rule_label(&rule), desc: rule.clone(), q: q.clone(),
+                        button { class: "btn small allow-remove", "data-rule": "{rule}",
+                            onclick: {
+                                let project = project.clone();
+                                move |_| {
+                                    config.write().disallow(&project, &rule);
+                                    app.save_config();
+                                }
+                            },
+                            "Remove"
+                        }
+                    }
+                }
+            }
         }
     }
 }

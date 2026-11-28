@@ -57,6 +57,10 @@ pub struct ToolOutput {
     /// here: the session keeps them on the message.
     #[serde(skip)]
     pub images: Vec<String>,
+    /// How the file a Write or Edit changed was before (`crate::file_history`),
+    /// for rewinding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<crate::file_history::Backup>,
 }
 
 impl ToolOutput {
@@ -66,6 +70,7 @@ impl ToolOutput {
             is_error: false,
             display: None,
             images: Vec::new(),
+            backup: None,
         }
     }
     pub fn err(content: impl Into<String>) -> Self {
@@ -74,6 +79,7 @@ impl ToolOutput {
             is_error: true,
             display: None,
             images: Vec::new(),
+            backup: None,
         }
     }
     pub fn with_display(mut self, d: Display) -> Self {
@@ -95,6 +101,9 @@ pub struct ToolContext {
     /// The session's scratchpad (`crate::scratch`): Write and Edit there run
     /// without asking. `None` where there is none (Terminal tabs, tests).
     pub scratch: Option<PathBuf>,
+    /// The session's file history (`crate::file_history`): Write and Edit keep
+    /// a copy of each file they change there. `None`: no copies (CLI, tests).
+    pub history: Option<PathBuf>,
 }
 
 impl ToolContext {
@@ -106,6 +115,7 @@ impl ToolContext {
             todos: Arc::new(Mutex::new(Vec::new())),
             cancel: CancellationToken::new(),
             scratch: None,
+            history: None,
         }
     }
 

@@ -98,6 +98,7 @@ async fn read_image(path: &std::path::Path) -> ToolOutput {
                 path: path.display().to_string(),
             }),
             images: vec![url],
+            backup: None,
         },
         Ok(Err(e)) => ToolOutput::err(format!("Cannot read {}: {e}", path.display())),
         Err(e) => ToolOutput::err(e.to_string()),
@@ -245,7 +246,17 @@ pub async fn write(args: &Value, ctx: &ToolContext) -> ToolOutput {
     {
         return ToolOutput::err(format!("Cannot create {}: {e}", parent.display()));
     }
+    let backup = match history_dir(ctx, &path) {
+        Some(dir) => match crate::file_history::current(&path).await {
+            Ok(before) => crate::file_history::save(dir, &path, before.as_deref()).await,
+            Err(_) => None,
+        },
+        None => None,
+    };
     if let Err(e) = tokio::fs::write(&path, content).await {
+        if let (Some(dir), Some(b)) = (ctx.history.as_deref(), &backup) {
+            crate::file_history::discard(dir, b);
+        }
         return ToolOutput::err(format!("Cannot write {}: {e}", path.display()));
     }
     let shown = ctx.display_path(&path);
@@ -255,10 +266,22 @@ pub async fn write(args: &Value, ctx: &ToolContext) -> ToolOutput {
     } else {
         format!("Created {shown} ({lines} lines)")
     };
-    ToolOutput::ok(msg).with_display(Display::Diff {
+    let mut out = ToolOutput::ok(msg).with_display(Display::Diff {
         diff: unified_diff(&shown, &old, content),
         path: shown,
-    })
+    });
+    out.backup = backup;
+    out
+}
+
+/// Where a Write or Edit to `path` keeps a copy of the file first: the
+/// session's file history, unless the file is in the scratchpad.
+fn history_dir<'a>(ctx: &'a ToolContext, path: &std::path::Path) -> Option<&'a std::path::Path> {
+    let dir = ctx.history.as_deref()?;
+    match ctx.scratch.as_deref() {
+        Some(scratch) if crate::scratch::contains(scratch, path) => None,
+        _ => Some(dir),
+    }
 }
 
 pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
@@ -316,11 +339,18 @@ pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
         ));
     }
     let new = replace_bytes(&old, old_s.as_bytes(), new_s.as_bytes(), replace_all);
+    let backup = match history_dir(ctx, &path) {
+        Some(dir) => crate::file_history::save(dir, &path, Some(&old)).await,
+        None => None,
+    };
     if let Err(e) = tokio::fs::write(&path, &new).await {
+        if let (Some(dir), Some(b)) = (ctx.history.as_deref(), &backup) {
+            crate::file_history::discard(dir, b);
+        }
         return ToolOutput::err(format!("Cannot write {shown}: {e}"));
     }
     let n = if replace_all { count } else { 1 };
-    ToolOutput::ok(format!(
+    let mut out = ToolOutput::ok(format!(
         "Edited {shown} ({n} replacement{})",
         if n == 1 { "" } else { "s" }
     ))
@@ -331,7 +361,9 @@ pub async fn edit(args: &Value, ctx: &ToolContext) -> ToolOutput {
             &String::from_utf8_lossy(&new),
         ),
         path: shown,
-    })
+    });
+    out.backup = backup;
+    out
 }
 
 /// The lines of `file` that an `old_string` not found in it was most likely meant
@@ -470,6 +502,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext::new(dir.path().to_path_buf());
         (dir, ctx)
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_keep_a_copy_for_rewinding() {
+        let (dir, mut ctx) = ctx();
+        let hist = dir.path().join(".history");
+        let scratch = dir.path().join(".scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        ctx.history = Some(hist.clone());
+        ctx.scratch = Some(scratch.clone());
+        let copy = |b: &crate::file_history::Backup| {
+            b.copy.as_ref().map(|n| std::fs::read_to_string(hist.join(n)).unwrap())
+        };
+
+        let out = write(&json!({"file_path":"a.txt","content":"one\n"}), &ctx).await;
+        let b = out.backup.expect("backup of a new file");
+        assert_eq!(b.path, dir.path().join("a.txt"));
+        assert_eq!(b.copy, None, "didn't exist before");
+
+        let out = edit(&json!({"file_path":"a.txt","old_string":"one","new_string":"two"}), &ctx).await;
+        assert_eq!(copy(&out.backup.unwrap()).as_deref(), Some("one\n"));
+        let out = write(&json!({"file_path":"a.txt","content":"three\n"}), &ctx).await;
+        assert_eq!(copy(&out.backup.unwrap()).as_deref(), Some("two\n"));
+
+        // A failed edit changes nothing and keeps no copy.
+        let before = std::fs::read_dir(&hist).unwrap().count();
+        let out = edit(&json!({"file_path":"a.txt","old_string":"nope","new_string":"x"}), &ctx).await;
+        assert!(out.is_error && out.backup.is_none());
+        assert_eq!(std::fs::read_dir(&hist).unwrap().count(), before);
+
+        // Nothing to restore in the scratchpad.
+        let p = scratch.join("try.py").display().to_string();
+        let out = write(&json!({"file_path": p, "content":"print(1)"}), &ctx).await;
+        assert!(!out.is_error && out.backup.is_none());
+        // A backup travels with the session's tool results.
+        let saved = serde_json::to_string(&edit(&json!({"file_path":"a.txt","old_string":"three","new_string":"four"}), &ctx).await).unwrap();
+        let back: ToolOutput = serde_json::from_str(&saved).unwrap();
+        assert!(back.backup.is_some_and(|b| b.copy.is_some()));
+        let plain: ToolOutput = serde_json::from_str(r#"{"content":"x","is_error":false,"display":null}"#).unwrap();
+        assert!(plain.backup.is_none(), "older sessions load");
     }
 
     #[tokio::test]

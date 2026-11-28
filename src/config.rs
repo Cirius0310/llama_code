@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -72,6 +72,10 @@ pub struct Config {
     pub last_auto_ctx: BTreeMap<String, u64>,
     /// Where WebFetch loads pages when plain requests aren't enough.
     pub web_browser: BrowserMode,
+    /// "Always allow" rules for commands and the web (`Bash(cargo)`,
+    /// `WebFetch(docs.rs)`, `WebSearch`; `permissions::kept_per_project`), per
+    /// project folder. "Allow all edits" stays with its session.
+    pub allowed: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Where WebFetch loads pages that turn away plain requests or need JavaScript.
@@ -290,6 +294,7 @@ impl Default for Config {
             models: BTreeMap::new(),
             last_auto_ctx: BTreeMap::new(),
             web_browser: BrowserMode::Yours,
+            allowed: BTreeMap::new(),
         }
     }
 }
@@ -495,11 +500,69 @@ impl Config {
         self.recent_projects.insert(0, dir);
         self.recent_projects.truncate(12);
     }
+
+    /// The always-allow rules saved for `project`.
+    pub fn allowed_in(&self, project: &Path) -> HashSet<String> {
+        self.allowed
+            .get(project.to_string_lossy().as_ref())
+            .map(|rules| rules.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Save always-allow rules for `project`. False if it had them all already.
+    pub fn allow(&mut self, project: &Path, rules: impl IntoIterator<Item = String>) -> bool {
+        let mut rules = rules.into_iter().peekable();
+        if rules.peek().is_none() {
+            return false;
+        }
+        let saved = self
+            .allowed
+            .entry(project.to_string_lossy().to_string())
+            .or_default();
+        let mut added = false;
+        for r in rules {
+            added |= saved.insert(r);
+        }
+        added
+    }
+
+    /// Remove an always-allow rule of `project` (a key of `allowed`).
+    pub fn disallow(&mut self, project: &str, rule: &str) {
+        if let Some(rules) = self.allowed.get_mut(project) {
+            rules.remove(rule);
+            if rules.is_empty() {
+                self.allowed.remove(project);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn always_allow_rules_are_kept_per_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.toml");
+        let (a, b) = (Path::new("/work/a"), Path::new("/work/b"));
+        let mut cfg = Config::default();
+        assert!(cfg.allow(a, ["Bash(cargo)".to_string(), "WebFetch(docs.rs)".to_string()]));
+        assert!(!cfg.allow(a, ["Bash(cargo)".to_string()]), "already there");
+        assert!(!cfg.allow(b, Vec::<String>::new()));
+        assert!(cfg.allowed_in(b).is_empty());
+        cfg.save_to(&file).unwrap();
+        let (loaded, err) = Config::load_from(&file);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(
+            loaded.allowed_in(a),
+            HashSet::from(["Bash(cargo)".to_string(), "WebFetch(docs.rs)".to_string()])
+        );
+        let mut cfg = loaded;
+        cfg.disallow("/work/a", "Bash(cargo)");
+        cfg.disallow("/work/a", "WebFetch(docs.rs)");
+        assert!(cfg.allowed.is_empty(), "a project without rules is dropped");
+    }
 
     #[test]
     fn per_model_settings_and_presets() {

@@ -438,7 +438,8 @@ async fn run_headless(
     let effort = effort.or(cfg_effort);
     let mut messages = vec![first];
     let mut tool_results = HashMap::new();
-    let mut always_allow = std::collections::HashSet::new();
+    // Rules saved in the app for this project ("Always allow" there).
+    let mut always_allow = cfg.allowed_in(&project);
     let mut compactions = Vec::new();
     let mut clear_before = 0;
     let mut token_ratio = None;

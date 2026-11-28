@@ -9,7 +9,7 @@ use super::icons::Icon;
 use super::state::use_app;
 use super::widgets::set_input_value;
 use crate::agent::PermissionReply;
-use crate::agent::permissions::rule_key;
+use crate::agent::permissions::{kept_per_project, rule_key, rule_keys};
 use crate::tools::{self, ToolContext};
 
 #[component]
@@ -64,6 +64,11 @@ pub fn PermissionCard() -> Element {
             "Always allow web searches".to_string(),
         ),
         _ => (format!("Allow {name}?"), format!("Always allow {name}")),
+    };
+    let always_tip = if rule_keys(&name, &args).iter().all(|r| kept_per_project(r)) {
+        "Saved for this project folder. Remove it in Settings → Permissions."
+    } else {
+        "Until this session ends."
     };
     let preview: Element = match name.as_str() {
         "Bash" => {
@@ -121,7 +126,8 @@ pub fn PermissionCard() -> Element {
                 button { class: "btn primary", onclick: move |_| actions::reply_permission(app, PermissionReply::Allow),
                     "Allow once"
                 }
-                button { class: "btn", onclick: move |_| actions::reply_permission(app, PermissionReply::AlwaysAllow), "{always}" }
+                button { class: "btn perm-always", title: "{always_tip}",
+                    onclick: move |_| actions::reply_permission(app, PermissionReply::AlwaysAllow), "{always}" }
                 input { class: "perm-input", placeholder: "Or tell it what to do instead",
                     id: "perm-input",
                     oninput: move |e| feedback.set(e.value()),

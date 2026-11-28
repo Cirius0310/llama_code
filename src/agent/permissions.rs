@@ -72,6 +72,25 @@ pub fn rule_key(tool: &str, args: &Value) -> String {
     }
 }
 
+/// Whether an always-allow rule is saved for the project (commands, sites, web
+/// searches) rather than kept with its session ("Allow all edits this session").
+pub fn kept_per_project(rule: &str) -> bool {
+    rule.starts_with("Bash(") || rule.starts_with("WebFetch(") || rule == "WebSearch"
+}
+
+/// What an always-allow rule lets the agent do, for Settings.
+pub fn rule_label(rule: &str) -> String {
+    if let Some(program) = rule.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) {
+        format!("{program} commands")
+    } else if let Some(host) = rule.strip_prefix("WebFetch(").and_then(|r| r.strip_suffix(')')) {
+        format!("Reading pages on {host}")
+    } else if rule == "WebSearch" {
+        "Web searches".to_string()
+    } else {
+        rule.to_string()
+    }
+}
+
 /// The rules a call needs to run without asking: one per site for WebFetch
 /// (`WebFetch(docs.rs)`), else the single `rule_key`.
 pub fn rule_keys(tool: &str, args: &Value) -> Vec<String> {
@@ -264,6 +283,18 @@ mod tests {
         // Only file edits: commands that mention the folder still ask.
         let cmd = json!({"command": format!("touch {}/x", scratch.display()), "file_path": scratch.join("x").to_str().unwrap()});
         assert_eq!(decide_call(PermissionMode::Ask, "Bash", &cmd, &none, &ctx), Decision::Ask);
+    }
+
+    #[test]
+    fn which_rules_are_kept_per_project() {
+        assert!(kept_per_project("Bash(cargo)"));
+        assert!(kept_per_project("WebFetch(docs.rs)"));
+        assert!(kept_per_project("WebSearch"));
+        assert!(!kept_per_project("Edit"));
+        assert!(!kept_per_project("Write"));
+        assert_eq!(rule_label("Bash(cargo)"), "cargo commands");
+        assert_eq!(rule_label("WebFetch(docs.rs)"), "Reading pages on docs.rs");
+        assert_eq!(rule_label("WebSearch"), "Web searches");
     }
 
     #[test]

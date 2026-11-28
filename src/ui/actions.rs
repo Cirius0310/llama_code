@@ -11,13 +11,14 @@ use super::state::{
     AppState, Core, DownloadState, Draft, Parked, PendingPermission, PendingPlan, PendingQuestion, RunState,
     ServerStatus, StreamState, View,
 };
-use crate::agent::permissions::PermissionMode;
+use crate::agent::permissions::{self, PermissionMode};
 use crate::agent::{self, AgentEvent, AgentRun, PermissionReply};
 use crate::llama::build;
 use crate::llama::client::ChatMessage;
 use crate::llama::server::{ServerSpec, model_alias};
 use crate::models::download;
 use crate::models::hf::Variant;
+use crate::file_history;
 use crate::session::{Session, TitleKind};
 
 /// Slash commands understood by the composer.
@@ -366,6 +367,8 @@ fn start_run(live: Live, core: Arc<Core>) {
 
         let snapshot = live.peek_session(|s| s.clone());
         let session_id = snapshot.id.clone();
+        // The session keeps its own rules; the project's live in the config.
+        let session_rules = snapshot.always_allow.clone();
         let mut ctx = core.tool_context(&snapshot.id, &snapshot.project);
         ctx.cancel = cancel.clone();
         crate::scratch::ensure(&snapshot.id);
@@ -387,7 +390,11 @@ fn start_run(live: Live, core: Arc<Core>) {
             system_prompt: core.system_prompt(&snapshot.id, &snapshot.project, &model_name),
             messages: snapshot.messages,
             tool_results: snapshot.tool_results,
-            always_allow: snapshot.always_allow,
+            always_allow: snapshot
+                .always_allow
+                .union(&cfg.allowed_in(&snapshot.project))
+                .cloned()
+                .collect(),
             mode: core.mode.clone(),
             ctx,
         };
@@ -543,7 +550,13 @@ fn start_run(live: Live, core: Arc<Core>) {
                     live.session(|s| {
                         s.messages = r.messages;
                         s.tool_results = r.tool_results;
-                        s.always_allow = r.always_allow;
+                        s.always_allow = r
+                            .always_allow
+                            .into_iter()
+                            .filter(|k| {
+                                !permissions::kept_per_project(k) || session_rules.contains(k)
+                            })
+                            .collect();
                         s.compactions = r.compactions;
                         s.clear_before = r.clear_before;
                         s.token_ratio = r.token_ratio;
@@ -748,17 +761,39 @@ fn with_file_refs(text: &str, project: &std::path::Path) -> String {
     }
 }
 
-/// Take message `idx` and everything after it out of the conversation.
-pub fn rewind(app: AppState, idx: usize) {
+/// The files the agent's Write and Edit calls changed from message `idx` on
+/// that differ now from how they were before: what rewinding there can restore.
+pub fn files_to_restore(app: AppState, idx: usize) -> Vec<file_history::Backup> {
+    let s = app.session.peek();
+    let Some(after) = s.messages.get(idx..) else {
+        return Vec::new();
+    };
+    let backups = file_history::first_backups(after, &s.tool_results);
+    if backups.is_empty() {
+        return backups;
+    }
+    file_history::changed(&file_history::dir(&s.id), backups)
+}
+
+/// Take message `idx` and everything after it out of the conversation, and
+/// with `restore` put the files the agent changed since back as they were.
+pub fn rewind(app: AppState, idx: usize, restore: bool) {
     if app.busy() {
         return;
     }
     let mut session = app.session;
+    let mut failed = Vec::new();
     {
         let mut s = session.write();
         if idx >= s.messages.len() {
             return;
         }
+        let history = file_history::dir(&s.id);
+        if restore {
+            let backups = file_history::first_backups(&s.messages[idx..], &s.tool_results);
+            failed = file_history::restore(&history, &file_history::changed(&history, backups));
+        }
+        file_history::forget(&history, &s.messages[idx..], &s.tool_results);
         let removed: Vec<String> = s.messages[idx..]
             .iter()
             .flat_map(|m| m.tool_calls.iter().flatten().map(|c| c.id.clone()))
@@ -783,13 +818,16 @@ pub fn rewind(app: AppState, idx: usize) {
         }
     }
     let mut run = app.run;
-    run.write().error = None;
+    run.write().error = (!failed.is_empty()).then(|| {
+        format!("Couldn't restore {}", failed.join("; "))
+    });
     let mut app = app;
     app.refresh_sessions();
 }
 
-/// Replace message `idx` with `text` and continue the conversation from there.
-pub fn edit_and_resend(app: AppState, core: Arc<Core>, idx: usize, text: String) {
+/// Replace message `idx` with `text` and continue the conversation from there,
+/// with `restore` after putting the files the agent changed since back.
+pub fn edit_and_resend(app: AppState, core: Arc<Core>, idx: usize, text: String, restore: bool) {
     let images = app
         .session
         .read()
@@ -800,7 +838,7 @@ pub fn edit_and_resend(app: AppState, core: Arc<Core>, idx: usize, text: String)
     if app.busy() || (text.trim().is_empty() && images.is_empty()) {
         return;
     }
-    rewind(app, idx);
+    rewind(app, idx, restore);
     send_message(app, core, Draft { text, images });
 }
 
@@ -816,9 +854,22 @@ pub fn stop(app: AppState) {
 pub fn reply_permission(app: AppState, reply: PermissionReply) {
     let mut run = app.run;
     let pending = run.write().pending.take();
-    if let Some(p) = pending
-        && let Some(tx) = p.reply.lock().unwrap().take()
-    {
+    let Some(p) = pending else { return };
+    if reply == PermissionReply::AlwaysAllow {
+        // Commands and sites are allowed for the project from now on (the
+        // run adds them to its own rules).
+        let rules: Vec<String> = permissions::rule_keys(&p.name, &p.args)
+            .into_iter()
+            .filter(|r| permissions::kept_per_project(r))
+            .collect();
+        let project = app.session.peek().project.clone();
+        let mut config = app.config;
+        let added = config.write().allow(&project, rules);
+        if added {
+            app.save_config();
+        }
+    }
+    if let Some(tx) = p.reply.lock().unwrap().take() {
         let _ = tx.send(reply);
     }
 }
@@ -907,6 +958,7 @@ pub fn delete_session(app: AppState, id: &str) {
     }
     let _ = Session::delete(id);
     crate::scratch::remove(id);
+    file_history::remove(id);
     if app.parked.peek().as_ref().is_some_and(|p| p.session.id == id) {
         app.parked.set(None);
     }
@@ -1180,6 +1232,7 @@ pub fn fork_session(app: AppState, id: &str) {
     match source {
         Ok(s) => {
             let mut f = s.fork();
+            file_history::copy_all(&s.id, &f.id);
             if let Err(e) = f.save() {
                 app.run.write().error = Some(format!("Could not fork session: {e}"));
                 return;

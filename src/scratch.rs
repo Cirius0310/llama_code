@@ -38,7 +38,12 @@ pub fn remove(id: &str) {
 /// Delete the scratchpads whose session is gone (deleted while the folder
 /// couldn't be removed, or never saved). Run at start, before any run.
 pub fn prune() {
-    let Ok(entries) = std::fs::read_dir(root()) else {
+    prune_orphans(&root());
+}
+
+/// Delete the folders in `root` (named after sessions) whose session is gone.
+pub fn prune_orphans(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     let sessions = sessions_dir();

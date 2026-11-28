@@ -742,6 +742,36 @@ impl Harness {
         )
     }
 
+    /// Like `point` for the element `sel` inside the first `within` whose text
+    /// includes `text` (e.g. a button in one message's row).
+    fn point_in(&self, within: &str, text: &str, sel: &str) -> (i32, i32) {
+        let code = format!(
+            "const box = [...document.querySelectorAll({within})].find(e => e.textContent.includes({text}));
+             const e = box && box.querySelector({sel}); if (!e) return null;
+             e.scrollIntoView({{block: 'nearest'}});
+             const r = e.getBoundingClientRect();
+             return [r.left + r.width / 2, r.top + r.height / 2];",
+            within = serde_json::to_string(within).unwrap(),
+            text = serde_json::to_string(text).unwrap(),
+            sel = serde_json::to_string(sel).unwrap(),
+        );
+        let t = Instant::now();
+        let v = loop {
+            let v = self.js(&code);
+            if v.is_array() {
+                break v;
+            }
+            if t.elapsed() > Duration::from_secs(5) {
+                let shot = self.screenshot("fail-element");
+                panic!("[{}] element not found: {sel} in {within} {text:?}\n  screenshot: {}", self.name, shot.display());
+            }
+            sleep(Duration::from_millis(40));
+        };
+        let arr = v.as_array().unwrap();
+        let (x, y, _, _) = self.geometry();
+        (x + arr[0].as_f64().unwrap() as i32, y + arr[1].as_f64().unwrap() as i32)
+    }
+
     fn move_to(&self, p: (i32, i32)) {
         // `--sync` waits for the pointer to move, so if it is already there it
         // would hang until xdotool gives up (15 s).
@@ -1351,6 +1381,110 @@ fn permission_prompt_allow_and_deny() {
         "denied command still ran"
     );
     h.screenshot("done");
+}
+
+/// "Always allow" for a command is saved for the project: a new session there
+/// runs it without asking, Settings → Permissions lists it, and removing it
+/// there makes the agent ask again.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn always_allow_is_saved_for_the_project() {
+    use serde_json::json;
+    let (port, _seen) = serve_chat(|req, idx| {
+        let say = |text: &str| {
+            sse(&[
+                json!({"choices":[{"delta":{"content": text}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3600,"completion_tokens":10}}),
+            ])
+        };
+        if req.get("tools").is_none() {
+            return say("Echo");
+        }
+        if idx % 2 == 1 {
+            return say(&format!("Ran echo {}.", idx / 2 + 1));
+        }
+        let args = json!({"command": format!("echo run{}", idx / 2 + 1), "description": "Print a word"});
+        sse(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("call_{idx}"),"type":"function","function":{"name":"Bash","arguments":args.to_string()}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":40}}),
+        ])
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(h) = Harness::start(
+        "always-allow",
+        Opts { mode: "ask", with_model: true, env, ..Default::default() },
+    ) else {
+        return;
+    };
+    let rules = || -> Vec<(String, Vec<String>)> {
+        h.config()
+            .get("allowed")
+            .and_then(|a| a.as_table().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| {
+                let list = v.as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
+                (k, list)
+            })
+            .collect()
+    };
+    let new_session = || {
+        h.click_text(".side-item", "New");
+        h.wait_js("empty chat", "!!document.querySelector('.empty')", 5);
+    };
+
+    h.send_prompt("Run echo");
+    h.wait_js("permission card", "!!document.querySelector('.perm-card .perm-always')", 30);
+    assert!(h.js_bool("document.querySelector('.perm-always').textContent === 'Always allow `echo` commands'"));
+    assert!(h.js_bool("document.querySelector('.perm-always').title.includes('Settings → Permissions')"));
+    h.click(".perm-card .perm-always");
+    h.wait_idle(30);
+    h.wait_js("reply", "document.querySelector('.transcript').textContent.includes('Ran echo 1.')", 10);
+    let project = h.project.to_string_lossy().to_string();
+    assert_eq!(rules(), vec![(project.clone(), vec!["Bash(echo)".to_string()])]);
+    // The session doesn't keep its own copy of the rule.
+    for e in std::fs::read_dir(&h.sessions).unwrap().flatten() {
+        if e.path().extension().is_some_and(|x| x == "json") {
+            let s: Value = serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap();
+            assert_eq!(s["always_allow"], json!([]), "{}", e.path().display());
+        }
+    }
+
+    // A new session in the same folder runs echo without asking (a prompt
+    // would hold the run, so wait_idle would time out).
+    new_session();
+    h.send_prompt("Run echo again");
+    h.wait_idle(30);
+    h.wait_js("ran without asking", "document.querySelector('.transcript').textContent.includes('Ran echo 2.')", 10);
+
+    // Settings lists the rule under the project; removing it forgets it.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Permissions");
+    h.wait_js("rule listed", "document.querySelector('.settings-content').textContent.includes('echo commands')", 5);
+    assert!(h.js_bool(&format!(
+        "document.querySelector('.allow-project .set-subheading').textContent === {:?} && document.querySelector('.allow-project .set-desc').textContent === 'Bash(echo)'",
+        project
+    )));
+    h.screenshot("permissions-settings");
+    h.click(".allow-remove[data-rule='Bash(echo)']");
+    h.wait_js("rule removed", "!!document.getElementById('no-allow-rules') && !document.querySelector('.allow-remove')", 5);
+    assert!(rules().is_empty(), "{:?}", rules());
+    h.click(".settings-modal .modal-head .tb-btn[title=Close]");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+
+    // Asked again.
+    new_session();
+    h.send_prompt("Run echo once more");
+    h.wait_js("asked again", "!!document.querySelector('.perm-card')", 30);
+    h.click(".perm-card .btn.primary");
+    h.wait_idle(30);
+    h.wait_js("reply 3", "document.querySelector('.transcript').textContent.includes('Ran echo 3.')", 10);
+    assert!(rules().is_empty(), "Allow once saves nothing");
 }
 
 /// A small HTTP server for WebFetch tests: `answer(path, request head)` gives the
@@ -3240,6 +3374,128 @@ fn message_actions_copy_edit_rewind() {
         .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count())
         .unwrap_or(0);
     assert_eq!(saved, 0, "emptied session removed from disk");
+}
+
+/// Rewinding past the agent's Write and Edit calls offers to put the files back:
+/// restoring goes back to how they were before the message (a file it created is
+/// deleted), "Keep files" leaves them, Cancel does nothing, and a rewind past no
+/// file changes doesn't ask.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn rewind_restores_files_the_agent_changed() {
+    use serde_json::json;
+    let call = |index: u32, id: &str, name: &str, args: Value| {
+        json!({"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}})
+    };
+    let tools = move |calls: Vec<Value>| {
+        sse(&[
+            json!({"choices":[{"delta":{"tool_calls": calls}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":40}}),
+        ])
+    };
+    let say = |text: &str| {
+        sse(&[
+            json!({"choices":[{"delta":{"content": text}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":3600,"completion_tokens":10}}),
+        ])
+    };
+    let (port, _seen) = serve_chat(move |req, idx| {
+        if req.get("tools").is_none() {
+            return say("Notes");
+        }
+        match idx {
+            0 => tools(vec![
+                call(0, "call_a1", "Edit", json!({"file_path":"notes.txt","old_string":"original","new_string":"changed"})),
+                call(1, "call_a2", "Write", json!({"file_path":"sub/new.txt","content":"made\n"})),
+            ]),
+            1 => say("Done A."),
+            2 => tools(vec![call(0, "call_b1", "Edit", json!({"file_path":"notes.txt","old_string":"changed","new_string":"changed twice"}))]),
+            3 => say("Done B."),
+            _ => say("Done C."),
+        }
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(h) = Harness::start(
+        "rewind-files",
+        Opts { mode: "bypass", with_model: true, env, ..Default::default() },
+    ) else {
+        return;
+    };
+    let notes = h.project.join("notes.txt");
+    let created = h.project.join("sub/new.txt");
+    std::fs::write(&notes, "original\n").unwrap();
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+
+    h.send_prompt("Prompt A");
+    h.wait_idle(30);
+    h.wait_js("reply A", "document.querySelector('.transcript').textContent.includes('Done A.')", 10);
+    h.send_prompt("Prompt B");
+    h.wait_idle(30);
+    h.wait_js("reply B", "document.querySelector('.transcript').textContent.includes('Done B.')", 10);
+    assert_eq!(read(&notes), "changed twice\n");
+    assert_eq!(read(&created), "made\n");
+    let id = std::fs::read_dir(&h.sessions)
+        .unwrap()
+        .flatten()
+        .find_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(str::to_string))
+        .expect("session saved");
+    let copies = || {
+        std::fs::read_dir(h.sessions.join("file-history").join(&id))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    assert_eq!(copies(), 2, "a copy of notes.txt before each edit (none for the new file)");
+
+    let files_listed = "[...document.querySelectorAll('.restore-file')].map(e => e.textContent).join(',')";
+    let rewind_btn = ".msg-btn[aria-label='Rewind to here']";
+
+    // Rewinding to B lists only what changed since B; Cancel leaves everything.
+    h.move_to(h.point(".user-bubble", Some("Prompt B"), 0.5, 0.5));
+    h.click_at(h.point_in(".user-row", "Prompt B", rewind_btn));
+    h.wait_js("restore question", "!!document.querySelector('.restore-ask')", 5);
+    assert_eq!(h.js(&format!("return {files_listed};")).as_str(), Some("notes.txt"));
+    h.screenshot("restore-question");
+    h.click_text(".restore-ask .btn", "Cancel");
+    h.wait_js("question gone", "!document.querySelector('.restore-ask')", 5);
+    assert_eq!(h.js("return document.querySelectorAll('.user-bubble').length;"), json!(2));
+    assert_eq!(read(&notes), "changed twice\n");
+
+    // Editing B asks too; "Keep files" resends and leaves the files as they are.
+    h.move_to(h.point(".user-bubble", Some("Prompt B"), 0.5, 0.5));
+    h.click_at(h.point_in(".user-row", "Prompt B", ".msg-btn[aria-label='Edit']"));
+    h.wait_js("editing", "document.activeElement?.classList.contains('user-edit-input')", 5);
+    h.key("ctrl+a");
+    h.type_text("Prompt C");
+    h.click_text(".user-edit-bar .btn", "Save");
+    h.wait_js("restore question for the edit", "!!document.querySelector('.restore-ask')", 5);
+    h.click_text(".restore-ask .btn", "Keep files");
+    h.wait_idle(30);
+    h.wait_js("reply C", "document.querySelector('.transcript').textContent.includes('Done C.')", 10);
+    assert!(h.js_bool("[...document.querySelectorAll('.user-bubble')].map(b => b.textContent).join('|') === 'Prompt A|Prompt C'"));
+    assert_eq!(read(&notes), "changed twice\n");
+    assert_eq!(copies(), 1, "the copy for B's edit went with it");
+
+    // Nothing changed since C: rewinding there doesn't ask.
+    h.move_to(h.point(".user-bubble", Some("Prompt C"), 0.5, 0.5));
+    h.click_at(h.point_in(".user-row", "Prompt C", rewind_btn));
+    h.wait_js("rewound to C", "document.querySelectorAll('.user-bubble').length === 1", 5);
+    assert!(h.js_bool("!document.querySelector('.restore-ask')"));
+
+    // Rewinding to A with "Restore files" puts both back.
+    h.move_to(h.point(".user-bubble", Some("Prompt A"), 0.5, 0.5));
+    h.click_at(h.point_in(".user-row", "Prompt A", rewind_btn));
+    h.wait_js("restore question for A", "!!document.querySelector('.restore-ask')", 5);
+    assert_eq!(h.js(&format!("return {files_listed};")).as_str(), Some("notes.txt,sub/new.txt"));
+    h.click_text(".restore-ask .btn", "Restore files");
+    h.wait_js("rewound to A", "!document.querySelector('.user-bubble') && !document.querySelector('.restore-ask')", 5);
+    assert_eq!(read(&notes), "original\n");
+    assert!(!created.exists(), "the file the agent created is gone");
+    assert_eq!(copies(), 0, "no copies left");
+    h.screenshot("restored");
 }
 
 #[test]

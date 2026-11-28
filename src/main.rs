@@ -1,6 +1,7 @@
 mod agent;
 mod cli;
 mod config;
+mod file_history;
 mod install;
 mod llama;
 mod models;

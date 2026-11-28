@@ -350,6 +350,17 @@ fn ReplyActions(text: String, time: Option<DateTime<Local>>) -> Element {
     }
 }
 
+/// Files listed by name when asking whether to restore them.
+const RESTORE_LISTED: usize = 6;
+
+/// Asking whether to restore the files changed since a message, before
+/// rewinding to it or resending it edited (`resend`).
+#[derive(Clone, PartialEq)]
+struct RestoreAsk {
+    files: Vec<String>,
+    resend: Option<String>,
+}
+
 #[component]
 fn UserBubble(
     idx: usize,
@@ -361,16 +372,51 @@ fn UserBubble(
     let mut app = use_app();
     let core = use_core();
     let mut editing = use_signal(|| None::<String>);
+    // Files to restore, asked about before rewinding or resending.
+    let mut asking = use_signal(|| None::<RestoreAsk>);
     // Hide the hint we append for @file mentions.
     let shown = text
         .split("\n\n(Referenced files:")
         .next()
         .unwrap_or(&text)
         .to_string();
-    let save = move || {
-        if let Some(t) = editing() {
-            editing.set(None);
-            super::actions::edit_and_resend(app, core.clone(), idx, t);
+    // The files the agent changed since this message, as the user knows them.
+    let changed_files = move || -> Vec<String> {
+        let project = app.session.peek().project.clone();
+        super::actions::files_to_restore(app, idx)
+            .into_iter()
+            .map(|b| {
+                b.path
+                    .strip_prefix(&project)
+                    .unwrap_or(&b.path)
+                    .display()
+                    .to_string()
+            })
+            .collect()
+    };
+    let save = {
+        let core = core.clone();
+        move || {
+            if let Some(t) = editing() {
+                editing.set(None);
+                let files = changed_files();
+                if files.is_empty() {
+                    super::actions::edit_and_resend(app, core.clone(), idx, t, false);
+                } else {
+                    asking.set(Some(RestoreAsk { files, resend: Some(t) }));
+                }
+            }
+        }
+    };
+    let finish = {
+        let core = core.clone();
+        move |restore: bool| {
+            let Some(ask) = asking() else { return };
+            asking.set(None);
+            match ask.resend {
+                Some(t) => super::actions::edit_and_resend(app, core.clone(), idx, t, restore),
+                None => super::actions::rewind(app, idx, restore),
+            }
         }
     };
     let edit_id = format!("edit-{idx}");
@@ -410,13 +456,50 @@ fn UserBubble(
                 } else if !shown.trim().is_empty() {
                     div { class: "user-bubble", "{shown}" }
                 }
-                if editing().is_none() {
+                if let Some(ask) = asking().filter(|_| !busy) {
+                    div { class: "restore-ask",
+                        div { class: "restore-q", "Restore the files changed since this message?" }
+                        div { class: "restore-files",
+                            for f in ask.files.iter().take(RESTORE_LISTED) {
+                                div { key: "{f}", class: "restore-file", Icon { name: "file", size: 14 } span { "{f}" } }
+                            }
+                            if ask.files.len() > RESTORE_LISTED {
+                                div { class: "restore-more", "and {ask.files.len() - RESTORE_LISTED} more" }
+                            }
+                        }
+                        div { class: "restore-note",
+                            "Restoring puts them back as they were before this message. Changes made by commands aren't undone."
+                        }
+                        div { class: "user-edit-bar",
+                            button { class: "btn", onclick: move |_| {
+                                asking.set(None);
+                                if let Some(t) = ask.resend.clone() { editing.set(Some(t)); }
+                            }, "Cancel" }
+                            button { class: "btn", onclick: {
+                                let mut finish = finish.clone();
+                                move |_| finish(false)
+                            }, "Keep files" }
+                            button { class: "btn primary", onclick: {
+                                let mut finish = finish.clone();
+                                move |_| finish(true)
+                            }, "Restore files" }
+                        }
+                    }
+                }
+                if editing().is_none() && asking().is_none() {
                     div { class: "msg-actions",
                         if let Some(t) = time { Ago { time: t } }
                         if !busy {
                             TipButton { icon: "rewind", label: "Rewind to here",
-                                desc: "Takes this message and everything after it out of the conversation.",
-                                onclick: move |_| super::actions::rewind(app, idx) }
+                                desc: "Takes this message and everything after it out of the conversation, and can restore the files changed since.",
+                                onclick: move |_| {
+                                    let files = changed_files();
+                                    if files.is_empty() {
+                                        super::actions::rewind(app, idx, false);
+                                    } else {
+                                        asking.set(Some(RestoreAsk { files, resend: None }));
+                                    }
+                                } }
                             TipButton { icon: "pencil", label: "Edit",
                                 desc: "Saving sends this as your latest message and restarts from here.",
                                 onclick: {

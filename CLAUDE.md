@@ -105,6 +105,13 @@ with an NVIDIA GPU.
   in every mode (`permissions::decide_call`; `contains` refuses `..` and resolves symlinks);
   created at run start, deleted with the session (not on a rewind to empty), scratchpads of
   missing sessions pruned at launch; `llama_code run` uses a temp folder instead.
+- `src/file_history.rs`: a copy of each file before a Write/Edit changes it (`ToolOutput::backup`,
+  copies in `<sessions>/file-history/<id>`, scratchpad skipped), so "Rewind to here" and Edit can
+  restore files (`actions::rewind(.., restore)`, asked in `transcript::UserBubble` only when files
+  differ); deleted with the session, copied on fork, pruned at launch. Shell changes aren't covered.
+- Always-allow rules for commands, sites and web searches are saved per project folder
+  (`Config::allowed`, `permissions::kept_per_project`; Settings → Permissions removes them);
+  "Allow all edits" stays in the session (`Session::always_allow`).
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
   `src/cli.rs` (`llama_code run|serve|build|download|install|...`; `serve` runs llama-server
   with the app's arguments, `server::command`).
