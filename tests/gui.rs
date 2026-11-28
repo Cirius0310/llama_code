@@ -2497,18 +2497,32 @@ impl Harness {
     }
 
     fn set_field(&self, id: &str, value: &str) {
+        let old = self.js(&format!("return document.getElementById('{id}').value;"));
         self.click(&format!("#{id}"));
+        // Keys sent before the click lands go to the field that had focus (under
+        // load, the one the previous set_field's Tab moved to).
+        self.wait_js(&format!("{id} focused"), &format!("document.activeElement?.id === '{id}'"), 5);
         self.xdo(&["key", "ctrl+a", "BackSpace"]);
         if !value.is_empty() {
             self.type_text(value);
         }
+        self.wait_js(
+            &format!("{id} typed"),
+            &format!("document.getElementById('{id}').value === {}", Value::from(value)),
+            5,
+        );
         let before = std::fs::read_to_string(&self.cfg_file).unwrap_or_default();
         self.key("Tab");
-        // Saved when the field loses focus (unchanged values don't rewrite it).
+        // Saved when the field loses focus; an unchanged value doesn't rewrite it.
+        if old.as_str() == Some(value) {
+            return;
+        }
         let t = Instant::now();
-        while std::fs::read_to_string(&self.cfg_file).unwrap_or_default() == before
-            && t.elapsed() < Duration::from_secs(3)
-        {
+        while std::fs::read_to_string(&self.cfg_file).unwrap_or_default() == before {
+            if t.elapsed() > Duration::from_secs(5) {
+                let shot = self.screenshot(&format!("fail-{id}_saved"));
+                panic!("[{}] {id} = {value:?} was not saved\n  screenshot: {}", self.name, shot.display());
+            }
             sleep(Duration::from_millis(50));
         }
     }
@@ -2576,6 +2590,30 @@ fn settings_dialog_sampling_and_effort_menu() {
         "!!document.querySelector('#s-temperature')",
         10,
     );
+    // Typing isn't overwritten when the section re-renders (e.g. when the model's
+    // info arrives a moment after it opens): fields bound with `value:` were
+    // written again then. A script click on an effort level re-renders the
+    // section without taking focus from the field.
+    h.click("#s-temperature");
+    h.wait_js("temperature focused", "document.activeElement?.id === 's-temperature'", 5);
+    h.xdo(&["key", "ctrl+a", "BackSpace"]);
+    h.type_text("0.65");
+    h.wait_js("0.65 typed", "document.querySelector('#s-temperature').value === '0.65'", 5);
+    let effort = |label: &str| {
+        h.js(&format!("[...document.querySelectorAll('.settings-content .segmented button')].find(b => b.textContent === '{label}').click(); return true;"));
+        h.wait_js(
+            &format!("effort {label}"),
+            &format!("[...document.querySelectorAll('.settings-content .segmented button.on')].some(b => b.textContent === '{label}')"),
+            5,
+        );
+    };
+    effort("Medium");
+    assert!(
+        h.js_bool("document.querySelector('#s-temperature').value === '0.65' && document.activeElement?.id === 's-temperature'"),
+        "what was typed survives a re-render: {:?}",
+        h.js("return [document.querySelector('#s-temperature').value, document.activeElement?.id];")
+    );
+    effort("Low");
     assert!(
         h.js_bool("document.querySelector('#s-max_tokens').placeholder === 'No limit' && document.querySelector('#s-max_tokens').value === ''"),
         "output length is not capped by default"

@@ -171,6 +171,19 @@ fn fmt<T: ToString>(v: Option<T>) -> String {
     v.map(|x| x.to_string()).unwrap_or_default()
 }
 
+/// Show `s` in the sampling fields. They are uncontrolled (`initial_value`): a
+/// bound `value` is written again on re-renders, over what the user is typing.
+fn show_sampling(s: &Sampling) {
+    use super::widgets::set_input_value;
+    set_input_value("s-temperature", &fmt(s.temperature));
+    set_input_value("s-top_p", &fmt(s.top_p));
+    set_input_value("s-top_k", &fmt(s.top_k));
+    set_input_value("s-min_p", &fmt(s.min_p));
+    set_input_value("s-repeat_penalty", &fmt(s.repeat_penalty));
+    set_input_value("s-presence_penalty", &fmt(s.presence_penalty));
+    set_input_value("s-max_tokens", &fmt(s.max_tokens));
+}
+
 #[component]
 fn ModelSection(q: String) -> Element {
     let app = use_app();
@@ -356,7 +369,8 @@ fn SamplingSection(q: String) -> Element {
                 let keep = s.max_tokens;
                 *s = r;
                 s.max_tokens = keep;
-            }))
+            }));
+            show_sampling(&config.read().model_settings().sampling);
         }
     };
     let presets_desc = match (&recommended, &no_thinking) {
@@ -370,37 +384,37 @@ fn SamplingSection(q: String) -> Element {
             p { class: "set-note", "For {name}. Empty fields use the model's own defaults." }
         }
         Row { title: "Temperature", desc: "Randomness. Higher is more varied, lower more focused.", q: q.clone(),
-            input { class: "input set-input", id: "s-temperature", r#type: "number", step: "0.05", value: "{fmt(s.temperature)}",
+            input { class: "input set-input", id: "s-temperature", r#type: "number", step: "0.05", initial_value: "{fmt(s.temperature)}",
                 placeholder: "{ph(file_defaults.temperature.map(|v| v.to_string()))}",
                 onchange: move |e| { let v = opt(&e.value()); s1(Box::new(move |s| s.temperature = v)); } }
         }
         Row { title: "Top P", desc: "Keep the most likely tokens up to this total probability. 1 disables it.", q: q.clone(),
-            input { class: "input set-input", id: "s-top_p", r#type: "number", step: "0.05", value: "{fmt(s.top_p)}",
+            input { class: "input set-input", id: "s-top_p", r#type: "number", step: "0.05", initial_value: "{fmt(s.top_p)}",
                 placeholder: "{ph(file_defaults.top_p.map(|v| v.to_string()))}",
                 onchange: move |e| { let v = opt(&e.value()); s2(Box::new(move |s| s.top_p = v)); } }
         }
         Row { title: "Top K", desc: "Only consider the K most likely tokens. 0 disables it.", q: q.clone(),
-            input { class: "input set-input", id: "s-top_k", r#type: "number", value: "{fmt(s.top_k)}",
+            input { class: "input set-input", id: "s-top_k", r#type: "number", initial_value: "{fmt(s.top_k)}",
                 placeholder: "{ph(file_defaults.top_k.map(|v| v.to_string()))}",
                 onchange: move |e| { let v = opt(&e.value()); s3(Box::new(move |s| s.top_k = v)); } }
         }
         Row { title: "Min P", desc: "Drop tokens less likely than this fraction of the top token. 0 disables it.", q: q.clone(),
-            input { class: "input set-input", id: "s-min_p", r#type: "number", step: "0.01", value: "{fmt(s.min_p)}",
+            input { class: "input set-input", id: "s-min_p", r#type: "number", step: "0.01", initial_value: "{fmt(s.min_p)}",
                 placeholder: "{ph(file_defaults.min_p.map(|v| v.to_string()))}",
                 onchange: move |e| { let v = opt(&e.value()); s4(Box::new(move |s| s.min_p = v)); } }
         }
         Row { title: "Repeat penalty", desc: "Discourage repeating recent tokens. 1 disables it.", q: q.clone(),
-            input { class: "input set-input", id: "s-repeat_penalty", r#type: "number", step: "0.01", value: "{fmt(s.repeat_penalty)}",
+            input { class: "input set-input", id: "s-repeat_penalty", r#type: "number", step: "0.01", initial_value: "{fmt(s.repeat_penalty)}",
                 placeholder: "{ph(file_defaults.repeat_penalty.map(|v| v.to_string()))}",
                 onchange: move |e| { let v = opt(&e.value()); s5(Box::new(move |s| s.repeat_penalty = v)); } }
         }
         Row { title: "Presence penalty", desc: "Encourage new topics. 0 disables it.", q: q.clone(),
-            input { class: "input set-input", id: "s-presence_penalty", r#type: "number", step: "0.1", value: "{fmt(s.presence_penalty)}",
+            input { class: "input set-input", id: "s-presence_penalty", r#type: "number", step: "0.1", initial_value: "{fmt(s.presence_penalty)}",
                 placeholder: "model default",
                 onchange: move |e| { let v = opt(&e.value()); s6(Box::new(move |s| s.presence_penalty = v)); } }
         }
         Row { title: "Max output tokens", desc: "Longest single response. Empty means no limit.", q: q.clone(),
-            input { class: "input set-input", id: "s-max_tokens", r#type: "number", value: "{fmt(s.max_tokens)}", placeholder: "No limit",
+            input { class: "input set-input", id: "s-max_tokens", r#type: "number", initial_value: "{fmt(s.max_tokens)}", placeholder: "No limit",
                 onchange: move |e| { let v = opt(&e.value()); s7(Box::new(move |s| s.max_tokens = v)); } }
         }
         if !effort_levels.is_empty() {
@@ -433,7 +447,7 @@ fn SamplingSection(q: String) -> Element {
                     },
                     _ => rsx! {},
                 }
-                button { class: "btn", onclick: move |_| s9(Box::new(|s| *s = Sampling::default())), "Reset to model defaults" }
+                button { class: "btn", onclick: move |_| { s9(Box::new(|s| *s = Sampling::default())); show_sampling(&config.read().model_settings().sampling); }, "Reset to model defaults" }
             }
         }
     }
