@@ -2668,6 +2668,25 @@ fn settings_dialog_sampling_and_effort_menu() {
     );
     // Image token budget (only shown for models with a vision projector).
     if h.js_bool("!!document.querySelector('#img-min-tokens')") {
+        // Typing survives a re-render here too: script clicks on the KV cache
+        // type change the config (and back) without taking focus from the field.
+        h.click("#img-min-tokens");
+        h.wait_js("min tokens focused", "document.activeElement?.id === 'img-min-tokens'", 5);
+        h.xdo(&["key", "ctrl+a", "BackSpace"]);
+        h.type_text("1500");
+        h.wait_js("1500 typed", "document.querySelector('#img-min-tokens').value === '1500'", 5);
+        let kv = |key: &str| {
+            h.js(&format!("[...document.querySelectorAll('#kv-cache button')].find(b => b.textContent === '{key}').click(); return true;"));
+            h.wait_js(&format!("kv {key}"), &format!("document.querySelector('#kv-cache .on')?.textContent === '{key}'"), 5);
+        };
+        let kv_before = h.js("return document.querySelector('#kv-cache .on').textContent;");
+        kv(if kv_before == "f16" { "q8_0" } else { "f16" });
+        assert!(
+            h.js_bool("document.querySelector('#img-min-tokens').value === '1500' && document.activeElement?.id === 'img-min-tokens'"),
+            "what was typed survives a re-render: {:?}",
+            h.js("return [document.querySelector('#img-min-tokens').value, document.activeElement?.id];")
+        );
+        kv(kv_before.as_str().unwrap());
         h.set_field("img-min-tokens", "1536");
         h.set_field("img-max-tokens", "4096");
         h.screenshot("model-section");

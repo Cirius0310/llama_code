@@ -266,7 +266,7 @@ fn ModelSection(q: String) -> Element {
             button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Change…" }
         }
         Row { title: "Context size", desc: "Tokens the model can see at once (-c). 0 picks the largest context that keeps the whole model in VRAM (at least {AUTO_CTX_MIN}). Empty uses the default ({ctx_default}).", q: q.clone(),
-            input { class: "input set-input", id: "ctx-size", r#type: "number", min: "0", value: "{fmt(ms.ctx_size)}", placeholder: "{ctx_default}",
+            input { class: "input set-input", id: "ctx-size", r#type: "number", min: "0", initial_value: "{fmt(ms.ctx_size)}", placeholder: "{ctx_default}",
                 onchange: move |e| { let v = opt(&e.value()); upd1(Box::new(move |m| m.ctx_size = v)); } }
         }
         Row { title: "KV cache type", desc: "-ctk / -ctv. q8_0 halves the cache's VRAM at a small cost in precision, leaving room for more context or layers on the GPU.", q: q.clone(),
@@ -285,11 +285,11 @@ fn ModelSection(q: String) -> Element {
             }
         }
         Row { title: "GPU layers", desc: "-ngl. -1 lets llama.cpp fit the model to free VRAM.", q: q.clone(),
-            input { class: "input set-input", r#type: "number", value: "{fmt(ms.n_gpu_layers)}", placeholder: "{cfg.n_gpu_layers}",
+            input { class: "input set-input", id: "gpu-layers", r#type: "number", initial_value: "{fmt(ms.n_gpu_layers)}", placeholder: "{cfg.n_gpu_layers}",
                 onchange: move |e| { let v = opt(&e.value()); upd2(Box::new(move |m| m.n_gpu_layers = v)); } }
         }
         Row { title: "Extra llama-server arguments", desc: "Appended to the command line, e.g. -ub 128 or --n-cpu-moe 20.", q: q.clone(),
-            input { class: "input set-input wide mono", value: "{ms.extra_args.clone().unwrap_or_else(|| cfg.extra_args.clone())}",
+            input { class: "input set-input wide mono", id: "extra-args", initial_value: "{ms.extra_args.clone().unwrap_or_else(|| cfg.extra_args.clone())}",
                 onchange: move |e| { let v = e.value(); upd3(Box::new(move |m| m.extra_args = Some(v))); } }
         }
         Row { title: "Image input", desc: "{vision_desc}", q: q.clone(),
@@ -301,11 +301,11 @@ fn ModelSection(q: String) -> Element {
         }
         if mmproj.is_some() {
             Row { title: "Minimum image tokens", desc: "{min_desc}", q: q.clone(),
-                input { class: "input set-input", id: "img-min-tokens", r#type: "number", min: "1", value: "{fmt(ms.image_min_tokens)}", placeholder: "{min_placeholder}",
+                input { class: "input set-input", id: "img-min-tokens", r#type: "number", min: "1", initial_value: "{fmt(ms.image_min_tokens)}", placeholder: "{min_placeholder}",
                     onchange: move |e| { let v = opt(&e.value()); upd6(Box::new(move |m| m.image_min_tokens = v)); } }
             }
             Row { title: "Maximum image tokens", desc: "--image-max-tokens. Caps the context one image can use; large images are scaled down to fit. Empty uses the model's default.", q: q.clone(),
-                input { class: "input set-input", id: "img-max-tokens", r#type: "number", min: "1", value: "{fmt(ms.image_max_tokens)}", placeholder: "Model default",
+                input { class: "input set-input", id: "img-max-tokens", r#type: "number", min: "1", initial_value: "{fmt(ms.image_max_tokens)}", placeholder: "Model default",
                     onchange: move |e| { let v = opt(&e.value()); upd7(Box::new(move |m| m.image_max_tokens = v)); } }
             }
         }
