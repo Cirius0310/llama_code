@@ -62,7 +62,12 @@ with an NVIDIA GPU.
   this off; the GUI tests set it). Chrome can keep running an extension's old code after its
   files change (it reads the new manifest at start but not the code), so the code carries
   its own version (`CODE` in background.js, checked against the manifest in a unit test)
-  and the app reloads the extension when "ping" reports another; `llama_code native-host` is Chrome's native messaging host, relaying
+  and the app reloads the extension when "ping" reports another (checked once per host, known
+  by its socket's inode; whether it is connected is asked on every page, since Chrome may
+  have closed meanwhile). Why the app did or didn't open Chrome goes to stderr as
+  `your chrome: …` (the journal for the installed app: `journalctl --user | grep "your chrome"`);
+  after a start that didn't connect it waits 10 minutes (`start-failed` next to the socket).
+  `llama_code native-host` is Chrome's native messaging host, relaying
   between the extension (stdin/stdout frames) and app clients on a Unix socket; the app
   rewrites the extension's files at start and asks it to reload when its version differs;
   `setup-chrome`, Settings → Web and `install` write the files and the host manifest),

@@ -1827,6 +1827,135 @@ fn your_chrome_opens_minimized_and_closes_when_idle() {
     let _ = Command::new("pkill").args(["-f", "--", &format!("--user-data-dir={}", user_dir.display())]).status();
 }
 
+/// In one run of the app: the Chrome it opened for a page closes when idle, and a
+/// page asked for later opens it again. (The app used to remember that it had
+/// been connected and stop checking, so later pages went to the separate Chrome.)
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn your_chrome_opens_again_later_in_the_same_run() {
+    use serde_json::json;
+    let Some(real) = chrome_exe() else {
+        eprintln!("skipping: no Chrome or Chromium installed");
+        return;
+    };
+    let page = |title: &str| {
+        format!("<html><head><title>{title}</title></head><body><article><p>The {title} page, about the lake and the herons that live along its northern shore, where the reeds grow tall and the water stays calm through the summer.</p></article></body></html>")
+    };
+    let (pages, _log) = serve_pages(vec![("/one", "text/html", page("First")), ("/two", "text/html", page("Second"))]);
+    let fetch = move |id: &str, path: &str| {
+        let args = json!({"urls": [format!("http://127.0.0.1:{pages}{path}")], "browser": true}).to_string();
+        sse(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"WebFetch","arguments":args}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ])
+    };
+    let say = |text: &str| {
+        sse(&[
+            json!({"choices":[{"delta":{"content":text}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ])
+    };
+    let (port, seen) = serve_chat(move |req, idx| {
+        if req.get("tools").is_none() {
+            return say("Herons");
+        }
+        match idx {
+            0 => fetch("call_1", "/one"),
+            1 => say("Read the first page."),
+            2 => fetch("call_2", "/two"),
+            _ => say("Read the second page."),
+        }
+    });
+    // "The user's Chrome" is the real one through a wrapper on the app's PATH, set
+    // when the app starts, so the wrapper lives outside the test's folders.
+    let real = String::from_utf8(Command::new("sh").args(["-c", &format!("command -v {real}")]).output().unwrap().stdout).unwrap();
+    let bin = std::env::temp_dir().join(format!("llama-gui-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join("google-chrome");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec {} --ozone-platform=x11 --no-first-run --no-default-browser-check \"$@\"\n", real.trim()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let path: &'static str = Box::leak(format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()).into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_SERVER_URL", url),
+        ("PATH", path),
+        // The Chrome the app opens (and its host) inherit this: closed after 3 s idle.
+        ("LLAMA_CODE_CHROME_IDLE_SECS", "3"),
+    ]));
+    let Some(h) = Harness::start(
+        "chromeagain",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            env,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Web");
+    h.click_text("#web-browser button", "Your Chrome");
+    h.wait_js("yours", "document.querySelector('#web-browser button.on')?.textContent === 'Your Chrome'", 5);
+    h.key("Escape");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+    h.cli(&["setup-chrome"]);
+    let web: std::collections::HashMap<_, _> = h.web_env().into_iter().collect();
+    let user_dir = web["LLAMA_CODE_CHROME_USER_DATA"].clone();
+    seed_extension(&user_dir, &web["LLAMA_CODE_BROWSER_DIR"].join("extension"));
+    let wait_until = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}");
+            sleep(Duration::from_millis(200));
+        }
+    };
+    // What the page's tool result said, as sent back to the model.
+    let result_of = |call: &str| -> String {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r["messages"].as_array().cloned().unwrap_or_default())
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == call)
+            .map(|m| m["content"].to_string())
+            .unwrap_or_default()
+    };
+
+    // Chrome is closed: the first page opens it and loads there.
+    assert!(chrome_browsers(&user_dir).is_empty());
+    h.send_prompt("Read the first page.");
+    h.wait_idle(60);
+    h.wait_js("first reply", "document.querySelector('.transcript')?.textContent.includes('Read the first page.')", 10);
+    let first = result_of("call_1");
+    assert!(first.contains("Loaded in: the user's own Chrome") && first.contains("First page"), "{first}");
+    // Nobody uses it: it closes after its idle time.
+    wait_until("Chrome to close when idle", 30, &|| chrome_browsers(&user_dir).is_empty());
+    wait_until("the socket to go", 5, &|| !web["LLAMA_CODE_CHROME_SOCKET"].exists());
+
+    // Later in the same run: the next page opens Chrome again.
+    h.xdo(&["windowactivate", "--sync", &h.wid()]);
+    h.send_prompt("Now read the second page.");
+    h.wait_idle(60);
+    h.wait_js("second reply", "document.querySelector('.transcript')?.textContent.includes('Read the second page.')", 10);
+    let second = result_of("call_2");
+    assert!(second.contains("Loaded in: the user's own Chrome") && second.contains("Second page"), "{second}");
+    let separate = h.sessions.with_file_name("browser").join("separate");
+    assert_eq!(chrome_on(&separate), 0, "the separate Chrome stood in");
+    // The app noted both times it opened Chrome (stderr, the journal for the installed app).
+    let log = std::fs::read_to_string(&h.log).unwrap();
+    assert_eq!(log.matches("your chrome: opened Chrome").count(), 2, "{log}");
+    assert_eq!(log.matches("your chrome: the extension connected after").count(), 2, "{log}");
+    h.screenshot("second-page");
+    let _ = Command::new("pkill").args(["-f", "--", &format!("--user-data-dir={}", user_dir.display())]).status();
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
 /// A Google results page as Google marks it up: each result's `h3` in its link, the
 /// snippet in `data-sncf="1"` (results: link, title, snippet).
 fn fake_google_results(title: &str, results: &[(&str, &str, &str)]) -> String {

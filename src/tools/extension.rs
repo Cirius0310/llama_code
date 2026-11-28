@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -438,13 +438,16 @@ fn not_connected() -> Error {
 
 /// Is the user's Chrome running (on `user_data`, or Chrome's default profile)?
 fn chrome_running(user_data: Option<&Path>) -> bool {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    procs.flatten().any(|p| {
+    running_chrome(user_data).is_some()
+}
+
+/// The process id of the user's Chrome, if it is running.
+fn running_chrome(user_data: Option<&Path>) -> Option<u32> {
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|p| {
+        let pid = p.file_name().to_str()?.parse().ok()?;
         let comm = std::fs::read_to_string(p.path().join("comm")).unwrap_or_default();
         let cmd = std::fs::read(p.path().join("cmdline")).unwrap_or_default();
-        is_users_browser(comm.trim(), &String::from_utf8_lossy(&cmd), user_data)
+        is_users_browser(comm.trim(), &String::from_utf8_lossy(&cmd), user_data).then_some(pid)
     })
 }
 
@@ -456,7 +459,9 @@ pub fn is_users_browser(comm: &str, cmdline: &str, user_data: Option<&Path>) -> 
         return false;
     }
     let args: Vec<&str> = cmdline.split('\0').filter(|a| !a.is_empty()).collect();
-    if args.iter().any(|a| a.starts_with("--type=") || a.starts_with("--headless")) {
+    // No command line: a Chrome process that has exited but not been collected
+    // yet (a zombie keeps its name), not a running browser.
+    if args.is_empty() || args.iter().any(|a| a.starts_with("--type=") || a.starts_with("--headless")) {
         return false;
     }
     let dir = args.iter().find_map(|a| a.strip_prefix("--user-data-dir="));
@@ -517,7 +522,22 @@ pub fn chrome_version(user_agent: &str) -> Option<&str> {
         .find_map(|w| w.strip_prefix("Chrome/"))
 }
 
-static CURRENT: AtomicBool = AtomicBool::new(false);
+/// The host whose extension was last found running this app's code, by its
+/// socket's inode: each host binds a socket of its own, so a Chrome opened again
+/// (or an extension that reloaded) is checked again.
+static CHECKED_HOST: AtomicU64 = AtomicU64::new(0);
+
+/// Which host listens on the socket now (0: none).
+fn host_id() -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(socket_path()).map(|m| m.ino()).unwrap_or(0)
+}
+
+/// What the app did about opening Chrome, and why, on stderr (the journal for
+/// the app started from the menu): the only trace once the chat is gone.
+fn log(what: &str) {
+    eprintln!("your chrome: {what}");
+}
 
 /// The version of the code the extension runs, asked of the code itself: Chrome
 /// can go on running an older copy after the files were updated (it reads the
@@ -527,10 +547,15 @@ async fn running_code() -> Result<String, Error> {
     Ok(v["code"].as_str().unwrap_or("").to_string())
 }
 
-/// Make sure the extension code running in Chrome is the one this app ships
-/// (its files were rewritten on update; Chrome loads them when it reloads).
+/// Make sure the extension is connected and the code it runs in Chrome is the
+/// one this app ships (its files were rewritten on update; Chrome loads them when
+/// it reloads).
 async fn ensure_current() -> Result<(), Error> {
-    if CURRENT.load(Ordering::SeqCst) {
+    // Connected? Asked of the host itself (no trip to Chrome), every time: Chrome
+    // may have closed since the last page (the user closed it, or the idle close).
+    status().await?;
+    let host = host_id();
+    if host != 0 && CHECKED_HOST.load(Ordering::SeqCst) == host {
         return Ok(());
     }
     if running_code().await? != version() {
@@ -548,7 +573,7 @@ async fn ensure_current() -> Result<(), Error> {
             }
         }
     }
-    CURRENT.store(true, Ordering::SeqCst);
+    CHECKED_HOST.store(host_id(), Ordering::SeqCst);
     Ok(())
 }
 
@@ -562,33 +587,56 @@ const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Connected to the extension, opening Chrome (minimized) if it isn't running.
 async fn connect() -> Result<(), Error> {
-    let failed_lately = std::fs::metadata(start_failed_marker())
+    // Since the Chrome the app opened last didn't connect, if that was lately.
+    let failed_ago = std::fs::metadata(start_failed_marker())
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < RETRY_AFTER);
+        .filter(|age| *age < RETRY_AFTER);
     match ensure_current().await {
-        Err(Error::NotConnected(_)) if is_set_up() && !failed_lately => {}
+        Err(Error::NotConnected(_)) if is_set_up() && failed_ago.is_none() => {}
+        Err(Error::NotConnected(why)) if let Some(ago) = failed_ago.filter(|_| is_set_up()) => {
+            let (ago, left) = (ago.as_secs().div_ceil(60), (RETRY_AFTER - ago).as_secs().div_ceil(60));
+            log(&format!(
+                "not opening Chrome ({why}): the one opened {ago} min ago didn't connect; next try in {left} min"
+            ));
+            return Err(Error::NotConnected(format!(
+                "{why}; the app opened Chrome {ago} min ago but the Llama Code extension didn't connect, so it tries again in {left} min (is the extension loaded in chrome://extensions?)"
+            )));
+        }
         other => return other,
     }
     let _one = STARTING.lock().await;
     if status().await.is_ok() {
         return ensure_current().await;
     }
-    if chrome_running(user_data().as_deref()) {
+    if let Some(pid) = running_chrome(user_data().as_deref()) {
+        log(&format!(
+            "not opening Chrome: it is running (process {pid}), but the Llama Code extension isn't connected"
+        ));
         return Err(not_connected());
     }
-    let mut child = start_chrome()?;
+    let mut child = start_chrome().inspect_err(|e| log(&format!("opening Chrome failed: {e:?}")))?;
+    log(&format!("opened Chrome (process {})", child.id()));
     let t = Instant::now();
     while t.elapsed() < START_WAIT {
         tokio::time::sleep(Duration::from_millis(300)).await;
         if status().await.is_ok() {
+            log(&format!("the extension connected after {:.1} s", t.elapsed().as_secs_f32()));
             reap(child);
             return ensure_current().await;
         }
         if matches!(child.try_wait(), Ok(Some(_))) {
+            log(&format!("Chrome exited after {:.1} s, before the extension connected", t.elapsed().as_secs_f32()));
             break;
         }
+    }
+    if t.elapsed() >= START_WAIT {
+        log(&format!(
+            "the extension didn't connect within {} s; closing Chrome, next try in {} min",
+            START_WAIT.as_secs(),
+            RETRY_AFTER.as_secs() / 60
+        ));
     }
     // The extension isn't loaded in this Chrome: close it again (the app just
     // opened it), and wait until it is gone so the next page doesn't find it.
@@ -742,6 +790,8 @@ mod tests {
         assert!(!is_users_browser("chrome", "/opt/google/chrome/chrome\0--headless=new\0--user-data-dir=/x\0", None));
         assert!(!is_users_browser("chrome", "/opt/google/chrome/chrome\0--user-data-dir=/data/browser/separate\0", None));
         assert!(!is_users_browser("bash", users, None));
+        // A Chrome that exited but wasn't collected yet: its name, no command line.
+        assert!(!is_users_browser("chrome", "", None));
         // A test's throwaway profile.
         let t = "/opt/google/chrome/chrome\0--user-data-dir=/tmp/t/chrome-user\0";
         assert!(is_users_browser("chrome", t, Some(Path::new("/tmp/t/chrome-user"))));
