@@ -274,6 +274,12 @@ pub async fn main(cmd: Command) -> Result<()> {
                 "effort levels:  {:?} (default {:?})",
                 info.effort_levels, info.default_effort
             );
+            if let Some(s) = &info.shape {
+                println!(
+                    "shape:          {} layers, {} wide, {} experts",
+                    s.layers, s.embedding, s.experts
+                );
+            }
             println!("file sampling:  {:?}", info.sampling);
             println!(
                 "mtp head:       {}",
@@ -287,6 +293,8 @@ pub async fn main(cmd: Command) -> Result<()> {
             );
             let mut c2 = cfg.clone();
             c2.model_path = Some(path.clone());
+            // As the app would set them up on first use.
+            c2.set_up_selected_model();
             println!("app settings:   {:?}", c2.model_settings());
             Ok(())
         }
@@ -355,6 +363,7 @@ pub async fn main(cmd: Command) -> Result<()> {
             if select {
                 let mut cfg = Config::load();
                 cfg.model_path = Some(path);
+                cfg.set_up_selected_model();
                 cfg.save()?;
                 println!("Set as default model.");
             }

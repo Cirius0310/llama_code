@@ -148,6 +148,33 @@ pub struct ModelSettings {
     pub mtp: bool,
     /// KV cache type for keys and values (`-ctk`/`-ctv`), e.g. `q8_0`. `None` = f16.
     pub kv_cache: Option<String>,
+    /// The model whose server settings these started from: one with the same base
+    /// model, set up before this one was first used ([`ModelSettings::with_server_settings_of`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_from: Option<String>,
+}
+
+impl ModelSettings {
+    /// These settings with the server settings (context, KV cache, GPU layers, extra
+    /// arguments, vision projector, MTP) of `key`'s settings `other`. A fine-tune or
+    /// abliterated copy needs the same VRAM as its base model: without them it would
+    /// get the global defaults, and a fixed context that doesn't fit moves layers to
+    /// the CPU (Qwen3.8 27B: 9 instead of 100 tokens/s).
+    pub fn with_server_settings_of(self, key: &str, other: &ModelSettings) -> Self {
+        Self {
+            ctx_size: other.ctx_size,
+            n_gpu_layers: other.n_gpu_layers,
+            extra_args: other.extra_args.clone(),
+            vision: other.vision,
+            mmproj_on_cpu: other.mmproj_on_cpu,
+            image_min_tokens: other.image_min_tokens,
+            image_max_tokens: other.image_max_tokens,
+            mtp: other.mtp,
+            kv_cache: other.kv_cache.clone(),
+            settings_from: Some(key.to_string()),
+            ..self
+        }
+    }
 }
 
 /// KV cache types offered in the settings (llama.cpp names). f16 is the default.
@@ -172,6 +199,7 @@ impl Default for ModelSettings {
             image_max_tokens: None,
             mtp: true,
             kv_cache: None,
+            settings_from: None,
         }
     }
 }
@@ -375,6 +403,38 @@ impl Config {
         }
     }
 
+    /// First use of the selected model: store its settings, starting from the server
+    /// settings of a model already set up here with the same base model, if any.
+    pub fn set_up_selected_model(&mut self) {
+        if self.model_path.as_deref().is_some_and(|p| !self.models.contains_key(&model_key(p))) {
+            let set_up: Vec<_> = crate::models::download::local_models()
+                .into_iter()
+                .filter(|m| self.models.contains_key(&model_key(&m.path)))
+                .collect();
+            self.set_up_selected_model_from(&set_up);
+        }
+    }
+
+    /// [`Config::set_up_selected_model`] with the set-up models to choose from.
+    fn set_up_selected_model_from(&mut self, set_up: &[crate::models::download::LocalModel]) {
+        let Some(path) = self.model_path.clone() else {
+            return;
+        };
+        let key = model_key(&path);
+        if self.models.contains_key(&key) {
+            return;
+        }
+        let fresh = self.new_model_settings();
+        let ms = match crate::models::download::same_base_model(&path, set_up)
+            .map(|m| model_key(&m.path))
+            .and_then(|k| self.models.get(&k).map(|ms| (k, ms)))
+        {
+            Some((k, other)) => fresh.with_server_settings_of(&k, other),
+            None => fresh,
+        };
+        self.models.insert(key, ms);
+    }
+
     /// Mutable settings of the selected model, created with recommended values.
     pub fn model_settings_mut(&mut self) -> Option<&mut ModelSettings> {
         let key = model_key(self.model_path.as_deref()?);
@@ -550,5 +610,65 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (cfg, err) = Config::load_from(&dir.path().join("config.toml"));
         assert_eq!((cfg, err), (Config::default(), None));
+    }
+
+    #[test]
+    fn new_model_starts_from_the_server_settings_of_its_base_model() {
+        use crate::models::download::LocalModel;
+        let dir = tempfile::tempdir().unwrap();
+        // A GGUF header padded to `size` bytes (sparse).
+        let model = |name: &str, arch: &str, layers: u32, size: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, crate::models::gguf::test_header(arch, layers, 5120)).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_len(size).unwrap();
+            LocalModel { name: model_key(&path), path, size, source: String::new() }
+        };
+        let tuned = model("Qwen3.8-27B-IQ3_S.gguf", "qwen35", 64, 12_000_000);
+        let other_arch = model("Other-27B-IQ3_S.gguf", "llama", 64, 12_000_000);
+        let abliterated = model("Qwen3.8-27B-Abliterated-IQ3_S.gguf", "qwen35", 64, 12_100_000);
+        let bigger_quant = model("Qwen3.8-27B-Q8_0.gguf", "qwen35", 64, 28_000_000);
+        let smaller_model = model("Qwen3.8-9B-IQ3_S.gguf", "qwen35", 32, 12_000_000);
+
+        let mut c = Config { ctx_size: 65536, ..Default::default() };
+        let tuned_settings = ModelSettings {
+            ctx_size: Some(0),
+            extra_args: Some("-fitt 700 -ub 256".into()),
+            mmproj_on_cpu: true,
+            kv_cache: Some("q8_0".into()),
+            effort: Some("low".into()),
+            sampling: Sampling { temperature: Some(0.1), ..Default::default() },
+            ..Default::default()
+        };
+        c.models.insert(model_key(&tuned.path), tuned_settings.clone());
+        c.models.insert(model_key(&other_arch.path), ModelSettings { ctx_size: Some(4096), ..Default::default() });
+        let set_up = [tuned.clone(), other_arch.clone()];
+
+        c.model_path = Some(abliterated.path.clone());
+        c.set_up_selected_model_from(&set_up);
+        let ms = c.model_settings();
+        assert_eq!(c.effective_ctx(), 0);
+        assert_eq!(ms.extra_args.as_deref(), Some("-fitt 700 -ub 256"));
+        assert!(ms.mmproj_on_cpu);
+        assert_eq!(ms.kv_cache.as_deref(), Some("q8_0"));
+        assert_eq!(ms.settings_from.as_deref(), Some("Qwen3.8-27B-IQ3_S"));
+        // Sampling and effort stay this model's own (the family's recommendation).
+        assert_eq!(ms.sampling, recommended_sampling("qwen3.8").unwrap());
+        assert_eq!(ms.effort, None);
+        // Kept across saves; models set up already are left alone.
+        let c2: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(c2.model_settings(), ms);
+        c.set_up_selected_model_from(&[]);
+        assert_eq!(c.model_settings(), ms);
+        assert_eq!(c.models[&model_key(&tuned.path)], tuned_settings);
+
+        // A different quantization (size) or base model (shape) starts from the defaults.
+        for m in [&bigger_quant, &smaller_model] {
+            c.model_path = Some(m.path.clone());
+            c.set_up_selected_model_from(&set_up);
+            assert_eq!(c.model_settings().settings_from, None, "{}", m.name);
+            assert_eq!(c.effective_ctx(), 65536, "{}", m.name);
+        }
+        // The settings file of a model without the note doesn't mention it.
+        assert!(!toml::to_string(&c.models[&model_key(&tuned.path)]).unwrap().contains("settings_from"));
     }
 }

@@ -12,6 +12,7 @@ use std::io::Write as _;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+use super::gguf;
 use super::hf::{self, Variant};
 use crate::config::models_dir;
 
@@ -593,6 +594,25 @@ fn is_loadable_gguf(path: &Path) -> bool {
         Some(c) => &c[1] == "00001",
         None => true,
     }
+}
+
+/// The model among `candidates` with the same base model as `model`: the same
+/// network dimensions ([`gguf::ModelShape`]) and a total size within 5% (the same
+/// quantization level, so about the same VRAM). The closest in size wins. Only the
+/// headers of models that close in size are read.
+pub fn same_base_model<'a>(model: &Path, candidates: &'a [LocalModel]) -> Option<&'a LocalModel> {
+    let size = shard_total_size(model);
+    let mut near: Vec<&LocalModel> = candidates
+        .iter()
+        .filter(|c| c.path != model && size > 0 && c.size.abs_diff(size) * 20 <= size)
+        .collect();
+    if near.is_empty() {
+        return None;
+    }
+    let shape = gguf::cached_info(model)?.shape?;
+    near.sort_by_key(|c| c.size.abs_diff(size));
+    near.into_iter()
+        .find(|c| gguf::cached_info(&c.path).and_then(|i| i.shape).as_ref() == Some(&shape))
 }
 
 fn shard_total_size(first: &Path) -> u64 {

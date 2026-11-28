@@ -4033,6 +4033,122 @@ fn mtp_model_settings_and_server_flags() {
     h.kill_app_and_check_server_exits();
 }
 
+/// A GGUF file with an architecture and dimensions, padded (sparse) to `size` bytes.
+fn fake_gguf(path: &Path, arch: &str, layers: u32, size: u64) {
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(3u64.to_le_bytes());
+    let key = |b: &mut Vec<u8>, k: &str, ty: u32| {
+        b.extend((k.len() as u64).to_le_bytes());
+        b.extend(k.as_bytes());
+        b.extend(ty.to_le_bytes());
+    };
+    key(&mut b, "general.architecture", 8);
+    b.extend((arch.len() as u64).to_le_bytes());
+    b.extend(arch.as_bytes());
+    key(&mut b, &format!("{arch}.block_count"), 4);
+    b.extend(layers.to_le_bytes());
+    key(&mut b, &format!("{arch}.embedding_length"), 4);
+    b.extend(5120u32.to_le_bytes());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b).unwrap();
+    std::fs::File::options().write(true).open(path).unwrap().set_len(size).unwrap();
+}
+
+/// A model used for the first time starts from the server settings of a model
+/// already set up with the same base model (an abliterated copy of a tuned model),
+/// and Settings says where they came from. A different base model doesn't.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn new_model_takes_settings_of_its_base_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("data/models");
+    let base = models.join("test__Base-27B-GGUF/Base-27B-IQ3_S.gguf");
+    let abliterated = models.join("test__Base-27B-Abliterated-GGUF/Base-27B-Abliterated-IQ3_S.gguf");
+    let other = models.join("test__Other-27B-GGUF/Other-27B-IQ3_S.gguf");
+    fake_gguf(&base, "qwen35", 64, 40_000_000);
+    fake_gguf(&abliterated, "qwen35", 64, 40_400_000);
+    fake_gguf(&other, "llama", 80, 40_000_000);
+    let data: &'static str = Box::leak(dir.path().join("data").display().to_string().into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([("LLAMA_CODE_DATA_DIR", data)]));
+    let Some(mut h) = Harness::start(
+        "base-model-settings",
+        Opts { env, fresh_model_settings: true, ..Default::default() },
+    ) else {
+        return;
+    };
+    // The base model is selected and tuned.
+    h.stop_app();
+    let cfg: String = std::fs::read_to_string(&h.cfg_file)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("model_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(
+        &h.cfg_file,
+        format!(
+            "model_path = {:?}\n{cfg}\n\n[models.\"Base-27B-IQ3_S\"]\nctx_size = 0\nextra_args = \"-fitt 700 -ub 256\"\nvision = true\nmmproj_on_cpu = true\nmtp = true\nkv_cache = \"q8_0\"\n",
+            base.display().to_string()
+        ),
+    )
+    .unwrap();
+    h.launch_app();
+
+    let use_model = |name: &str| {
+        h.click_text(".side-item", "Models");
+        h.wait_js(
+            "models listed",
+            &format!("[...document.querySelectorAll('.row-title')].some(e => e.textContent === '{name}')"),
+            10,
+        );
+        h.js(&format!(
+            "[...document.querySelectorAll('.row')].find(r => r.querySelector('.row-title')?.textContent === '{name}').querySelector('.btn.primary').id = 'use-model'; return true;"
+        ));
+        h.click("#use-model");
+        h.wait_js(
+            "model active",
+            &format!("[...document.querySelectorAll('.row.active .row-title')].some(e => e.textContent === '{name}')"),
+            10,
+        );
+    };
+
+    use_model("Base-27B-Abliterated-IQ3_S");
+    let ms = h.model_cfg().expect("settings stored on first use");
+    assert_eq!(ms["settings_from"].as_str(), Some("Base-27B-IQ3_S"), "{ms:?}");
+    assert_eq!(ms["ctx_size"].as_integer(), Some(0));
+    assert_eq!(ms["extra_args"].as_str(), Some("-fitt 700 -ub 256"));
+    assert_eq!(ms["kv_cache"].as_str(), Some("q8_0"));
+    assert_eq!(ms["mmproj_on_cpu"].as_bool(), Some(true));
+
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js("model section", "!!document.querySelector('#ctx-size')", 10);
+    assert!(
+        h.js_bool("[...document.querySelectorAll('.settings-content .set-desc')].some(e => e.textContent.endsWith('Server settings copied from Base-27B-IQ3_S, the same base model.'))"),
+        "Settings names the model the settings came from"
+    );
+    assert!(h.js_bool("document.querySelector('#ctx-size').value === '0'"));
+    assert!(h.js_bool("document.querySelector('#kv-cache .on').textContent === 'q8_0'"));
+    assert!(h.js_bool("document.querySelector('#extra-args').value === '-fitt 700 -ub 256'"));
+    h.screenshot("copied-settings");
+    h.key("Escape");
+    h.wait_js("dialog closed", "!document.querySelector('.settings-modal')", 5);
+
+    // Another base model starts from the defaults, without the note.
+    use_model("Other-27B-IQ3_S");
+    let ms = h.model_cfg().expect("settings stored on first use");
+    assert!(ms.get("settings_from").is_none() && ms.get("ctx_size").is_none(), "{ms:?}");
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js("model section", "!!document.querySelector('#ctx-size')", 10);
+    assert!(h.js_bool("!document.querySelector('.settings-content').textContent.includes('copied from')"));
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model with an MTP head; run with --ignored"]
 fn mtp_drafts_and_speed_shown() {

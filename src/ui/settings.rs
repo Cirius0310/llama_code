@@ -203,6 +203,13 @@ fn ModelSection(q: String) -> Element {
     };
     let name = model_key(&model);
     let ms = cfg.model_settings();
+    let model_desc = match &ms.settings_from {
+        Some(from) => format!(
+            "{}. Server settings copied from {from}, the same base model.",
+            model.display()
+        ),
+        None => model.display().to_string(),
+    };
     let mmproj = find_mmproj(&model);
     let vision_desc = match &mmproj {
         Some(p) => format!("Loads {} so the model can read images.", p.file_name().unwrap().to_string_lossy()),
@@ -262,7 +269,7 @@ fn ModelSection(q: String) -> Element {
     };
     rsx! {
         Heading { title: "Model", q: q.clone() }
-        Row { title: "{name}", desc: "{model.display()}", q: q.clone(),
+        Row { title: "{name}", desc: "{model_desc}", q: q.clone(),
             button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Change…" }
         }
         Row { title: "Context size", desc: "Tokens the model can see at once (-c). 0 picks the largest context that keeps the whole model in VRAM (at least {AUTO_CTX_MIN}). Empty uses the default ({ctx_default}).", q: q.clone(),

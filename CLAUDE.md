@@ -78,7 +78,12 @@ with an NVIDIA GPU.
   state per slot), KV cache type, `--spec-type draft-mtp` plus `--spec-draft-n-ubatch 64` for GGUFs
   with an MTP head, detected in `models/gguf.rs`), `client.rs`
   (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`).
-- `src/models/`: Hugging Face search/downloads, GGUF metadata.
+- `src/models/`: Hugging Face search/downloads, GGUF metadata. A model used for the first time
+  (`Config::set_up_selected_model`) copies the server settings of a model already set up with
+  the same base model (`download::same_base_model`: same `gguf::ModelShape` and size within 5%,
+  e.g. an abliterated copy); `ModelSettings::settings_from` names it in Settings. Without them
+  a fixed context that doesn't fit makes `--fit` move layers to the CPU (Qwen3.8 27B: 9 tok/s
+  instead of 100).
 - `src/ui/`: `mod.rs` (launch, root `App`), `state.rs` (signals), `actions.rs` (sending, runs,
   wake-ups, rewind/edit; one run at a time in the whole app (`AppState::live`, the server has one
   slot), but any session can be opened meanwhile: the running session's state is parked

@@ -198,6 +198,31 @@ pub struct ModelInfo {
     pub sampling: crate::config::Sampling,
     /// The file has a multi-token prediction head for speculative decoding.
     pub mtp: bool,
+    /// The network's dimensions, the same for every quantization and fine-tune of
+    /// one base model.
+    pub shape: Option<ModelShape>,
+}
+
+/// Dimensions that tell base models apart: fine-tunes, abliterated copies and
+/// quantizations of one model share them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelShape {
+    pub architecture: String,
+    /// Blocks without the multi-token prediction ones (quantizers keep or strip those).
+    pub layers: u64,
+    pub embedding: u64,
+    pub experts: u64,
+}
+
+fn model_shape(meta: &HashMap<String, MetaValue>, arch: Option<&str>) -> Option<ModelShape> {
+    let arch = arch?;
+    let num = |k: &str| meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f64()).map(|v| v as u64);
+    Some(ModelShape {
+        architecture: arch.to_string(),
+        layers: num("block_count")?.saturating_sub(num("nextn_predict_layers").unwrap_or(0)),
+        embedding: num("embedding_length")?,
+        experts: num("expert_count").unwrap_or(0),
+    })
 }
 
 pub fn model_info(path: &Path) -> Result<ModelInfo> {
@@ -231,6 +256,7 @@ pub fn model_info(path: &Path) -> Result<ModelInfo> {
     let mtp = has_mtp_head(&meta, arch.as_deref(), &tensors);
     Ok(ModelInfo {
         mtp,
+        shape: model_shape(&meta, arch.as_deref()),
         architecture: arch,
         context_length: ctx,
         effort_levels,
@@ -335,6 +361,29 @@ pub fn effort_levels(template: &str) -> (Vec<String>, Option<String>) {
         vec!["low".into(), "medium".into(), "high".into()],
         Some("medium".into()),
     )
+}
+
+/// A GGUF header with an architecture and the dimensions in [`ModelShape`], for tests.
+#[cfg(test)]
+pub fn test_header(arch: &str, layers: u32, embedding: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(3u64.to_le_bytes());
+    let key = |b: &mut Vec<u8>, k: &str, ty: u32| {
+        b.extend((k.len() as u64).to_le_bytes());
+        b.extend(k.as_bytes());
+        b.extend(ty.to_le_bytes());
+    };
+    key(&mut b, "general.architecture", 8);
+    b.extend((arch.len() as u64).to_le_bytes());
+    b.extend(arch.as_bytes());
+    key(&mut b, &format!("{arch}.block_count"), 4);
+    b.extend(layers.to_le_bytes());
+    key(&mut b, &format!("{arch}.embedding_length"), 4);
+    b.extend(embedding.to_le_bytes());
+    b
 }
 
 #[cfg(test)]

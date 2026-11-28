@@ -1056,8 +1056,10 @@ pub fn start_download(app: AppState, variant: Variant) {
                     .as_ref()
                     .is_none_or(|p| !p.is_file());
                 if no_model {
-                    config.write().model_path = Some(path);
-                    let _ = config.read().save();
+                    let mut c = config.write();
+                    c.model_path = Some(path);
+                    c.set_up_selected_model();
+                    let _ = c.save();
                 }
             }
             Ok(Err(e)) => d.error = Some(e.to_string()),
@@ -1073,8 +1075,9 @@ pub fn select_model(app: AppState, path: PathBuf) {
     {
         let mut c = config.write();
         c.model_path = Some(path);
-        // First use: store the recommended sampling for this model family.
-        let _ = c.model_settings_mut();
+        // First use: store the recommended sampling for this model family, and the
+        // server settings of the same base model if one is set up already.
+        c.set_up_selected_model();
     }
     app.save_config();
 }
