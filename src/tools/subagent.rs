@@ -85,7 +85,7 @@ impl Role {
 pub fn definition() -> Value {
     super::tool(
         NAME,
-        "Hand a task to a subagent: a helper that starts with an empty context, works with its own tool calls and returns only its report, so its searching and reading doesn't fill your context. Types: `explore` (read-only: finds code, explains how something works, answers questions about the project or the web) and `general` (can also edit files and run commands, for a self-contained task). The subagent knows nothing of this conversation: write a complete brief with the goal, what you already know (paths, names) and what the report should contain. Subagents run one at a time. Don't use one for a file you can read directly or a single search.",
+        "Hand a task to a subagent: a helper that starts with an empty context, works with its own tool calls and returns only its report, so its searching and reading doesn't fill your context. Use it first for questions that span several files (how does X work, where is Y handled, what uses Z) instead of reading them yourself. Types: `explore` (read-only: finds code, explains how something works, answers questions about the project or the web) and `general` (can also edit files and run commands, for a self-contained task). The subagent knows nothing of this conversation: write a complete brief with the goal, what you already know (paths, names) and what the report should contain. Subagents run one at a time. Don't use one for a file you can read directly or a single search.",
         json!({"type":"object","properties":{
             "description":{"type":"string","description":"A short title for the task (3-6 words)"},
             "prompt":{"type":"string","description":"The complete brief for the subagent"},

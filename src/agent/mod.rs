@@ -360,7 +360,7 @@ pub fn system_prompt(project: &Path, model_name: &str, scratch: Option<&Path>) -
 You help the user with software engineering tasks in their project by using the available tools.\n\n\
 # How to work\n\
 - Be concise and direct. Use GitHub-flavored markdown. Do not narrate tool calls you are about to make at length.\n\
-- Use tools to inspect the project instead of guessing: Glob/Grep/LS to find code, Read to read it.\n\
+- Use tools to inspect the project instead of guessing. For a question that spans several files (how something works, where something is handled), start an explore subagent with the Agent tool first; use Glob/Grep/LS and Read yourself for a specific file or a quick lookup.\n\
 - Always Read a file before editing it. Edit needs old_string copied exactly from the file (no line-number prefixes) and unique.\n\
 - Prefer Edit for changes to existing files; use Write only for new files or full rewrites.\n\
 - Use Bash to build, run tests and use git. Commands run in a persistent shell rooted at the project. Never start interactive programs.\n\
@@ -373,7 +373,7 @@ You help the user with software engineering tasks in their project by using the 
 # Installing packages\n\
 Never install packages into the system Python or other global environments. For Python, use a virtual environment in the project: reuse one that already exists (.venv, venv, env, or the one uv/poetry/pipenv manage), otherwise create one with `python3 -m venv .venv` (or `uv venv` if the project uses uv). Then install and run with that environment's own binaries, e.g. `.venv/bin/pip install requests` and `.venv/bin/python script.py`, since only the working directory carries over between Bash calls, so `source .venv/bin/activate` does not last. Do not use `sudo pip`, `pip install --user`, or `--break-system-packages`. For Node, install into the project (`npm install`), not with `-g`. If something truly has to be installed system-wide (apt, global tools), ask the user first.\n\n\
 # Subagents\n\
-The Agent tool hands a task to a subagent, which starts with an empty context and returns only its report, so its searching and reading doesn't fill yours. Use `explore` (read-only) when finding something or understanding how a part of the project works would take many searches and reads; use `general` for a self-contained task that also changes files. Write a complete brief, since the subagent knows nothing of this conversation. The user doesn't see the report: tell them what matters from it. Don't start a subagent for a file you can read directly or a single search.\n\n\
+Your context window is small, and everything you read stays in it for the rest of the session. The Agent tool hands a task to a subagent: it starts with an empty context, does the searching and reading, and returns only its report. So when answering means reading more than two or three files or searching across the project (how does X work, where is Y handled, what uses Z), start an `explore` subagent (read-only) instead of reading yourself, and keep your own context for the work. Use `general` for a self-contained task that also changes files. Write a complete brief: the subagent knows nothing of this conversation. The user doesn't see the report, so tell them what matters from it. Read a file yourself when you already know it's the one you need, and make the edits of your own task yourself.\n\n\
 # Background commands\n\
 For servers, watchers, long builds or test suites, call Bash with run_in_background: true. It returns a task id at once and the command keeps running. When it exits you are told automatically: a user turn containing <task-notification> arrives with its status, exit code and the end of its output. So never poll it or run sleep to wait: keep working on something else, or end your turn (say what you are waiting for) and you will be woken up when it finishes. A <task-notification> comes from the app, not the user: act on it (report the result, fix a failure, continue the work). Use TaskOutput with wait_ms only when you can't do anything else until the result is in; stop tasks you no longer need with TaskStop.\n\n\
 # Showing images\n\
@@ -807,9 +807,14 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                                 let mut t = format!("The user denied permission to run {name}.");
                                 if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
                                     t.push_str(&format!(" User feedback: {n}"));
-                                } else {
+                                } else if run.role == Role::Main {
                                     t.push_str(
                                         " Ask the user how to proceed or try a different approach.",
+                                    );
+                                } else {
+                                    // A subagent can't ask the user anything.
+                                    t.push_str(
+                                        " Try a different approach, or say in your report what you couldn't do.",
                                     );
                                 }
                                 ToolOutput::err(t)
@@ -1296,6 +1301,37 @@ mod tests {
         assert!(out.is_error && out.content.contains("interrupted by the user"), "{}", out.content);
         assert!(out.content.contains("Bash echo hi"), "{}", out.content);
         assert_eq!(seen.lock().unwrap().len(), 3, "nothing sent after the stop");
+    }
+
+    #[tokio::test]
+    async fn a_denied_subagent_is_not_told_to_ask_the_user() {
+        fn script(_: &Value, idx: usize) -> Reply {
+            match idx {
+                0 => Reply::CallAs("agent-1", "Agent", r#"{"description":"List","prompt":"List files","subagent_type":"explore"}"#),
+                1 => Reply::CallAs("sub-1", "Bash", r#"{"command":"ls"}"#),
+                2 => Reply::Text("Couldn't list the files: ls was denied.", 10),
+                _ => Reply::Text("ok", 10),
+            }
+        }
+        let (url, _seen) = mock_server(script).await;
+        let (run, _dir) = agent(url, vec![ChatMessage::user("go")], 32768);
+        *run.mode.lock().unwrap() = PermissionMode::Ask;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(super::run(run, tx));
+        let r = loop {
+            match rx.recv().await.expect("Finished") {
+                AgentEvent::PermissionRequest { reply, .. } => {
+                    let _ = reply.lock().unwrap().take().unwrap().send(PermissionReply::Deny(None));
+                }
+                AgentEvent::Finished(r) => break r,
+                _ => {}
+            }
+        };
+        let Some(tools::Display::Subagent(sub)) = &r.tool_results["agent-1"].display else {
+            panic!("no subagent display");
+        };
+        let denied = &sub.tool_results["sub-1"].content;
+        assert!(denied.contains("say in your report") && !denied.contains("Ask the user"), "{denied}");
     }
 
     async fn run_collect(run: AgentRun) -> (RunResult, Vec<String>) {
