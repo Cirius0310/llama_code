@@ -1199,6 +1199,146 @@ fn terminal_pane_runs_commands() {
 
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn terminal_runs_interactive_programs() {
+    let h = Harness::start("terminal-pty", Opts::default()).unwrap();
+    h.click(".tb-btn[title=Terminal]");
+    h.wait_js("terminal pane", "!!document.querySelector('.term-input')", 10);
+    h.click(".term-input");
+    // Run a command and wait until it shows `text` with the keys going to it.
+    let run_until = |cmd: &str, what: &str, text: &str| {
+        h.term_type(cmd);
+        h.key("Return");
+        h.wait_js(
+            what,
+            &format!(
+                "document.activeElement?.id === 'term-keys' && (document.querySelector('.term-live')?.textContent ?? '').includes({})",
+                serde_json::to_string(text).unwrap()
+            ),
+            15,
+        );
+    };
+    let finished_with = |what: &str, text: &str| {
+        h.wait_js(
+            what,
+            &format!(
+                "!document.querySelector('.term-live') && !document.querySelector('.term-input-row.hidden') && [...document.querySelectorAll('.term-out')].some(e => e.textContent.includes({}))",
+                serde_json::to_string(text).unwrap()
+            ),
+            15,
+        );
+    };
+
+    // A prompt: the answer typed in the pane reaches the program.
+    run_until("read -p 'name? ' n; echo \"hello [$n]\"", "prompt shown", "name? ");
+    assert!(h.js_bool("!!document.querySelector('.term-live .term-cursor')"), "cursor after the prompt");
+    h.type_text("llama");
+    h.key("Return");
+    finished_with("answer read", "hello [llama]");
+
+    // A password isn't shown.
+    run_until("read -s -p 'secret: ' s; echo; echo \"got ${#s} chars\"", "password prompt", "secret: ");
+    h.type_text("hunter2");
+    h.key("Return");
+    finished_with("password read", "got 7 chars");
+    assert!(!h.js_bool("document.querySelector('.term-inner').textContent.includes('hunter2')"));
+
+    // Pasted text (it comes through the key catcher's input event).
+    run_until("read -p 'paste? ' p; echo \"pasted [$p]\"", "paste prompt", "paste? ");
+    h.js("const t = document.getElementById('term-keys'); t.value = 'from-clipboard\\n'; t.dispatchEvent(new Event('input', {bubbles: true})); return true;");
+    finished_with("paste read", "pasted [from-clipboard]");
+
+    // A REPL, ended with Ctrl+D.
+    run_until("python3 -q", "python prompt", ">>> ");
+    h.type_text("6*7");
+    h.key("Return");
+    h.wait_js(
+        "python answer",
+        "(document.querySelector('.term-live')?.textContent ?? '').includes('42')",
+        15,
+    );
+    h.screenshot("repl");
+    h.key("ctrl+d");
+    finished_with("python ended", "42");
+
+    // An interactive shell inside (job control, its own prompt).
+    run_until("PS1='inner$ ' bash --norc --noprofile -i", "inner shell", "inner$ ");
+    h.type_text("echo $((20+22))x");
+    h.key("Return");
+    h.wait_js(
+        "inner shell answer",
+        "(document.querySelector('.term-live')?.textContent ?? '').includes('42x')",
+        15,
+    );
+    h.type_text("exit");
+    h.key("Return");
+    finished_with("inner shell ended", "42x");
+
+    // Colors.
+    h.term_type("printf '\\e[32mgreen-text\\e[0m plain\\n'");
+    h.key("Return");
+    h.wait_js(
+        "colored output",
+        "[...document.querySelectorAll('.term-out span')].some(s => s.textContent === 'green-text' && s.getAttribute('style').includes('--ansi-2'))",
+        15,
+    );
+
+    // The terminal is as wide as the pane (in characters).
+    h.term_type("stty size");
+    h.key("Return");
+    h.wait_js(
+        "size printed",
+        "[...document.querySelectorAll('.term-out')].some(e => /^\\d+ \\d+$/.test(e.textContent.trim()))",
+        15,
+    );
+    let size = h.js(
+        "const out = [...document.querySelectorAll('.term-out')].map(e => e.textContent.trim()).filter(t => /^\\d+ \\d+$/.test(t)).pop();
+         const m = document.getElementById('term-measure').getBoundingClientRect();
+         const inner = document.querySelector('.term-inner'); const cs = getComputedStyle(inner);
+         const w = inner.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+         return [out, Math.floor(w / (m.width / 10))];",
+    );
+    let printed: Vec<u64> = size[0].as_str().unwrap().split(' ').map(|n| n.parse().unwrap()).collect();
+    assert_eq!(printed[1], size[1].as_u64().unwrap(), "columns: {size}");
+    assert!(printed[0] >= 10, "rows: {size}");
+
+    // A full-screen program fills the pane and leaves nothing behind.
+    h.term_type("seq 1 500 > nums.txt; less nums.txt; echo after-less");
+    h.key("Return");
+    h.wait_js(
+        "less shown",
+        "document.activeElement?.id === 'term-keys' && !!document.querySelector('.term-live.alt') && document.querySelector('.term-live.alt').textContent.includes('12')",
+        15,
+    );
+    // Its rows and the command line above them fit the pane.
+    assert!(
+        h.js_bool(
+            "document.querySelector('.term-live.alt').getBoundingClientRect().height + document.querySelector('.term-live').closest('.term-entry').querySelector('.term-cmd').getBoundingClientRect().height <= document.querySelector('.term-scroll').clientHeight"
+        ),
+        "full-screen program taller than the pane"
+    );
+    h.screenshot("less");
+    h.key("space");
+    h.wait_js(
+        "less paged",
+        "(document.querySelector('.term-live.alt')?.textContent ?? '').includes(String(document.querySelectorAll('.term-live.alt .term-row').length * 2 - 2))",
+        10,
+    );
+    h.key("q");
+    finished_with("less quit", "after-less");
+    assert!(!h.js_bool("[...document.querySelectorAll('.term-out')].pop().textContent.includes('\\n12\\n')"), "less's screen left behind");
+    h.screenshot("after");
+
+    // A flood of output keeps the end.
+    let t = Instant::now();
+    h.term_type("seq 1 100000");
+    h.key("Return");
+    finished_with("flood ended", "\n100000");
+    assert!(t.elapsed() < Duration::from_secs(20), "flood took {:?}", t.elapsed());
+    assert!(h.js_bool("[...document.querySelectorAll('.term-out')].pop().textContent.trim().endsWith('99999\\n100000')"));
+}
+
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
 fn navigation_pages_panes_and_menus() {
     let h = Harness::start("navigation", Opts::default()).unwrap();
 

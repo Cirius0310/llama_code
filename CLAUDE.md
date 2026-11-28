@@ -103,6 +103,16 @@ with an NVIDIA GPU.
   whose `kind` picks its motion in `style.css`: work, think, build; `.shimmer` sweeps the status
   text beside it; keep the dots' sizes whole pixels, WebKit cuts off composited layers at
   fractional ones).
+- `src/pty.rs`: the Terminal pane's commands (`ui/panes/terminal.rs`) run in a pseudo-terminal
+  (a new session with the pty as controlling terminal, `TERM=xterm-256color`, pagers left as
+  the user has them), so prompts, `sudo`, REPLs and full-screen programs work there; the model's Bash tool
+  still has no terminal. A `vt100` parser keeps the screen (answers cursor-position and
+  device-attribute queries itself); the pane draws `Pty::view` (rows keyed by line number,
+  redrawn at most every 8 ms through `pty::subscribe`) and sends keys (`terminal::key_bytes`,
+  xterm encoding; Ctrl+C is `^C` to the program, the Interrupt button kills). Pastes and
+  composed characters reach the hidden `#term-keys` textarea and come back through `TERM_JS`,
+  which also reports the pane's size in cells (`pty::set_size`, SIGWINCH). Each screen starts
+  with a hidden row standing for the command line (dropped unless written to).
 - `src/scratch.rs`: the scratchpad, a folder per session (`<sessions>/scratch/<id>`) for the
   model's temporary files. The system prompt names it; Write/Edit inside it run without asking
   in every mode (`permissions::decide_call`; `contains` refuses `..` and resolves symlinks);

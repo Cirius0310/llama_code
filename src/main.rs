@@ -5,6 +5,7 @@ mod file_history;
 mod install;
 mod llama;
 mod models;
+mod pty;
 mod scratch;
 mod session;
 mod single;

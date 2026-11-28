@@ -12,6 +12,9 @@ input, textarea, select { font: inherit; color: inherit; }
   --clay: #d97757; --clay-hover: #e08463; --blue: #4a8fe7; --green: #6cc070; --red: #f07a6a; --amber: #e2b04a;
   --code: #252525; --code-line: #2c2c2c; --add-bg: #273526; --add-bar: #4f9a4b; --del-bg: #3a2624; --del-bar: #b9564a;
   --ring-track: #3a3a3a; --menu: #2b2b2b; --shadow: 0 10px 34px rgba(0,0,0,.45);
+  /* Terminal colors 0-15 (src/pty.rs) */
+  --ansi-0: #3a3a3a; --ansi-1: #f07a6a; --ansi-2: #6cc070; --ansi-3: #e2b04a; --ansi-4: #4a8fe7; --ansi-5: #c678dd; --ansi-6: #56b6c2; --ansi-7: #c8c8c8;
+  --ansi-8: #6f6f6f; --ansi-9: #ff9586; --ansi-10: #8bd88e; --ansi-11: #f0c86a; --ansi-12: #6fa8f5; --ansi-13: #d7a0e8; --ansi-14: #7fd0da; --ansi-15: #f0f0f0;
 }
 .theme-light {
   --bg: #faf9f7; --side: #f2f1ee; --raised: #efeeea; --field: #ffffff; --hover: #ecebe7; --active: #e6e5e1;
@@ -19,6 +22,8 @@ input, textarea, select { font: inherit; color: inherit; }
   --clay: #c96442; --clay-hover: #b85a3b; --blue: #2f74d0; --green: #3e8e41; --red: #c8463a; --amber: #a87a14;
   --code: #f3f2ef; --code-line: #e9e8e4; --add-bg: #e4f2e2; --add-bar: #4f9a4b; --del-bg: #f8e3e0; --del-bar: #c8463a;
   --ring-track: #d9d7d1; --menu: #ffffff; --shadow: 0 10px 34px rgba(0,0,0,.14);
+  --ansi-0: #1f1f1f; --ansi-1: #c8463a; --ansi-2: #3e8e41; --ansi-3: #a87a14; --ansi-4: #2f74d0; --ansi-5: #a347ba; --ansi-6: #1f8a99; --ansi-7: #8a8a8a;
+  --ansi-8: #6e6e6e; --ansi-9: #e0584a; --ansi-10: #4fa152; --ansi-11: #b88a1c; --ansi-12: #4a8fe7; --ansi-13: #b65bcb; --ansi-14: #2aa0b0; --ansi-15: #b0b0b0;
 }
 
 .app { position: relative; display: flex; flex-direction: column; height: 100vh; background: var(--bg); color: var(--text); }
@@ -731,10 +736,16 @@ select.input { appearance: none; -webkit-appearance: none; }
 .term-out.err { color: var(--red); }
 .term-running { display: inline-block; width: 8px; height: 15px; background: var(--text-2); vertical-align: text-bottom; animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
+/* A running command's screen: a row per line, the block cursor on a cell. */
+.term-row { min-height: 1.5em; }
+.term-live.alt { white-space: pre; overflow: hidden; }
+.term-running.term-cursor { display: inline; width: auto; height: auto; vertical-align: baseline; color: var(--bg); animation: term-blink 1s steps(1) infinite; }
+@keyframes term-blink { 50% { background: transparent; color: inherit; } }
+.term-measure { position: absolute; visibility: hidden; white-space: pre; display: inline-block; pointer-events: none; }
 .term-input-row { display: flex; align-items: baseline; white-space: pre; }
 .term-input-row.hidden { display: none; }
 .term-input { flex: 1; min-width: 40px; background: transparent; border: none; outline: none; padding: 0; font-family: inherit; font-size: inherit; line-height: inherit; color: var(--text); caret-color: var(--text); }
-.term-keys { position: absolute; width: 1px; height: 1px; opacity: 0; outline: none; }
+.term-keys { position: absolute; left: 16px; bottom: 16px; width: 1px; height: 1px; padding: 0; border: none; opacity: 0; outline: none; resize: none; overflow: hidden; }
 
 /* ---------- Files ---------- */
 .files-only { padding: 0; display: flex; flex-direction: column; }

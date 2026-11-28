@@ -34,21 +34,27 @@ const SCRIPT_VAR: &str = "__LLAMA_CODE_SCRIPT";
 /// command (models killed their own shell that way, losing the rest of the
 /// command and its output). The shell unsets the variable before running it, so
 /// the commands don't inherit it.
-fn shell(script: String, cwd: &std::path::Path) -> Command {
+pub(crate) fn shell_base(script: String, cwd: &std::path::Path) -> Command {
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
         .arg(format!("eval \"unset {SCRIPT_VAR}; ${SCRIPT_VAR}\""))
         .env(SCRIPT_VAR, script)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+/// [`shell_base`] for the model's commands: no input, output in a pipe.
+fn shell(script: String, cwd: &std::path::Path) -> Command {
+    let mut cmd = shell_base(script, cwd);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         // The script sends stderr to stdout itself (`exec 2>&1`).
         .stderr(Stdio::null())
         .env("TERM", "dumb")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
-        .process_group(0)
-        .kill_on_drop(true);
+        .process_group(0);
     cmd
 }
 
@@ -178,7 +184,7 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
 }
 
 /// "signal 15 (SIGTERM)" for the common ones.
-fn signal_name(signal: Option<i32>) -> String {
+pub(crate) fn signal_name(signal: Option<i32>) -> String {
     let Some(n) = signal else {
         return "a signal".into();
     };

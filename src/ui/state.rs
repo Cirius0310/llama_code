@@ -298,7 +298,8 @@ pub struct TermEntry {
     pub command: String,
     /// Prompt directory when the command was typed.
     pub cwd: String,
-    pub output: Option<String>,
+    /// `None` while the command runs.
+    pub output: Option<crate::pty::Output>,
     pub is_error: bool,
 }
 
