@@ -90,18 +90,28 @@ pub fn render(query: &str, page: u32, p: &Page) -> String {
         }
         s.push(']');
     } else {
-        let excerpt: String = p.text.chars().take(EXCERPT).collect();
+        let text = link_texts(&p.text);
+        let excerpt: String = text.chars().take(EXCERPT).collect();
         s.push_str("Google's page showed no results that could be read (nothing matched, or Google changed its page). What the page shows:\n\n");
         if excerpt.trim().is_empty() {
             s.push_str("(no text)");
         } else {
             s.push_str(&excerpt);
-            if p.text.chars().count() > EXCERPT {
+            if text.chars().count() > EXCERPT {
                 s.push_str("\n[…]");
             }
         }
     }
     s
+}
+
+/// Markdown links reduced to their text: Google's tab and menu links carry
+/// addresses of hundreds of characters, which filled the excerpt of a page
+/// without results before it got to what the page says.
+fn link_texts(text: &str) -> std::borrow::Cow<'_, str> {
+    static LINK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    LINK.get_or_init(|| regex::Regex::new(r"\[([^\]\n]*)\]\([^)\s]*\)").unwrap())
+        .replace_all(text, "$1")
 }
 
 fn render_failure(query: &str, f: &Failure) -> String {
@@ -164,6 +174,11 @@ mod tests {
     fn pages_without_results_are_shown() {
         let s = render("zzqx", 1, &page("Your search - zzqx - did not match any documents."));
         assert!(s.contains("no results that could be read") && s.contains("did not match any documents"), "{s}");
+        // Links show as their text, so long addresses don't push the message out.
+        let tabs = format!("[AI Mode](/search?q=zzqx&{0})\n\n[Videos](/search?q=zzqx&{0})\n\n", "sxsrf=AKL5y&fbs=ACAhT".repeat(80));
+        let s = render("zzqx", 1, &page(&format!("{}Your search - zzqx - did not match any documents.", tabs.repeat(3))));
+        assert!(s.contains("AI Mode\n\nVideos") && !s.contains("sxsrf"), "{s}");
+        assert!(s.contains("did not match any documents"), "{s}");
         let long = render("x", 1, &page(&"y".repeat(EXCERPT + 10)));
         assert!(long.ends_with("[…]"));
         assert!(render("x", 1, &page("")).contains("(no text)"));

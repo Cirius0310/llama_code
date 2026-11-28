@@ -4714,6 +4714,12 @@ fn serve_chat(
             let (ctype, body) = match path.as_str() {
                 "/health" => ("application/json", r#"{"status":"ok"}"#.to_string()),
                 "/props" => ("application/json", r#"{"default_generation_settings":{"n_ctx":52000}}"#.to_string()),
+                // A token per character.
+                "/tokenize" => {
+                    let req: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+                    let n = req["content"].as_str().map_or(0, |t| t.chars().count());
+                    ("application/json", serde_json::json!({ "tokens": vec![0; n] }).to_string())
+                }
                 "/v1/chat/completions" => {
                     let req: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
                     seen.lock().unwrap().push(req.clone());
@@ -5033,6 +5039,62 @@ fn thinking_cut_off_is_retried() {
         .map(|m| m["kind"].as_str())
         .collect();
     assert_eq!(kinds, [None, Some("cut-off"), Some("note"), None]);
+}
+
+/// A tool result is cut to fit a sixth of the window in tokens (counted by the
+/// server), not only to 30,000 characters: 10,000 characters of Japanese are
+/// 10,000 tokens to the fake server, over the 8,666 of its 52k window.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn long_tool_output_is_cut_to_fit_the_window() {
+    use serde_json::json;
+    let (port, seen) = serve_chat(|req, idx| {
+        if req.get("tools").is_none() {
+            return sse(&text_chunks("Legend"));
+        }
+        match idx {
+            0 => sse(&call_chunks(
+                "call_dump",
+                "Bash",
+                json!({"command": "for i in $(seq 2000); do printf '伝説の少女'; done", "description": "Print the legend"}),
+            )),
+            _ => sse(&text_chunks("Printed it.")),
+        }
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(h) = Harness::start("output-cut", Opts { mode: "bypass", with_model: true, env, ..Default::default() }) else {
+        return;
+    };
+    h.send_prompt("Print the legend.");
+    h.wait_idle(30);
+    h.wait_js("final reply", "document.querySelector('.transcript')?.textContent.includes('Printed it.')", 10);
+
+    // The model got the cut output: head and tail, under the budget.
+    let reqs: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r.get("tools").is_some()).cloned().collect();
+    assert_eq!(reqs.len(), 2);
+    let tool = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .expect("tool result sent")
+        .to_string();
+    assert!(tool.starts_with("伝説の少女") && tool.ends_with("伝説の少女"), "head and tail kept");
+    let kept = tool.chars().filter(|c| !c.is_ascii()).count();
+    assert!((7000..=8666).contains(&kept), "{kept} characters kept");
+    assert!(tool.contains(&format!("[{} characters truncated]", 10_000 - kept)), "{}", tool.chars().take(60).collect::<String>());
+
+    // The transcript shows the same, with the marker.
+    h.js("document.querySelectorAll('.tool-group > .muted-line').forEach(b => { if (!b.parentElement.querySelector('.tg-panel')) b.click(); }); return true;");
+    h.js("document.querySelectorAll('.step:not(.has-image):not(.thought)').forEach(s => { if (!s.querySelector('.step-body')) s.querySelector('.step-head').click(); }); return true;");
+    h.wait_js(
+        "cut output shown",
+        "[...document.querySelectorAll('.step-body')].some(b => b.textContent.includes('characters truncated'))",
+        10,
+    );
+    h.screenshot("cut-output");
 }
 
 /// With an automatic context size, the ring and the session details show

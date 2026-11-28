@@ -968,10 +968,39 @@ fn plan_note(run: &AgentRun, in_plan: bool) -> Option<ChatMessage> {
 
 /// Run a tool. History reads the conversation, which the agent loop owns.
 async fn execute(run: &AgentRun, name: &str, raw_args: &str, args: &Value) -> ToolOutput {
-    if name == "History" {
-        return history::run(&run.messages, args);
-    }
-    tools::execute(name, raw_args, &run.ctx).await
+    let out = if name == "History" {
+        history::run(&run.messages, args)
+    } else {
+        tools::execute_uncut(name, raw_args, &run.ctx).await
+    };
+    fit_output(out, &run.base_url, run.n_ctx).await
+}
+
+/// Cut a tool result to [`tools::MAX_OUTPUT_CHARS`] and to
+/// [`compact::output_budget`] tokens. Characters alone don't say how much of the
+/// window a result takes: 30,000 of English output are about 9k tokens, of a hex
+/// dump or of Japanese 20–30k, half of a 60k window in one result (two
+/// compactions in a row followed each such result). llama-server counts the
+/// tokens; [`compact::rough_tokens`] guesses when it can't.
+async fn fit_output(mut out: ToolOutput, base_url: &str, n_ctx: u64) -> ToolOutput {
+    let budget = compact::output_budget(n_ctx);
+    let cut = tools::truncate(&out.content, tools::MAX_OUTPUT_CHARS);
+    // No text is more tokens than bytes.
+    let keep = if cut.len() <= budget {
+        tools::MAX_OUTPUT_CHARS
+    } else {
+        let tokens = match client::count_tokens(base_url, &cut).await {
+            Ok(n) => n,
+            Err(_) => compact::rough_tokens(&cut),
+        };
+        compact::chars_in_budget(cut.chars().count(), tokens, budget).min(tools::MAX_OUTPUT_CHARS)
+    };
+    out.content = if keep < tools::MAX_OUTPUT_CHARS {
+        tools::truncate(&out.content, keep)
+    } else {
+        cut
+    };
+    out
 }
 
 /// Should a proactive compaction run, given the estimate when it last failed?
@@ -1103,6 +1132,18 @@ mod tests {
                     }
                     let req: Value =
                         serde_json::from_slice(&buf[body_start..body_start + len]).unwrap();
+                    if head.starts_with("post /tokenize ") {
+                        // A dense tokenizer: a token per byte.
+                        let n = req["content"].as_str().map_or(0, str::len);
+                        let body = json!({ "tokens": vec![0; n] }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                        return;
+                    }
                     let idx = {
                         let mut v = seen.lock().unwrap();
                         v.push(req.clone());
@@ -2074,5 +2115,45 @@ mod tests {
         assert!(next.contains("SUMMARY-MARKER"));
         assert!(next.contains("make step11"), "latest step kept");
         assert!(!next.contains("THINK"), "kept steps go without their thinking");
+    }
+
+    #[tokio::test]
+    async fn tool_output_is_cut_to_a_sixth_of_the_window_in_tokens() {
+        // The mock's tokenizer makes a token of every byte: 12,000 digits are
+        // 12,000 tokens, over the 5,461 a 32k window allows one result.
+        let (url, seen) = mock_server(|_, idx| match idx {
+            0 => Reply::CallAs("dump-1", "Bash", r#"{"command":"head -c 12000 /dev/zero | tr '\\0' 7"}"#),
+            _ => Reply::Text("Done.", 500),
+        })
+        .await;
+        let (run, _d) = agent(url, vec![ChatMessage::user("dump it")], 32768);
+        let (res, _) = run_collect(run).await;
+        let out = &res.tool_results["dump-1"].content;
+        assert!(out.contains("characters truncated"), "{}", &out[..200.min(out.len())]);
+        let digits = out.chars().filter(|c| *c == '7').count();
+        assert!((4000..=5461).contains(&digits), "{digits} digits kept");
+        assert!(out.starts_with("7777") && out.ends_with("7777"), "head and tail kept");
+        // The model gets the same cut output.
+        let reqs = seen.lock().unwrap().clone();
+        assert!(sent_text(&reqs[1]).contains("characters truncated"));
+    }
+
+    #[tokio::test]
+    async fn without_a_token_count_the_output_is_cut_by_a_guess() {
+        // Nothing listens on port 1: llama-server can't count, the guess is used.
+        let url = "http://127.0.0.1:1";
+        let english = "The parser reads one line at a time and keeps going. ".repeat(110);
+        let out = fit_output(ToolOutput::ok(english.clone()), url, 16384).await;
+        assert_eq!(out.content, english, "about 1.5k tokens fit in 2.7k");
+        let japanese = "美少女万華鏡呪われし伝説の少女".repeat(400);
+        let out = fit_output(ToolOutput::ok(japanese), url, 16384).await;
+        assert!(out.content.contains("characters truncated"));
+        let kept = out.content.chars().filter(|c| !c.is_ascii()).count();
+        assert!(kept <= 16384 / 6, "{kept} characters of Japanese kept");
+        // Over the character cap in any case, with one marker for the whole cut.
+        let long = "word ".repeat(10_000);
+        let out = fit_output(ToolOutput::ok(long), url, 1_000_000).await;
+        assert_eq!(out.content.matches("characters truncated").count(), 1);
+        assert!(out.content.contains("[20000 characters truncated]"), "{}", out.content.len());
     }
 }

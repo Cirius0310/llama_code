@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-/// Max characters of tool output returned to the model.
+/// Max characters of tool output returned to the model (the agent also fits it
+/// to the context window, `agent::fit_output`).
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -385,12 +386,23 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
 }
 
 /// Parse arguments (tolerating models that wrap JSON in strings) and run a tool.
+/// The output is cut to [`MAX_OUTPUT_CHARS`].
 pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutput {
+    let out = execute_uncut(name, raw_args, ctx).await;
+    ToolOutput {
+        content: truncate(&out.content, MAX_OUTPUT_CHARS),
+        ..out
+    }
+}
+
+/// [`execute`] without cutting the output, for callers that cut it themselves
+/// (the agent fits it to the context window).
+pub async fn execute_uncut(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutput {
     let args = match parse_args(raw_args) {
         Ok(a) => a,
         Err(e) => return ToolOutput::err(format!("Invalid JSON arguments for {name}: {e}")),
     };
-    let out = match name {
+    match name {
         "Read" => fs::read(&args, ctx).await,
         "Write" => fs::write(&args, ctx).await,
         "Edit" => fs::edit(&args, ctx).await,
@@ -410,10 +422,6 @@ pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutpu
         other => ToolOutput::err(format!(
             "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History, AskUserQuestion, ExitPlanMode, Agent"
         )),
-    };
-    ToolOutput {
-        content: truncate(&out.content, MAX_OUTPUT_CHARS),
-        ..out
     }
 }
 
@@ -438,15 +446,14 @@ fn todo_write(args: &Value, ctx: &ToolContext) -> ToolOutput {
 
 /// Keep the head and tail of long output.
 pub fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    let total = text.chars().count();
+    if total <= max {
         return text.to_string();
     }
-    let head: String = text.chars().take(max / 2).collect();
-    let tail: String = {
-        let v: Vec<char> = text.chars().collect();
-        v[v.len() - max / 2..].iter().collect()
-    };
-    let omitted = text.chars().count() - max;
+    let half = max / 2;
+    let head: String = text.chars().take(half).collect();
+    let tail: String = text.chars().skip(total - half).collect();
+    let omitted = total - 2 * half;
     format!("{head}\n\n... [{omitted} characters truncated] ...\n\n{tail}")
 }
 

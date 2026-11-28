@@ -25,10 +25,20 @@ pub(crate) fn kill_group(pid: Option<u32>) {
     }
 }
 
+/// Environment variable that hands the script to bash (see [`shell`]).
+const SCRIPT_VAR: &str = "__LLAMA_CODE_SCRIPT";
+
+/// Bash running `script`. The script goes in an environment variable, not in the
+/// arguments, so it isn't in the shell's command line: there `pkill -f wine` or
+/// `ps aux | grep wine` in a command would find the shell running that very
+/// command (models killed their own shell that way, losing the rest of the
+/// command and its output). The shell unsets the variable before running it, so
+/// the commands don't inherit it.
 fn shell(script: String, cwd: &std::path::Path) -> Command {
     let mut cmd = Command::new("bash");
     cmd.arg("-c")
-        .arg(script)
+        .arg(format!("eval \"unset {SCRIPT_VAR}; ${SCRIPT_VAR}\""))
+        .env(SCRIPT_VAR, script)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -143,6 +153,7 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
     task.set_output(&text);
 
     let code = status.and_then(|s| s.code());
+    let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
     task.finish(
         how.unwrap_or(if code == Some(0) { TaskStatus::Done } else { TaskStatus::Failed }),
         code,
@@ -162,8 +173,27 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
     match code {
         Some(0) => ToolOutput::ok(out),
         Some(c) => ToolOutput::err(format!("{out}\n[exit code {c}]")),
-        None => ToolOutput::err(format!("{out}\n[terminated by signal]")),
+        None => ToolOutput::err(format!("{out}\n[terminated by {}]", signal_name(signal))),
     }
+}
+
+/// "signal 15 (SIGTERM)" for the common ones.
+fn signal_name(signal: Option<i32>) -> String {
+    let Some(n) = signal else {
+        return "a signal".into();
+    };
+    let name = match n {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGTERM => "SIGTERM",
+        _ => return format!("signal {n}"),
+    };
+    format!("signal {n} ({name})")
 }
 
 /// Start the command and return at once; it keeps running as a task.
@@ -304,6 +334,27 @@ mod tests {
         assert!(out.is_error);
         assert!(out.content.contains("oops"));
         assert!(out.content.contains("exit code 3"));
+    }
+
+    #[tokio::test]
+    async fn pkill_in_a_command_does_not_find_its_own_shell() {
+        let ctx = ToolContext::new(std::env::temp_dir());
+        let marker = format!("llama-code-pkill-test-{}", std::process::id());
+        // Before, the pattern matched the shell's `bash -c <command>` and killed it.
+        let out = run(&json!({"command": format!("pkill -f {marker}; ps -eo args | grep -c {marker}; echo survived")}), &ctx).await;
+        assert!(out.content.ends_with("survived"), "{}", out.content);
+        assert!(out.content.starts_with('1'), "only grep itself lists the marker: {}", out.content);
+        // The script's variable isn't passed on to the commands.
+        let out = run(&json!({"command": "echo \"[${__LLAMA_CODE_SCRIPT:-unset}]\"; env | grep -c __LLAMA_CODE_SCRIPT"}), &ctx).await;
+        assert_eq!(out.content, "[unset]\n0\n[exit code 1]");
+    }
+
+    #[tokio::test]
+    async fn names_the_signal_that_ended_a_command() {
+        let ctx = ToolContext::new(std::env::temp_dir());
+        let out = run(&json!({"command": "echo before; kill -TERM $$; echo after"}), &ctx).await;
+        assert!(out.is_error);
+        assert_eq!(out.content, "before\n[terminated by signal 15 (SIGTERM)]");
     }
 
     #[tokio::test]

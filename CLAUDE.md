@@ -21,7 +21,9 @@ with an NVIDIA GPU.
   step is retried once after a `note` to the model; two in a row end the run. Also
   `ledger.rs` (state the app records itself at compaction: user messages + final replies,
   files changed, commands, todos), `history.rs` (History tool over the full conversation,
-  run inside the agent loop).
+  run inside the agent loop). A tool result is cut to a sixth of the window in tokens
+  (`agent::fit_output`: llama-server's `/tokenize` counts, `compact::rough_tokens` guesses without
+  it), besides `tools::MAX_OUTPUT_CHARS`: 30k characters of a hex dump or Japanese were 27–37k tokens.
 - `src/tools/`: tools the model gets (`definitions()` in `mod.rs`): `ask.rs` (AskUserQuestion:
   1–4 multiple-choice questions; reads the call and words the answers; the agent loop shows them
   through `AgentEvent::Question` and waits, the card is `ui/question.rs`, the transcript row
@@ -34,7 +36,8 @@ with an NVIDIA GPU.
   when plan mode goes on or off with notes of kind `note:plan-on`/`note:plan-off`
   (`agent::plan_note`, again after a compaction hid the last one); the tool is always offered,
   so the tool list stays fixed for the cache), `fs.rs` (Read/Write/Edit/LS),
-  `bash.rs` (Bash, TaskOutput, TaskStop), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
+  `bash.rs` (Bash, TaskOutput, TaskStop; the script reaches bash in an environment variable, not
+  its arguments, so `pkill -f`/`ps | grep` in a command can't find the shell running it), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`),
   `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,
   Readability → Markdown, link shortening, Google results pages as a list (`google_results`:

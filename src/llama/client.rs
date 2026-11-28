@@ -425,6 +425,23 @@ pub fn request_body(req: &ChatRequest<'_>) -> Value {
     body
 }
 
+/// How many tokens `text` is for the loaded model, counted by llama-server
+/// (`/tokenize`, which doesn't need the slot, so it answers while idle or busy).
+pub async fn count_tokens(base_url: &str, text: &str) -> Result<usize> {
+    let resp = reqwest::Client::new()
+        .post(format!("{base_url}/tokenize"))
+        .json(&json!({ "content": text }))
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await?
+        .error_for_status()?;
+    let v: Value = resp.json().await?;
+    v.get("tokens")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .ok_or_else(|| anyhow!("no tokens in llama-server's /tokenize reply"))
+}
+
 /// Stream one completion. `on_event` receives deltas; returns the full assistant message.
 pub async fn stream_chat(
     base_url: &str,

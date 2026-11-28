@@ -149,6 +149,48 @@ pub fn calibrate(prompt_tokens: u64, sent_chars: usize) -> Option<f64> {
         .then(|| (prompt_tokens as f64 / sent_chars as f64).clamp(0.15, 0.65))
 }
 
+/// One tool result may fill at most this share of the window (1/6: 30,000
+/// characters of English output, `tools::MAX_OUTPUT_CHARS`, in a 60k window).
+const OUTPUT_SHARE: u64 = 6;
+
+/// Most tokens one tool result may take in a window of `n_ctx` tokens.
+pub fn output_budget(n_ctx: u64) -> usize {
+    (n_ctx / OUTPUT_SHARE).max(1024) as usize
+}
+
+/// A guess at how many tokens `text` is, for when llama-server can't count
+/// them: letters go a few to a token, digits and punctuation often one each,
+/// and characters outside ASCII (Japanese, Chinese) a token or more each. On
+/// 30,000 characters of English that's about 7.5k tokens, of a hex dump
+/// (`0xce, 0xe9, …`) 13k, of Japanese 36k.
+pub fn rough_tokens(text: &str) -> usize {
+    let t: f64 = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                0.25
+            } else if c.is_ascii_whitespace() {
+                0.15
+            } else if c.is_ascii() {
+                0.6
+            } else {
+                1.2
+            }
+        })
+        .sum();
+    t.ceil() as usize
+}
+
+/// How many characters of a text of `chars` characters and `tokens` tokens fit
+/// in `budget` tokens, assuming the tokens are spread evenly (with a tenth to
+/// spare, since they aren't quite).
+pub fn chars_in_budget(chars: usize, tokens: usize, budget: usize) -> usize {
+    if tokens <= budget {
+        return chars;
+    }
+    (chars as f64 * budget as f64 / tokens as f64 * 0.9) as usize
+}
+
 /// Rough context cost of one image, in characters of text (about 1200 tokens).
 const IMAGE_CHARS: usize = 3840;
 
@@ -1241,5 +1283,20 @@ mod tests {
             "llama-server returned 400: the request exceeds the available context size, try increasing it"
         ));
         assert!(!is_context_error("connection refused"));
+    }
+
+    #[test]
+    fn rough_token_guess_follows_the_kind_of_text() {
+        let english = "The parser reads one line at a time and keeps going. ".repeat(566);
+        let hex = "0xce, 0x8f, 0x29, 0x9d, 0x11, ".repeat(1000);
+        let japanese = "美少女万華鏡呪われし伝説の少女".repeat(2000);
+        let per_char = |t: &str| rough_tokens(t) as f64 / t.chars().count() as f64;
+        assert!((0.2..0.3).contains(&per_char(&english)), "{}", per_char(&english));
+        assert!((0.35..0.5).contains(&per_char(&hex)), "{}", per_char(&hex));
+        assert!(per_char(&japanese) >= 1.0);
+        assert_eq!(chars_in_budget(1000, 500, 600), 1000, "fits: all kept");
+        assert_eq!(chars_in_budget(1000, 2000, 500), 225);
+        assert_eq!(output_budget(65536), 10922);
+        assert_eq!(output_budget(2048), 1024, "a floor for tiny windows");
     }
 }
