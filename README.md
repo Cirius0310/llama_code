@@ -3,7 +3,27 @@
 A local coding agent for the desktop, written in Rust. It runs open models through
 [llama.cpp](https://github.com/ggml-org/llama.cpp), keeps llama.cpp built from the
 latest upstream commit, downloads GGUF models from Hugging Face, and gives the model a
-set of coding tools to work on a project folder — all on your machine.
+set of coding tools to work on a project folder — all on your machine. The app is
+laid out like the Claude Code desktop app.
+
+![A finished task: the agent's steps collapsed into one line each, a failed test run it then fixed, and the session details pane with context use and speed](docs/screenshots/hero.png)
+
+*Qwen3.8 27B (IQ3_S, multi-token prediction) on an RTX 4080 SUPER: about 100 tokens/s with
+three quarters of the drafted tokens accepted.*
+
+**Highlights**
+
+- Reads, edits and runs code in your project: file tools, a shell with background tasks,
+  web pages and Google search through your own Chrome, subagents for broad questions.
+- Asks before it acts (Ask, Accept edits, Plan and Bypass modes), asks you questions when a
+  choice is yours, and in Plan mode shows a plan to approve before changing anything.
+- Long sessions keep going: context compaction with a record the app keeps itself, and
+  llama-server's prompt cache kept warm between turns.
+- Rewind or edit any message, and the files the agent changed since then are restored.
+- Builds llama.cpp for your GPU (CUDA, Vulkan or CPU), downloads GGUF models, and picks
+  per-model settings: context size, KV cache, multi-token prediction, vision, sampling.
+
+Linux only for now (developed on Debian 13 with KDE Plasma 6, Wayland, and an NVIDIA GPU).
 
 ## Features
 
@@ -23,7 +43,10 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
 - **Messages**: hovering one shows when it was sent ("5 minutes ago", full date on hover)
   with **Copy**, **Edit** (saving resends it and restarts the conversation from there) and
   **Rewind to here** (takes it and everything after it out); replies show Copy and the time.
-  **Stop** keeps the text streamed so far, marked as interrupted.
+  The app keeps a copy of each file before the agent's Write or Edit changes it, so a
+  rewind or an edit can also put those files back (it asks when they differ; changes made
+  by shell commands aren't covered). **Stop** keeps the text streamed so far, marked as
+  interrupted.
 - **Composer**: grows with the text; Enter sends, Shift+Enter adds a line. Typing `/` lists
   the commands: `/compact [focus]` and `/clear` (new session in the same folder).
 - **Sessions**: saved as JSON and reopened on the next launch. The model names each session
@@ -36,6 +59,10 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   files the agent changed, the working tree's `+added −removed`, and **background tasks**:
   running commands with their time and a ■ stop button, plus a count of finished and failed
   ones.
+- **Changes pane**: the project's git diff against the branch, file by file, with syntax
+  highlighting.
+
+  ![The Changes pane next to the agent's summary of a finished task](docs/screenshots/changes.png)
 - **Background tasks panel** (click a task, or ⋯ › Background tasks): every command the agent
   ran in the session, running ones first, each expandable to its command and live output;
   stop running ones, clear finished ones.
@@ -63,8 +90,28 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
 - OpenAI-style tool calling via `llama-server --jinja` with the tools `Read`, `Write`, `Edit`,
   `LS`, `Glob`, `Grep`, `Bash` (persistent working directory, timeouts, `run_in_background`
   for servers and long jobs), `TaskOutput` / `TaskStop` (check on or stop a background
-  command), `WebFetch` and `WebSearch` (below), `TodoWrite` and `History` (search and read
-  the full conversation, including what compaction took out of the prompt).
+  command), `WebFetch` and `WebSearch` (below), `TodoWrite`, `History` (search and read
+  the full conversation, including what compaction took out of the prompt),
+  `AskUserQuestion`, `ExitPlanMode` and `Agent` (below).
+- **Subagents**: the model can hand a broad question ("where is X handled?") or a separate
+  piece of work to a subagent with the `Agent` tool: `explore` (read-only) or `general`.
+  It runs in the same llama-server slot with the same system prompt and tools, so the
+  server reuses the cached start, and its own conversation stays out of the main context;
+  only its report comes back. The transcript shows it on one line (task, tool uses,
+  tokens) that opens to its steps. llama-server's RAM prompt cache (`--cache-ram`, a third
+  of the RAM, 8–32 GiB) keeps the main conversation meanwhile, so it isn't reprocessed
+  afterwards.
+- **Questions**: when a choice is yours, the model asks 1–4 multiple-choice questions
+  (`AskUserQuestion`) and waits; pick with the mouse or a number key, or type your own
+  answer.
+
+  ![Plan mode: the model looked around, then asks how the JSON output should look before planning](docs/screenshots/question.png)
+- **Plan mode**: file edits are refused, and commands and web access ask first. The model
+  explores, then presents a plan (`ExitPlanMode`); approve it to switch to Accept edits
+  (or back to the mode you had, e.g. Bypass) and let it carry the plan out, or send
+  feedback and it keeps planning.
+- **Scratchpad**: each session has a folder for the model's temporary files (named in the
+  system prompt); writing there never asks. It is deleted with the session.
 - **WebFetch** reads web pages: requests carry Chrome's TLS and HTTP/2 fingerprint and headers
   ([wreq](https://github.com/0x676e67/wreq)), which gets past the passive checks that turn away
   ordinary HTTP clients. HTML is cut down to its main content (Mozilla Readability's method,
@@ -134,9 +181,9 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   compacted" divider that shows what was kept.
   `/compact` (or the context ring menu) compacts on demand, optionally with a focus
   (`/compact the parser work`); the context menu also breaks down what the context is made of.
-- **Permission modes**: Ask, Accept edits, Plan (read-only), Bypass; per-session "always
-  allow" rules (per tool, per program for Bash, per site for WebFetch). Plan mode asks before
-  fetching pages instead of refusing.
+- **Permission modes**: Ask, Accept edits, Plan, Bypass. "Always allow" on a prompt is
+  saved for the project folder (per program for Bash, per site for WebFetch, web searches);
+  Settings → Permissions lists and removes them. "Allow all edits" lasts for the session.
 
 ### Models and llama.cpp
 
@@ -148,6 +195,11 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
   hint, resumable downloads checked against the Hub's SHA-256 (split GGUFs supported),
   "Add vision" to fetch a model's projector, and discovery of GGUFs already in the Hugging
   Face / llama.cpp caches.
+
+  ![The Models page: local GGUFs and Hugging Face search](docs/screenshots/models.png)
+- A model used for the first time starts from the server settings of a model already set
+  up with the same base model (same architecture and shape, size within 5%, e.g. another
+  quant or a fine-tune), and Settings says which one.
 - **Per-model settings** (Settings → Model and Sampling):
   - context size, or 0 for automatic: llama.cpp picks the largest context that keeps the
     model in VRAM (at least 16k). The default is 64k. With an automatic size, the context
@@ -163,8 +215,8 @@ and right-hand panes for session details, changes (git diff), a terminal and a f
     input (e.g. Off / Low / Medium / Extra high for Qwen3.8). Each reply may think for at
     most half of the free context, and at most 4k tokens at Low, 8k at Medium and 16k at
     higher levels; llama-server then ends the thinking so the model acts.
-- llama-server runs with one slot and `--cache-reuse`, so the conversation stays cached
-  between turns. Settings → llama.cpp shows its log, also while a model is loading, and
+- llama-server runs with one slot, `--cache-reuse` and a RAM prompt cache, so the
+  conversation stays cached between turns. Settings → llama.cpp shows its log, also while a model is loading, and
   **Stop** works during a load too.
 
 ## Requirements
