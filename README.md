@@ -305,4 +305,6 @@ Dev aids for smoke tests: `LLAMA_CODE_AUTOPROMPT="..."` sends a prompt on startu
 `LLAMA_CODE_PANE=info|diff|terminal|files` opens a pane, `LLAMA_CODE_EXPAND_TOOLS=1` expands
 tool groups, `LLAMA_CODE_COMPACT_AT=0.5` compacts earlier.
 
-Icons are adapted from [Lucide](https://lucide.dev) (ISC license).
+## License
+
+[MIT](LICENSE). Icons are adapted from [Lucide](https://lucide.dev) (ISC license).
