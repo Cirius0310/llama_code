@@ -9,6 +9,7 @@ pub mod fs;
 pub mod kwin;
 pub mod plan;
 pub mod search;
+pub mod subagent;
 pub mod tasks;
 pub mod web;
 pub mod web_search;
@@ -46,6 +47,24 @@ pub enum Display {
         mode: Option<String>,
         feedback: Option<String>,
     },
+    /// What a subagent (Agent) did: its whole conversation, for the transcript
+    /// (the model only gets the report, in `content`).
+    Subagent(Box<SubagentRun>),
+}
+
+/// A subagent's whole conversation ([`Display::Subagent`]; boxed, so tool
+/// results stay small).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubagentRun {
+    pub agent: subagent::SubKind,
+    pub description: String,
+    pub messages: Vec<crate::llama::client::ChatMessage>,
+    pub tool_results: std::collections::HashMap<String, ToolOutput>,
+    #[serde(default)]
+    pub compactions: Vec<crate::agent::compact::Compaction>,
+    /// Its context at the end (prompt + reply of its last request).
+    pub tokens: u64,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -155,6 +174,8 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "History",
     ask::NAME,
     plan::NAME,
+    // Starting a subagent asks nothing; its own calls ask like any other.
+    subagent::NAME,
 ];
 pub const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
 
@@ -293,6 +314,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         ask::definition(),
         plan::definition(),
+        subagent::definition(),
     ]
 }
 
@@ -356,6 +378,7 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
             format!("{n} tasks")
         }
         ask::NAME => ask::summary(args),
+        subagent::NAME => subagent::parse(args).map(|c| c.description).unwrap_or_default(),
         plan::NAME => plan::summary(args),
         _ => String::new(),
     }
@@ -383,8 +406,9 @@ pub async fn execute(name: &str, raw_args: &str, ctx: &ToolContext) -> ToolOutpu
         // Answered by the user through the agent loop, never run here.
         ask::NAME => ToolOutput::err(format!("{} needs the app to show the questions.", ask::NAME)),
         plan::NAME => ToolOutput::err(format!("{} needs the app to show the plan.", plan::NAME)),
+        subagent::NAME => ToolOutput::err(format!("{} runs in the agent loop.", subagent::NAME)),
         other => ToolOutput::err(format!(
-            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History, AskUserQuestion, ExitPlanMode"
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History, AskUserQuestion, ExitPlanMode, Agent"
         )),
     };
     ToolOutput {

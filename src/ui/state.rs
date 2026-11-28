@@ -179,6 +179,21 @@ pub struct RunState {
     pub status: Option<String>,
     pub error: Option<String>,
     pub cancel: Option<CancellationToken>,
+    /// Subagents at work in this run, by the Agent call that started them (once
+    /// the call has its result, the transcript reads that instead).
+    pub subagents: HashMap<String, LiveSubagent>,
+}
+
+/// What a running subagent has done so far.
+#[derive(Default, Clone, PartialEq)]
+pub struct LiveSubagent {
+    pub messages: Vec<crate::llama::client::ChatMessage>,
+    pub results: HashMap<String, crate::tools::ToolOutput>,
+    pub running: HashSet<String>,
+    /// What it is doing besides thinking and tools (e.g. compacting).
+    pub status: Option<String>,
+    /// Its context at its last request.
+    pub tokens: u64,
 }
 
 impl RunState {

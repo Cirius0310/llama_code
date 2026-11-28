@@ -457,6 +457,7 @@ async fn run_headless(
             clear_before,
             token_ratio,
             vision: info.vision,
+            role: Default::default(),
             base_url: info.base_url.clone(),
             system_prompt: system_prompt.clone(),
             messages: std::mem::take(&mut messages),
@@ -589,6 +590,26 @@ async fn run_headless(
                     "[usage] prompt={} completion={}",
                     u.prompt_tokens, u.completion_tokens
                 ),
+                // A subagent's steps, one line each (its report is the Agent
+                // call's result, printed like any other).
+                AgentEvent::Subagent { update, .. } => match update {
+                    agent::SubUpdate::Message(m) => {
+                        for c in m.tool_calls.unwrap_or_default() {
+                            let args = tools::parse_args(&c.function.arguments).unwrap_or_default();
+                            println!(
+                                "  [subagent] {}({})",
+                                c.function.name,
+                                tools::summarize(&c.function.name, &args, Some(&ctx))
+                            );
+                        }
+                    }
+                    agent::SubUpdate::ToolResult { output, .. } if output.is_error => {
+                        let first = output.content.lines().next().unwrap_or("");
+                        println!("  [subagent] ✗ {first}");
+                    }
+                    agent::SubUpdate::Status(Some(s)) => eprintln!("  [subagent] {s}"),
+                    _ => {}
+                },
                 AgentEvent::Error(e) => {
                     eprintln!("error: {e}");
                     failed = true;

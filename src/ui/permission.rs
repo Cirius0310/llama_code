@@ -25,6 +25,21 @@ pub fn PermissionCard() -> Element {
     let args = p.args.clone();
     let ctx = ToolContext::new(app.session.read().project.clone());
     let summary = tools::summarize(&name, &args, Some(&ctx));
+    // A subagent's call: which one asks (its Agent call is in the conversation).
+    let from = run
+        .subagents
+        .iter()
+        .find(|(_, l)| l.messages.iter().flat_map(|m| m.tool_calls.iter().flatten()).any(|c| c.id == p.id))
+        .and_then(|(agent_call, _)| {
+            let session = app.session.read();
+            let c = session
+                .messages
+                .iter()
+                .flat_map(|m| m.tool_calls.iter().flatten())
+                .find(|c| c.id == *agent_call)?;
+            tools::subagent::parse(&tools::parse_args(&c.function.arguments).unwrap_or_default()).ok()
+        })
+        .map(|c| format!("Requested by the {} subagent · {}", c.kind.label(), c.description));
     let arg = |k: &str| {
         args.get(k)
             .and_then(|v| v.as_str())
@@ -121,6 +136,7 @@ pub fn PermissionCard() -> Element {
                 Icon { name: match name.as_str() { "Bash" => "terminal", "WebFetch" => "globe", "WebSearch" => "search", _ => "file" }, size: 17 }
                 span { class: "perm-q", "{question}" }
             }
+            if let Some(f) = from { div { class: "perm-from", "{f}" } }
             {preview}
             div { class: "perm-actions",
                 button { class: "btn primary", onclick: move |_| actions::reply_permission(app, PermissionReply::Allow),

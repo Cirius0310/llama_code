@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::sessions_dir;
 use crate::llama::client::ChatMessage;
-use crate::tools::ToolOutput;
+use crate::tools::{Display, ToolOutput};
 
 /// Files bigger than this aren't copied (rewinding can't restore them).
 pub const MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
@@ -106,19 +106,30 @@ fn call_ids(messages: &[ChatMessage]) -> impl Iterator<Item = &str> {
         .flat_map(|m| m.tool_calls.iter().flatten().map(|c| c.id.as_str()))
 }
 
+/// The backups of the tool calls in `messages`, in order, with those of the
+/// calls a subagent made (kept in its Agent call's result) where it ran.
+fn backups<'a>(messages: &'a [ChatMessage], results: &'a HashMap<String, ToolOutput>, out: &mut Vec<&'a Backup>) {
+    for id in call_ids(messages) {
+        let Some(r) = results.get(id) else { continue };
+        if let Some(Display::Subagent(sub)) = &r.display {
+            backups(&sub.messages, &sub.tool_results, out);
+        }
+        if let Some(b) = &r.backup {
+            out.push(b);
+        }
+    }
+}
+
 /// The files the tool calls in `messages` changed, each with its earliest
 /// backup: how it was before the first of those changes.
 pub fn first_backups(messages: &[ChatMessage], results: &HashMap<String, ToolOutput>) -> Vec<Backup> {
+    let mut all = Vec::new();
+    backups(messages, results, &mut all);
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for id in call_ids(messages) {
-        if let Some(b) = results.get(id).and_then(|r| r.backup.as_ref())
-            && seen.insert(b.path.clone())
-        {
-            out.push(b.clone());
-        }
-    }
-    out
+    all.into_iter()
+        .filter(|b| seen.insert(b.path.clone()))
+        .cloned()
+        .collect()
 }
 
 /// Whether `backup.path` is still as the backup recorded it.
@@ -169,10 +180,10 @@ pub fn restore(dir: &Path, backups: &[Backup]) -> Vec<String> {
 /// Delete the copies held by the results of the tool calls in `messages`
 /// (messages taken out of the conversation).
 pub fn forget(dir: &Path, messages: &[ChatMessage], results: &HashMap<String, ToolOutput>) {
-    for id in call_ids(messages) {
-        if let Some(b) = results.get(id).and_then(|r| r.backup.as_ref()) {
-            discard(dir, b);
-        }
+    let mut all = Vec::new();
+    backups(messages, results, &mut all);
+    for b in all {
+        discard(dir, b);
     }
 }
 
@@ -287,6 +298,47 @@ mod tests {
 
         forget(&hist, &messages, &results);
         assert_eq!(std::fs::read_dir(&hist).unwrap().count(), 0, "copies deleted");
+    }
+
+    #[tokio::test]
+    async fn a_subagents_changes_are_restored_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hist = tmp.path().join("history");
+        let a = tmp.path().join("a.txt");
+        std::fs::write(&a, "one").unwrap();
+        let b1 = save(&hist, &a, Some(b"one")).await.unwrap();
+        std::fs::write(&a, "two").unwrap();
+        // The subagent changed a.txt again, inside its Agent call's result.
+        let b2 = save(&hist, &a, Some(b"two")).await.unwrap();
+        std::fs::write(&a, "three").unwrap();
+        let mut agent = ToolOutput::ok("report");
+        agent.display = Some(Display::Subagent(Box::new(crate::tools::SubagentRun {
+            agent: crate::tools::subagent::SubKind::General,
+            description: "Change a".into(),
+            messages: vec![ChatMessage::user("brief"), call("s1"), ChatMessage::tool("s1", "ok")],
+            tool_results: [("s1".to_string(), result(Some(b2.clone())))].into_iter().collect(),
+            compactions: Vec::new(),
+            tokens: 0,
+            elapsed_ms: 0,
+        })));
+        let messages = vec![
+            ChatMessage::user("one"),
+            call("c1"),
+            ChatMessage::tool("c1", "ok"),
+            ChatMessage::user("two"),
+            call("agent"),
+            ChatMessage::tool("agent", "report"),
+        ];
+        let results: HashMap<String, ToolOutput> =
+            [("c1".to_string(), result(Some(b1.clone()))), ("agent".to_string(), agent)].into_iter().collect();
+        assert_eq!(first_backups(&messages, &results), vec![b1]);
+        // Rewinding to the second message restores what the subagent changed.
+        let since = first_backups(&messages[3..], &results);
+        assert_eq!(since, vec![b2]);
+        assert!(restore(&hist, &since).is_empty());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "two");
+        forget(&hist, &messages[3..], &results);
+        assert_eq!(std::fs::read_dir(&hist).unwrap().count(), 1, "only the first copy is left");
     }
 
     #[tokio::test]

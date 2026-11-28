@@ -223,8 +223,36 @@ pub fn command(spec: &ServerSpec, port: u16) -> Result<std::process::Command> {
     if !extra.iter().any(|a| a == "--cache-reuse") {
         cmd.args(["--cache-reuse", "256"]);
     }
+    if !has_flag(&extra, &["-cram", "--cache-ram"])
+        && let Some(mib) = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| cache_ram_mib(&m))
+    {
+        cmd.args(["--cache-ram", &mib.to_string()]);
+    }
     cmd.args(extra);
     Ok(cmd)
+}
+
+/// Size of llama-server's RAM prompt cache (`--cache-ram`, MiB) for a machine
+/// with this `/proc/meminfo`: a third of the RAM, 8 to 32 GiB.
+///
+/// The cache keeps conversations the one slot isn't holding: the main agent's
+/// while a subagent or a title request runs, other sessions. On hybrid models
+/// most of a saved state is context checkpoints (Qwen3.8 27B: ~155 MiB each, up
+/// to 32 per slot, next to 34 KiB of KV per token), so a long agent conversation
+/// takes ~7.5 GiB; llama.cpp's default of 8 GiB would drop the main
+/// conversation as soon as a finished subagent's state is saved next to it.
+/// It is a ceiling: memory is only taken as states are cached.
+pub fn cache_ram_mib(meminfo: &str) -> Option<u64> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some((kib / 1024 / 3).clamp(8 * 1024, 32 * 1024))
 }
 
 /// A llama-server that is already running, to use instead of starting one:
@@ -611,6 +639,15 @@ mod tests {
         spec.kv_cache = Some("f16".into());
         spec.mtp = false;
         assert_eq!(args(&spec, ""), "-c 32768 -np 1");
+    }
+
+    #[test]
+    fn prompt_cache_is_a_third_of_the_ram() {
+        let mem = |gib: u64| format!("MemTotal:       {} kB\nMemFree:        1000 kB\n", gib * 1024 * 1024);
+        assert_eq!(cache_ram_mib(&mem(62)), Some(62 * 1024 / 3));
+        assert_eq!(cache_ram_mib(&mem(16)), Some(8 * 1024), "at least llama.cpp's default");
+        assert_eq!(cache_ram_mib(&mem(256)), Some(32 * 1024));
+        assert_eq!(cache_ram_mib("nothing here"), None);
     }
 
     #[test]

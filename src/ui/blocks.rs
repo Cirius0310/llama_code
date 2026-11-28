@@ -259,6 +259,8 @@ pub enum Block {
     Question(Step),
     /// The model presented a plan for approval (ExitPlanMode), also on its own.
     Plan(Step),
+    /// A subagent the model started (Agent), with what it did inside.
+    Agent(Step),
     /// Earlier messages were summarized at this point.
     Compacted(Compaction),
 }
@@ -408,14 +410,14 @@ pub fn build_keyed(
                         thought: thought.take(),
                     };
                     let name = call.function.name.as_str();
-                    if name == tools::ask::NAME || name == tools::plan::NAME {
+                    if name == tools::ask::NAME || name == tools::plan::NAME || name == tools::subagent::NAME {
                         if let Some(t) = step.thought.take() {
                             blocks.push((format!("th{i}:{k}"), Block::Thinking(t)));
                         }
-                        blocks.push(if name == tools::plan::NAME {
-                            (format!("p{}", call.id), Block::Plan(step))
-                        } else {
-                            (format!("q{}", call.id), Block::Question(step))
+                        blocks.push(match name {
+                            tools::plan::NAME => (format!("p{}", call.id), Block::Plan(step)),
+                            tools::subagent::NAME => (format!("a{}", call.id), Block::Agent(step)),
+                            _ => (format!("q{}", call.id), Block::Question(step)),
                         });
                         continue;
                     }
@@ -840,6 +842,35 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn subagents_stand_apart_from_tool_groups() {
+        let agent = r#"{"description":"Find X","prompt":"Where is X?","subagent_type":"explore"}"#;
+        let msgs = vec![
+            ChatMessage::user("find X"),
+            assistant(None, vec![call("r", "Read", r#"{"file_path":"a.rs"}"#)]),
+            ChatMessage::tool("r", "1\tx"),
+            assistant(None, vec![call("a", tools::subagent::NAME, agent), call("g", "Grep", r#"{"pattern":"X"}"#)]),
+            ChatMessage::tool("a", "X is in b.rs"),
+            ChatMessage::tool("g", "b.rs"),
+        ];
+        let running: HashSet<String> = ["g".to_string()].into_iter().collect();
+        let live = RunView { running: true, running_tools: &running, pending: None };
+        let mut results = HashMap::new();
+        results.insert("r".to_string(), ToolOutput::ok("1\tx"));
+        results.insert("a".to_string(), ToolOutput::ok("X is in b.rs"));
+        let b = build(&msgs, &results, &[], &live);
+        let kinds: Vec<String> = b
+            .iter()
+            .map(|b| match b {
+                Block::User { .. } => "user".to_string(),
+                Block::Tools(s) => format!("tools{}", s.len()),
+                Block::Agent(s) => format!("agent:{:?}", s.state),
+                _ => "other".to_string(),
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "tools1", "agent:Done", "tools1"]);
     }
 
     #[test]

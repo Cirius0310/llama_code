@@ -4196,6 +4196,80 @@ fn prompt_cache_survives_claude_md_edit() {
     );
 }
 
+/// With the real model: an Explore subagent shares the main conversation's
+/// cached start, and afterwards llama-server brings the main conversation back
+/// from its RAM prompt cache instead of processing it again.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn subagent_keeps_the_main_conversation_cached() {
+    use serde_json::json;
+    let Some(mut h) = Harness::start("subagent-cache", Opts::model()) else {
+        return;
+    };
+    std::fs::create_dir_all(h.project.join("src")).unwrap();
+    std::fs::write(h.project.join("src/greet.rs"), "pub fn greet() -> &'static str {\n    \"hello\"\n}\n").unwrap();
+    std::fs::write(h.project.join("src/main.rs"), "mod greet;\n\nfn main() {\n    println!(\"{}\", greet::greet());\n}\n").unwrap();
+    // A conversation long enough (~10k tokens with the ~4.3k-token system prompt
+    // and tools) that the subagent, which shares only that start, makes
+    // llama-server save it to the RAM cache (it keeps less than half of it), and
+    // short enough that the tests' 16k window doesn't compact it.
+    let log: String = (0..380).map(|i| format!("line {i:04}: checksum {:04x} ok\n", i * 7919 % 65536)).collect();
+    h.open_saved_session(
+        "subagent-cache",
+        "Checksums",
+        json!([
+            {"role":"user","content":"Here is the checksum log, keep it in mind."},
+            {"role":"assistant","content": format!("Noted. The log:\n{log}")},
+        ]),
+    );
+    // No title requests in between, so every logged request is the agent's.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("settings", "!!document.querySelector('#auto-titles-toggle')", 10);
+    if h.js_bool("document.querySelector('#auto-titles-toggle').getAttribute('aria-checked') == 'true'") {
+        h.click("#auto-titles-toggle");
+    }
+    h.click(".settings-modal .modal-head .tb-btn[title=Close]");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+
+    let earlier = h.prompt_evals().len();
+    h.send_prompt(
+        "Use the Agent tool with subagent_type explore to find which file in this project defines the function greet. Then reply with only that file's path.",
+    );
+    h.wait_idle(600);
+    h.wait_js("subagent row", "!!document.querySelector('.agent-row')", 5);
+    assert!(
+        h.js_bool("document.querySelector('.transcript').textContent.includes('greet.rs')"),
+        "the reply names the file"
+    );
+    h.screenshot("done");
+
+    // Requests in order: the main agent's first, the subagent's, then the main
+    // agent's again.
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(h.sessions.join("subagent-cache.json")).unwrap()).unwrap();
+    let agent_call = saved["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["tool_calls"].as_array().cloned().unwrap_or_default())
+        .find(|c| c["function"]["name"] == "Agent")
+        .expect("the main agent started a subagent");
+    let sub = &saved["tool_results"][agent_call["id"].as_str().unwrap()]["display"]["messages"];
+    let sub_requests = sub.as_array().unwrap().iter().filter(|m| m["role"] == "assistant").count();
+    let evals: Vec<u64> = h.prompt_evals().split_off(earlier).into_iter().map(|(_, n)| n).collect();
+    eprintln!("prompt tokens processed per request: {evals:?} ({sub_requests} by the subagent)");
+    assert!(evals.len() > sub_requests + 1, "{evals:?}");
+    // Long enough that llama-server saved it when the subagent started (other
+    // tests may have left its first part cached, so count the whole prompt).
+    let prompt = saved["last_usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    assert!(prompt > 8600, "the main conversation should be long: {prompt} tokens");
+    // The subagent's first request reuses the cached system prompt and tools.
+    assert!(evals[1] < 2500, "the subagent processed its whole prompt: {evals:?}");
+    // The main agent's next request processes only what is new (the call and
+    // the report), not the whole conversation.
+    let resume = evals[1 + sub_requests];
+    assert!(resume < 2000, "the main conversation was processed again ({resume} tokens): {evals:?}");
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
 fn stop_keeps_the_partial_reply() {
@@ -4693,6 +4767,173 @@ fn sse_events(chunks: &[Value]) -> String {
 /// here, so the app shows the reply so far as still streaming.
 fn sse_pause(ms: u64) -> String {
     format!(": pause {ms}\n\n")
+}
+
+/// A scripted chat for the subagent tests: answers each agent request (index)
+/// with `step(index)`, titles with "Greeting".
+fn scripted_subagent_chat(step: fn(usize) -> Vec<Value>) -> &'static [(&'static str, &'static str)] {
+    let (port, _seen) = serve_chat(move |req, idx| {
+        use serde_json::json;
+        if req.get("tools").is_none() {
+            return sse(&[
+                json!({"choices":[{"delta":{"content":"Greeting"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]);
+        }
+        let chunks = step(idx);
+        // A pause marker: the rest of the reply comes 3 s later.
+        match chunks.iter().position(|c| c.get("pause").is_some()) {
+            Some(i) => sse_events(&chunks[..i]) + &sse_pause(3000) + &sse(&chunks[i + 1..]),
+            None => sse(&chunks),
+        }
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]))
+}
+
+/// Chunks of a reply that calls one tool.
+fn call_chunks(id: &str, name: &str, args: Value) -> Vec<Value> {
+    use serde_json::json;
+    vec![
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":40}}),
+    ]
+}
+
+/// Chunks of a final reply.
+fn text_chunks(text: &str) -> Vec<Value> {
+    use serde_json::json;
+    vec![
+        json!({"choices":[{"delta":{"content":text}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":4100,"completion_tokens":60}}),
+    ]
+}
+
+/// An Explore subagent shows its type, task and last steps while it works, a
+/// summary line when done, and its task, steps and report when opened; the main
+/// agent gets only the report.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn subagent_row_shows_progress_and_report() {
+    use serde_json::json;
+    let env = scripted_subagent_chat(|idx| match idx {
+        0 => call_chunks("agent_1", "Agent", json!({"description":"Find the greeting","prompt":"Which file says hello? Give the line.","subagent_type":"explore"})),
+        1 => call_chunks("sub_1", "Grep", json!({"pattern":"hello"})),
+        2 => {
+            let mut c = vec![json!({"choices":[{"delta":{"reasoning_content":"Grep found notes.txt; reading it."}}]}), json!({"pause": true})];
+            c.extend(call_chunks("sub_2", "Read", json!({"file_path":"notes.txt"})));
+            c
+        }
+        3 => text_chunks("hello is at notes.txt:1."),
+        _ => text_chunks("The greeting is in notes.txt, line 1."),
+    });
+    let Some(h) = Harness::start("subagent-row", Opts { mode: "bypass", with_model: true, env, ..Default::default() }) else {
+        return;
+    };
+    std::fs::write(h.project.join("notes.txt"), "hello\n").unwrap();
+    h.send_prompt("Where is the greeting?");
+
+    // While it thinks before its second step: the running line and the step so far.
+    h.wait_js("subagent running", "document.querySelectorAll('.agent-row.active .agent-step').length === 1", 15);
+    assert!(h.js_bool("document.querySelector('.agent-kind').textContent === 'Explore'"));
+    assert!(h.js_bool("document.querySelector('.agent-desc').textContent === 'Find the greeting'"));
+    assert!(h.js_bool("document.querySelector('.agent-step-title').textContent === 'Searched for hello'"));
+    assert!(h.js_bool("document.querySelector('.agent-row.active .clay-spinner') !== null"));
+    sleep(Duration::from_millis(500));
+    h.screenshot("running");
+
+    h.wait_idle(30);
+    h.wait_js("main reply", "document.querySelector('.transcript').textContent.includes('The greeting is in notes.txt, line 1.')", 10);
+    assert!(h.js_bool("!document.querySelector('.agent-row.active') && !document.querySelector('.agent-preview')"));
+    let meta = h.js("return document.querySelector('.agent-meta').textContent;");
+    assert!(meta.as_str().is_some_and(|m| m.starts_with("2 tool uses · 4.2k tokens · ")), "{meta}");
+
+    // Opened: the brief, its steps and its report.
+    h.click(".agent-head");
+    h.wait_js("panel", "!!document.querySelector('.agent-panel')", 5);
+    assert!(h.js_bool("document.querySelector('.agent-brief-text').textContent === 'Which file says hello? Give the line.'"));
+    assert!(h.js_bool("document.querySelectorAll('.agent-panel .tool-group').length >= 1"));
+    assert!(h.js_bool("document.querySelector('.agent-report').textContent.includes('hello is at notes.txt:1.')"));
+    h.click(".agent-panel .tool-group .muted-line");
+    h.wait_js("steps", "document.querySelector('.agent-panel .tg-panel')?.textContent.includes('Read notes.txt')", 5);
+    sleep(Duration::from_millis(300));
+    h.screenshot("opened");
+
+    // Saved: the session keeps what the subagent did.
+    let saved: Value = std::fs::read_dir(&h.sessions)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap())
+        .expect("session saved");
+    let out = &saved["tool_results"]["agent_1"];
+    assert_eq!(out["content"], "hello is at notes.txt:1.");
+    assert_eq!(out["display"]["kind"], "subagent");
+    assert_eq!(out["display"]["messages"].as_array().map(Vec::len), Some(6));
+}
+
+/// A subagent's command asks for permission with the subagent named on the
+/// card; Stop ends the subagent and the run.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn subagent_asks_permission_and_stops() {
+    use serde_json::json;
+    let env = scripted_subagent_chat(|idx| match idx {
+        0 => call_chunks("agent_1", "Agent", json!({"description":"Run the checks","prompt":"Run echo, then wait.","subagent_type":"general"})),
+        1 => call_chunks("sub_1", "Bash", json!({"command":"echo checked","description":"Print a word"})),
+        2 => call_chunks("sub_2", "Bash", json!({"command":"sleep 30","description":"Wait a while"})),
+        _ => text_chunks("never"),
+    });
+    let Some(h) = Harness::start("subagent-ask", Opts { mode: "ask", with_model: true, env, ..Default::default() }) else {
+        return;
+    };
+    h.send_prompt("Run the checks.");
+    h.wait_js("permission for the subagent", "!!document.querySelector('.perm-card .perm-from')", 15);
+    assert!(h.js_bool("document.querySelector('.perm-from').textContent === 'Requested by the General subagent · Run the checks'"));
+    assert!(h.js_bool("document.querySelector('.agent-meta').textContent === 'waiting for permission'"));
+    sleep(Duration::from_millis(500));
+    h.screenshot("asking");
+    h.click(".perm-card .btn.primary");
+    h.wait_js("second command asks", "document.querySelector('.perm-card')?.textContent.includes('sleep 30')", 15);
+    h.click(".perm-card .btn.primary");
+    h.wait_js("running", "document.querySelector('.agent-step:last-child .step-dot.run') !== null", 10);
+    h.click(".cmp-icon.stop");
+    h.wait_idle(15);
+    h.wait_js("stopped", "document.querySelector('.agent-meta')?.textContent.startsWith('stopped')", 5);
+    assert!(!h.js_bool("!!document.querySelector('.perm-card')"));
+    sleep(Duration::from_millis(500));
+    h.screenshot("stopped");
+}
+
+/// A general subagent's edits are undone by rewinding past its Agent call.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn rewind_restores_a_subagents_edits() {
+    use serde_json::json;
+    let env = scripted_subagent_chat(|idx| match idx {
+        0 => call_chunks("agent_1", "Agent", json!({"description":"Change the note","prompt":"Replace hello with bye in notes.txt.","subagent_type":"general"})),
+        1 => call_chunks("sub_1", "Edit", json!({"file_path":"notes.txt","old_string":"hello","new_string":"bye"})),
+        2 => text_chunks("notes.txt now says bye."),
+        _ => text_chunks("Done: notes.txt says bye."),
+    });
+    let Some(h) = Harness::start("subagent-rewind", Opts { mode: "bypass", with_model: true, env, ..Default::default() }) else {
+        return;
+    };
+    let notes = h.project.join("notes.txt");
+    std::fs::write(&notes, "hello\n").unwrap();
+    h.send_prompt("Change the note.");
+    h.wait_idle(30);
+    h.wait_js("reply", "document.querySelector('.transcript').textContent.includes('Done: notes.txt says bye.')", 10);
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "bye\n");
+    h.move_to(h.point(".user-bubble", None, 0.5, 0.5));
+    h.click(".user-row .msg-btn[aria-label='Rewind to here']");
+    h.wait_js("restore question", "!!document.querySelector('.restore-ask')", 5);
+    assert_eq!(h.js("return [...document.querySelectorAll('.restore-file')].map(e => e.textContent).join(',');").as_str(), Some("notes.txt"));
+    h.click_text(".restore-ask .btn", "Restore files");
+    h.wait_js("rewound", "!document.querySelector('.user-bubble')", 5);
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "hello\n");
 }
 
 /// A reply that filled the window while thinking is kept in the transcript, the

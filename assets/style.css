@@ -350,6 +350,7 @@ a.link { color: var(--clay); cursor: pointer; }
 .perm-head { display: flex; align-items: center; gap: 10px; font-size: 15.5px; font-weight: 500; }
 .perm-q { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .perm-desc { color: var(--muted); font-size: 14px; margin-bottom: -4px; }
+.perm-from { color: var(--muted); font-size: 13.5px; margin-top: -6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .perm-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .perm-input { flex: 1 1 240px; min-width: 140px; background: var(--bg); border: 1px solid var(--line-2); border-radius: 9px; padding: 7px 12px; outline: none; font-size: 14px; }
 .perm-input:focus { border-color: var(--faint); }
@@ -383,6 +384,25 @@ a.link { color: var(--clay); cursor: pointer; }
 .ask-actions { display: flex; align-items: center; gap: 10px; }
 .ask-keys { flex: 1; color: var(--faint); font-size: 12.5px; text-align: right; }
 /* The questions and answers in the transcript. */
+/* A subagent (Agent call): one line, its last steps while it works, all of it when opened. */
+.agent-row { display: flex; flex-direction: column; }
+.agent-head { max-width: 100%; }
+.agent-kind { flex-shrink: 0; font-size: 12.5px; font-weight: 500; color: var(--text-2); background: var(--raised); border: 1px solid var(--line-2); border-radius: 6px; padding: 1px 7px; }
+.agent-desc { color: var(--text-2); min-width: 0; }
+.agent-meta { flex-shrink: 0; color: var(--muted); font-size: 14px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.agent-preview { margin: 6px 0 0 8px; padding-left: 16px; border-left: 2px solid var(--line-2); display: flex; flex-direction: column; gap: 3px; }
+.agent-more { color: var(--faint); font-size: 13.5px; }
+.agent-step { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; min-width: 0; }
+.agent-step .step-dot { flex-shrink: 0; background: var(--faint); }
+.agent-step .step-dot.run { background: var(--clay); }
+.agent-step .step-dot.err { background: var(--red); }
+.agent-step .step-dot.wait { background: var(--amber); }
+.agent-step-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-panel { margin: 10px 0 0 8px; padding-left: 16px; border-left: 2px solid var(--line-2); display: flex; flex-direction: column; gap: 12px; }
+.agent-label { color: var(--muted); font-size: 12.5px; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 4px; }
+.agent-brief-text { color: var(--text-2); font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
+.agent-text .md, .agent-report .md { font-size: 15px; }
+.agent-report { border-top: 1px solid var(--line); padding-top: 10px; }
 .ask-row { display: flex; flex-direction: column; gap: 6px; }
 .ask-row .muted-line.static:hover { color: var(--muted); }
 .ask-row .muted-line .icon { display: inline-flex; color: var(--muted); }

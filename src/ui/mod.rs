@@ -19,6 +19,7 @@ mod presentation;
 mod settings;
 mod sidebar;
 mod state;
+mod subagent;
 mod titlebar;
 mod transcript;
 mod vblank;

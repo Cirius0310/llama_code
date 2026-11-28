@@ -12,7 +12,7 @@ use super::state::{
     ServerStatus, StreamState, View,
 };
 use crate::agent::permissions::{self, PermissionMode};
-use crate::agent::{self, AgentEvent, AgentRun, PermissionReply};
+use crate::agent::{self, AgentEvent, AgentRun, PermissionReply, SubUpdate};
 use crate::llama::build;
 use crate::llama::client::ChatMessage;
 use crate::llama::server::{ServerSpec, model_alias};
@@ -317,6 +317,7 @@ fn run_ended(live: &Live, core: Arc<Core>, send_next: bool) {
 fn run_failed(live: &Live, core: Arc<Core>, error: Option<String>) {
     live.run(|w| {
         w.running = false;
+        w.subagents.clear();
         w.status = None;
         w.cancel = None;
         w.started = None;
@@ -386,6 +387,7 @@ fn start_run(live: Live, core: Arc<Core>) {
             clear_before: snapshot.clear_before,
             token_ratio: snapshot.token_ratio,
             vision: info.vision,
+            role: Default::default(),
             base_url: info.base_url,
             system_prompt: core.system_prompt(&snapshot.id, &snapshot.project, &model_name),
             messages: snapshot.messages,
@@ -490,6 +492,8 @@ fn start_run(live: Live, core: Arc<Core>) {
                 } => {
                     live.run(|w| {
                         w.running_tools.remove(&id);
+                        // A subagent's result has all it did.
+                        w.subagents.remove(&id);
                         if w.running_tools.is_empty() {
                             w.new_phase();
                         }
@@ -511,6 +515,25 @@ fn start_run(live: Live, core: Arc<Core>) {
                         let _ = s.save();
                     });
                 }
+                AgentEvent::Subagent { call, update } => live.run(|w| {
+                    let s = w.subagents.entry(call).or_default();
+                    match update {
+                        SubUpdate::Message(m) => s.messages.push(m),
+                        SubUpdate::ToolStart(id) => {
+                            s.running.insert(id);
+                        }
+                        SubUpdate::ToolResult { id, output, message } => {
+                            s.running.remove(&id);
+                            s.messages.push(message);
+                            s.results.insert(id.clone(), *output);
+                            if w.pending.as_ref().is_some_and(|p| p.id == id) {
+                                w.pending = None;
+                            }
+                        }
+                        SubUpdate::Usage(u) => s.tokens = u.prompt_tokens + u.completion_tokens,
+                        SubUpdate::Status(st) => s.status = st,
+                    }
+                }),
                 AgentEvent::Todos(t) => live.session(|s| s.todos = t),
                 AgentEvent::TaskNotice(m) | AgentEvent::Note(m) => {
                     live.session(|s| s.messages.push(m))
@@ -569,6 +592,7 @@ fn start_run(live: Live, core: Arc<Core>) {
                         w.question = None;
                         w.plan = None;
                         w.running_tools.clear();
+                        w.subagents.clear();
                         w.cancel = None;
                         w.started = None;
                         w.phase = None;

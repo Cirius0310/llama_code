@@ -105,6 +105,16 @@ with an NVIDIA GPU.
   in every mode (`permissions::decide_call`; `contains` refuses `..` and resolves symlinks);
   created at run start, deleted with the session (not on a rewind to empty), scratchpads of
   missing sessions pruned at launch; `llama_code run` uses a temp folder instead.
+- Subagents: the Agent tool (`tools/subagent.rs`: kinds `explore` (read-only, 4k thinking budget per
+  step) and `general`, refusals, brief, report) runs a child `AgentRun` (`agent/subagent.rs`, role
+  `Role::Sub`) in the same server slot, with the main run's system prompt, tools and effort unchanged
+  so llama-server reuses the cached start; tools it may not use are refused, not removed. Its events
+  reach the UI as `AgentEvent::Subagent` (`RunState::subagents`, row in `ui/subagent.rs`); permission
+  requests go up unchanged. The result's `Display::Subagent` keeps its conversation (rewind, ledger
+  and the Diff pane look inside). llama-server's RAM prompt cache keeps the main conversation while a
+  subagent runs: `server::cache_ram_mib` passes `--cache-ram` = a third of RAM (8–32 GiB), because
+  on hybrid models a saved state is mostly context checkpoints (~155 MiB each, up to 32; ~7.5 GiB for
+  a long conversation), more than llama.cpp's 8 GiB default holds next to a subagent's.
 - `src/file_history.rs`: a copy of each file before a Write/Edit changes it (`ToolOutput::backup`,
   copies in `<sessions>/file-history/<id>`, scratchpad skipped), so "Rewind to here" and Edit can
   restore files (`actions::rewind(.., restore)`, asked in `transcript::UserBubble` only when files

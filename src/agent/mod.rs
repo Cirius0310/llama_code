@@ -4,6 +4,7 @@ pub mod compact;
 pub mod history;
 pub mod ledger;
 pub mod permissions;
+pub mod subagent;
 pub mod title;
 
 use std::collections::{HashMap, HashSet};
@@ -15,6 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use crate::llama::client::{self, ChatMessage, ChatRequest, StreamEvent, Usage};
+use crate::tools::subagent::{EXPLORE_THINKING_BUDGET, Role, SubKind};
 use crate::tools::{self, Todo, ToolContext, ToolOutput};
 use compact::{Compaction, View, clear_target, compact_at, tokens_at};
 use permissions::{Decision, PermissionMode, decide_call, rule_keys};
@@ -67,6 +69,12 @@ pub enum AgentEvent {
         message: ChatMessage,
     },
     Todos(Vec<Todo>),
+    /// Progress of the subagent started by the Agent call `call` (its permission
+    /// requests come as `PermissionRequest`, like the main run's).
+    Subagent {
+        call: String,
+        update: SubUpdate,
+    },
     /// A background task ended; this message tells the model.
     TaskNotice(ChatMessage),
     /// A note from the app to the model (e.g. after a reply was cut off).
@@ -81,6 +89,22 @@ pub enum AgentEvent {
     Context(compact::ContextInfo),
     Error(String),
     Finished(RunResult),
+}
+
+/// What a subagent did, for the app's live view of it.
+#[derive(Debug)]
+pub enum SubUpdate {
+    /// A reply of the subagent (with its tool calls), or a note to it.
+    Message(ChatMessage),
+    ToolStart(String),
+    ToolResult {
+        id: String,
+        output: Box<ToolOutput>,
+        message: ChatMessage,
+    },
+    Usage(Usage),
+    /// What it is doing besides thinking and running tools (e.g. compacting).
+    Status(Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +144,8 @@ pub struct AgentRun {
     pub token_ratio: Option<f64>,
     /// The server has a vision projector loaded (images can be sent).
     pub vision: bool,
+    /// The user's agent, or a subagent of it (`agent::subagent`).
+    pub role: Role,
 }
 
 /// What a run needs to know about the configured model's sampling and effort.
@@ -346,6 +372,8 @@ You help the user with software engineering tasks in their project by using the 
 - When you are done, give a short summary of what changed.\n\n\
 # Installing packages\n\
 Never install packages into the system Python or other global environments. For Python, use a virtual environment in the project: reuse one that already exists (.venv, venv, env, or the one uv/poetry/pipenv manage), otherwise create one with `python3 -m venv .venv` (or `uv venv` if the project uses uv). Then install and run with that environment's own binaries, e.g. `.venv/bin/pip install requests` and `.venv/bin/python script.py`, since only the working directory carries over between Bash calls, so `source .venv/bin/activate` does not last. Do not use `sudo pip`, `pip install --user`, or `--break-system-packages`. For Node, install into the project (`npm install`), not with `-g`. If something truly has to be installed system-wide (apt, global tools), ask the user first.\n\n\
+# Subagents\n\
+The Agent tool hands a task to a subagent, which starts with an empty context and returns only its report, so its searching and reading doesn't fill yours. Use `explore` (read-only) when finding something or understanding how a part of the project works would take many searches and reads; use `general` for a self-contained task that also changes files. Write a complete brief, since the subagent knows nothing of this conversation. The user doesn't see the report: tell them what matters from it. Don't start a subagent for a file you can read directly or a single search.\n\n\
 # Background commands\n\
 For servers, watchers, long builds or test suites, call Bash with run_in_background: true. It returns a task id at once and the command keeps running. When it exits you are told automatically: a user turn containing <task-notification> arrives with its status, exit code and the end of its output. So never poll it or run sleep to wait: keep working on something else, or end your turn (say what you are waiting for) and you will be woken up when it finishes. A <task-notification> comes from the app, not the user: act on it (report the result, fix a failure, continue the work). Use TaskOutput with wait_ms only when you can't do anything else until the result is in; stop tasks you no longer need with TaskStop.\n\n\
 # Showing images\n\
@@ -497,6 +525,14 @@ fn thousands(n: u64) -> String {
     out
 }
 
+/// [`run`] behind a box: a subagent's run is awaited inside the main one.
+pub(crate) fn run_boxed(
+    r: AgentRun,
+    events: UnboundedSender<AgentEvent>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(run(r, events))
+}
+
 pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let cancel = run.ctx.cancel.clone();
     let tool_defs = tools::definitions();
@@ -518,10 +554,13 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     // No cap on steps: a run ends when the model replies without tool calls, on an
     // error, or when the user stops it.
     'outer: loop {
-        // Background commands that ended since the last request.
-        for m in pending_notices(&run.ctx.owner) {
-            run.messages.push(m.clone());
-            let _ = events.send(AgentEvent::TaskNotice(m));
+        // Background commands that ended since the last request. They are the
+        // main agent's to hear about, also when a subagent started them.
+        if run.role == Role::Main {
+            for m in pending_notices(&run.ctx.owner) {
+                run.messages.push(m.clone());
+                let _ = events.send(AgentEvent::TaskNotice(m));
+            }
         }
         let mut est = untrimmed_estimate(&run, overhead, ratio);
         if est as f64 > compact_at() * n_ctx {
@@ -570,7 +609,14 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                     n_ctx,
                     tokens_at(sent_chars, ratio),
                     run.effort.as_deref().or(run.default_effort.as_deref()),
-                ),
+                )
+                .map(|b| match run.role {
+                    // A request parameter, unlike the effort (the template writes
+                    // that at the top of the prompt, which the subagent shares
+                    // with the main agent).
+                    Role::Sub(SubKind::Explore) => b.min(EXPLORE_THINKING_BUDGET),
+                    _ => b,
+                }),
             },
             &cancel,
             move |e| {
@@ -684,13 +730,28 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             let mode = *run.mode.lock().unwrap();
             let decision = decide_call(mode, name, &args, &run.always_allow, &run.ctx);
 
-            // Questions and plans wait for the user without a permission prompt.
-            let answered = match name {
-                tools::ask::NAME => Some(ask_user(&events, &call.id, &args, &cancel).await),
-                tools::plan::NAME => {
-                    Some(plan_approval(&run.mode, &events, &call.id, &args, &cancel).await)
+            // Tools a subagent may not use are refused; questions and plans wait
+            // for the user without a permission prompt; a subagent's own calls ask
+            // like any other.
+            let answered = if let Some(why) = run.role.refusal(name) {
+                Some(Some(ToolOutput::err(why)))
+            } else {
+                match name {
+                    tools::ask::NAME => Some(ask_user(&events, &call.id, &args, &cancel).await),
+                    tools::plan::NAME => {
+                        Some(plan_approval(&run.mode, &events, &call.id, &args, &cancel).await)
+                    }
+                    tools::subagent::NAME => {
+                        let _ = events.send(AgentEvent::ToolStart {
+                            id: call.id.clone(),
+                        });
+                        let (out, allowed) =
+                            subagent::run(&run, &args, ratio, &call.id, &events).await;
+                        run.always_allow.extend(allowed);
+                        Some(Some(out))
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             let mut output = if let Some(answer) = answered {
                 match answer {
@@ -1118,8 +1179,123 @@ mod tests {
             clear_before: 0,
             token_ratio: None,
             vision: false,
+            role: Role::Main,
         };
         (run, dir)
+    }
+
+    /// Script for the subagent tests: the main agent starts an Explore subagent,
+    /// which tries a refused Write and a question, reads a file and reports.
+    fn subagent_script(_: &Value, idx: usize) -> Reply {
+        match idx {
+            0 => Reply::CallAs(
+                "agent-1",
+                "Agent",
+                r#"{"description":"Find the greeting","prompt":"Where is hello written?","subagent_type":"explore"}"#,
+            ),
+            1 => Reply::CallAs("sub-1", "Write", r#"{"file_path":"x.txt","content":"no"}"#),
+            2 => Reply::CallAs("sub-2", "AskUserQuestion", r#"{"questions":[]}"#),
+            3 => Reply::CallAs("sub-3", "Read", r#"{"file_path":"notes.txt"}"#),
+            4 => Reply::Text("hello is in notes.txt:1", 500),
+            _ => Reply::Text("Found it.", 600),
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_works_in_a_fresh_context_and_reports() {
+        let (url, seen) = mock_server(subagent_script).await;
+        let (mut run, dir) = agent(url, vec![ChatMessage::user("find hello")], 32768);
+        std::fs::write(dir.path().join("notes.txt"), "hello\n").unwrap();
+        run.effort = Some("xhigh".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(super::run(run, tx));
+        let mut sub_updates = 0;
+        let mut top_results = Vec::new();
+        let r = loop {
+            match rx.recv().await.expect("Finished") {
+                AgentEvent::Subagent { call, .. } => {
+                    assert_eq!(call, "agent-1");
+                    sub_updates += 1;
+                }
+                AgentEvent::ToolResult { id, .. } => top_results.push(id),
+                AgentEvent::Finished(r) => break r,
+                _ => {}
+            }
+        };
+        assert_eq!(top_results, ["agent-1"], "the subagent's own calls stay inside");
+        assert!(sub_updates >= 7, "{sub_updates}");
+        assert!(!dir.path().join("x.txt").exists(), "Explore can't write");
+
+        let reqs = seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 6);
+        // Same system prompt, tools and effort as the main agent (llama-server
+        // reuses the cached start); the brief is its only message.
+        assert_eq!(reqs[1]["messages"][0], reqs[0]["messages"][0]);
+        assert_eq!(reqs[1]["tools"], reqs[0]["tools"]);
+        assert_eq!(reqs[1]["chat_template_kwargs"], reqs[0]["chat_template_kwargs"]);
+        let sub = reqs[1]["messages"].as_array().unwrap();
+        assert_eq!(sub.len(), 2);
+        let brief = sub[1]["content"].as_str().unwrap();
+        assert!(brief.starts_with("<subagent>") && brief.ends_with("Where is hello written?"), "{brief}");
+        // Explore thinks briefly per step; the main agent at its own budget.
+        assert_eq!(reqs[1]["reasoning_budget_tokens"], 4096);
+        assert!(reqs[0]["reasoning_budget_tokens"].as_u64().unwrap() > 4096);
+        // The main agent gets the report and none of the subagent's conversation.
+        let last = reqs[5]["messages"].to_string();
+        assert!(last.contains("hello is in notes.txt:1") && !last.contains("<subagent>"), "{last}");
+
+        let out = &r.tool_results["agent-1"];
+        assert!(!out.is_error);
+        assert_eq!(out.content, "hello is in notes.txt:1");
+        let Some(tools::Display::Subagent(sub)) = &out.display else {
+            panic!("no subagent display: {out:?}");
+        };
+        let tools::SubagentRun { agent, messages, tool_results, description, tokens, .. } = &**sub;
+        assert_eq!((*agent, description.as_str(), *tokens), (SubKind::Explore, "Find the greeting", 510));
+        assert_eq!(messages.len(), 8);
+        assert!(tool_results["sub-1"].is_error && tool_results["sub-1"].content.contains("read-only"));
+        assert!(tool_results["sub-2"].content.contains("can't ask the user"));
+        assert!(!tool_results["sub-3"].is_error && tool_results["sub-3"].content.contains("hello"));
+        assert_eq!(r.messages.last().unwrap().content.as_deref(), Some("Found it."));
+    }
+
+    #[tokio::test]
+    async fn subagent_permissions_carry_up_and_stop_ends_both() {
+        fn script(_: &Value, idx: usize) -> Reply {
+            match idx {
+                0 => Reply::CallAs("agent-1", "Agent", r#"{"description":"Check","prompt":"Run echo","subagent_type":"general"}"#),
+                1 => Reply::CallAs("sub-1", "Bash", r#"{"command":"echo hi"}"#),
+                2 => Reply::CallAs("sub-2", "Bash", r#"{"command":"sleep 30"}"#),
+                _ => Reply::Text("never", 10),
+            }
+        }
+        let (url, seen) = mock_server(script).await;
+        let (run, _dir) = agent(url, vec![ChatMessage::user("go")], 32768);
+        *run.mode.lock().unwrap() = PermissionMode::Ask;
+        let cancel = run.ctx.cancel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(super::run(run, tx));
+        let mut asked = Vec::new();
+        let r = loop {
+            match rx.recv().await.expect("Finished") {
+                AgentEvent::PermissionRequest { id, reply, .. } => {
+                    asked.push(id.clone());
+                    let answer = if id == "sub-1" { PermissionReply::AlwaysAllow } else { PermissionReply::Allow };
+                    let _ = reply.lock().unwrap().take().unwrap().send(answer);
+                }
+                AgentEvent::Subagent { update: SubUpdate::ToolStart(id), .. } if id == "sub-2" => cancel.cancel(),
+                AgentEvent::Finished(r) => break r,
+                _ => {}
+            }
+        };
+        // The subagent's calls ask the user like the main agent's do.
+        assert_eq!(asked, ["sub-1", "sub-2"]);
+        assert!(r.cancelled);
+        assert!(r.always_allow.contains("Bash(echo)"), "{:?}", r.always_allow);
+        let out = &r.tool_results["agent-1"];
+        assert!(out.is_error && out.content.contains("interrupted by the user"), "{}", out.content);
+        assert!(out.content.contains("Bash echo hi"), "{}", out.content);
+        assert_eq!(seen.lock().unwrap().len(), 3, "nothing sent after the stop");
     }
 
     async fn run_collect(run: AgentRun) -> (RunResult, Vec<String>) {

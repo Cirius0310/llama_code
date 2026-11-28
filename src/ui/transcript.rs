@@ -18,7 +18,7 @@ use super::question::QuestionCard;
 use super::state::{Pane, use_app, use_core};
 use crate::tools::{Display, Todo, ask};
 
-fn elapsed_label(secs: u64) -> String {
+pub(super) fn elapsed_label(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
     } else {
@@ -156,6 +156,7 @@ pub fn ChatView() -> Element {
                             Block::Compacted(c) => rsx! { CompactedDivider { key: "{key}", compaction: c, dark } },
                             Block::Question(step) => rsx! { QuestionRow { key: "{key}", step } },
                             Block::Plan(step) => rsx! { PlanRow { key: "{key}", step, dark, project: project_path.clone() } },
+                            Block::Agent(step) => rsx! { super::subagent::AgentRow { key: "{key}", step, dark, project: project_path.clone() } },
                             Block::Tools(steps) => rsx! {
                                 ToolGroup {
                                     key: "{key}",
@@ -192,7 +193,7 @@ pub fn ChatView() -> Element {
 
 /// A finished piece of assistant text. Re-renders only when the text changes.
 #[component]
-fn Markdown(text: String, images: String, dark: bool, project: std::path::PathBuf) -> Element {
+pub(super) fn Markdown(text: String, images: String, dark: bool, project: std::path::PathBuf) -> Element {
     let _ = images; // only here so a changed image file re-renders the text
     let html = to_html_in(&text, dark, Some(&project));
     rsx! { div { class: "md", dangerous_inner_html: "{html}" } }
@@ -200,7 +201,7 @@ fn Markdown(text: String, images: String, dark: bool, project: std::path::PathBu
 
 /// Seconds since `since`, updated once a second while a run is active.
 #[component]
-fn Elapsed(since: Instant) -> Element {
+pub(super) fn Elapsed(since: Instant) -> Element {
     let app = use_app();
     let _tick = app.tick.read();
     rsx! { span { class: "tg-time", "{elapsed_label(since.elapsed().as_secs())}" } }
@@ -605,7 +606,7 @@ fn RunningElsewhere() -> Element {
 }
 
 #[component]
-fn Thinking(text: String, live: bool) -> Element {
+pub(super) fn Thinking(text: String, live: bool) -> Element {
     let mut open = use_signal(|| false);
     rsx! {
         div { class: "thinking",
@@ -620,7 +621,7 @@ fn Thinking(text: String, live: bool) -> Element {
 }
 
 #[component]
-fn ToolGroup(steps: Vec<Step>, since: Option<Instant>, dark: bool) -> Element {
+pub(super) fn ToolGroup(steps: Vec<Step>, since: Option<Instant>, dark: bool) -> Element {
     let mut app = use_app();
     // Dev aid: LLAMA_CODE_EXPAND_TOOLS opens every group (for screenshots).
     let mut open = use_signal(|| std::env::var("LLAMA_CODE_EXPAND_TOOLS").is_ok());
@@ -1046,7 +1047,7 @@ fn TaskList(todos: Vec<Todo>) -> Element {
 }
 
 #[component]
-fn CompactedDivider(compaction: crate::agent::compact::Compaction, dark: bool) -> Element {
+pub(super) fn CompactedDivider(compaction: crate::agent::compact::Compaction, dark: bool) -> Element {
     let mut open = use_signal(|| false);
     let mut doc = String::new();
     if let Some(f) = compaction.focus.as_deref() {

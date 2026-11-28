@@ -123,6 +123,31 @@ pub async fn git_changes(project: &Path) -> Option<Vec<FileDiff>> {
     Some(files)
 }
 
+/// The edits made by the tool calls in `messages`, in order, with those a
+/// subagent made (kept in its Agent call's result).
+fn edits_in(
+    messages: &[crate::llama::client::ChatMessage],
+    results: &std::collections::HashMap<String, crate::tools::ToolOutput>,
+    out: &mut Vec<FileDiff>,
+) {
+    for c in messages.iter().flat_map(|m| m.tool_calls.iter().flatten()) {
+        match results.get(&c.id).and_then(|r| r.display.as_ref()) {
+            Some(Display::Diff { path, diff }) => {
+                let (a, d) = stats(&parse_unified(diff));
+                out.push(FileDiff {
+                    path: path.clone(),
+                    diff: diff.clone(),
+                    added: a,
+                    removed: d,
+                    status: "M",
+                });
+            }
+            Some(Display::Subagent(sub)) => edits_in(&sub.messages, &sub.tool_results, out),
+            _ => {}
+        }
+    }
+}
+
 #[component]
 pub fn DiffPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
     let app = use_app();
@@ -132,22 +157,7 @@ pub fn DiffPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
     let session_edits = use_memo(move || {
         let s = app.session.read();
         let mut v = Vec::new();
-        for m in &s.messages {
-            for c in m.tool_calls.iter().flatten() {
-                if let Some(Display::Diff { path, diff }) =
-                    s.tool_results.get(&c.id).and_then(|r| r.display.as_ref())
-                {
-                    let (a, d) = stats(&parse_unified(diff));
-                    v.push(FileDiff {
-                        path: path.clone(),
-                        diff: diff.clone(),
-                        added: a,
-                        removed: d,
-                        status: "M",
-                    });
-                }
-            }
-        }
+        edits_in(&s.messages, &s.tool_results, &mut v);
         v
     });
     // What the git query depends on, so other session updates don't re-run it.

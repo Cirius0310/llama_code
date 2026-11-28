@@ -63,8 +63,20 @@ fn calls(messages: &[ChatMessage]) -> Vec<(&str, &str, Value)> {
         .collect()
 }
 
-fn ok(results: &HashMap<String, ToolOutput>, id: &str) -> Option<bool> {
-    results.get(id).map(|r| !r.is_error)
+/// The work done in `messages`: each tool call's name, arguments and whether it
+/// succeeded (`None`: no result), oldest first. A subagent's calls (kept in its
+/// Agent call's result) count where the Agent call is.
+fn work(messages: &[ChatMessage], results: &HashMap<String, ToolOutput>) -> Vec<(String, Value, Option<bool>)> {
+    let mut out = Vec::new();
+    for (id, name, args) in calls(messages) {
+        let result = results.get(id);
+        if let Some(crate::tools::Display::Subagent(sub)) = result.and_then(|r| r.display.as_ref()) {
+            out.extend(work(&sub.messages, &sub.tool_results));
+            continue;
+        }
+        out.push((name.to_string(), args, result.map(|r| !r.is_error)));
+    }
+    out
 }
 
 /// Files written or edited successfully, in order of first change, with counts.
@@ -73,8 +85,8 @@ fn changed_files(
     results: &HashMap<String, ToolOutput>,
 ) -> Vec<(String, usize, usize)> {
     let mut files: Vec<(String, usize, usize)> = Vec::new();
-    for (id, name, args) in calls(messages) {
-        if !matches!(name, "Write" | "Edit") || ok(results, id) != Some(true) {
+    for (name, args, ok) in work(messages, results) {
+        if !matches!(name.as_str(), "Write" | "Edit") || ok != Some(true) {
             continue;
         }
         let Some(p) = args.get("file_path").and_then(Value::as_str) else {
@@ -264,12 +276,12 @@ pub fn build(
         out.push('\n');
     }
 
-    let commands: Vec<String> = calls(messages)
+    let commands: Vec<String> = work(messages, results)
         .into_iter()
-        .filter(|(_, name, _)| *name == "Bash")
-        .map(|(id, _, args)| {
+        .filter(|(name, ..)| name == "Bash")
+        .map(|(_, args, ok)| {
             let raw = args.get("command").and_then(Value::as_str).unwrap_or("");
-            let mark = match ok(results, id) {
+            let mark = match ok {
                 Some(true) => "✓",
                 Some(false) => "✗",
                 None => "?",
@@ -384,13 +396,13 @@ pub fn restore_files(
     budget: usize,
 ) -> Vec<RestoredFile> {
     let at = at.min(messages.len());
-    let touched_later: Vec<String> = calls(&messages[at..])
+    let touched_later: Vec<String> = work(&messages[at..], results)
         .into_iter()
-        .filter_map(|(_, _, a)| a.get("file_path").and_then(Value::as_str).map(String::from))
+        .filter_map(|(_, a, _)| a.get("file_path").and_then(Value::as_str).map(String::from))
         .collect();
     let mut edited: Vec<String> = Vec::new();
-    for (id, name, args) in calls(&messages[..at]).into_iter().rev() {
-        if !matches!(name, "Write" | "Edit") || ok(results, id) != Some(true) {
+    for (name, args, ok) in work(&messages[..at], results).into_iter().rev() {
+        if !matches!(name.as_str(), "Write" | "Edit") || ok != Some(true) {
             continue;
         }
         if let Some(p) = args.get("file_path").and_then(Value::as_str)
@@ -515,6 +527,39 @@ mod tests {
         assert!(l.contains("✓ `git commit -m wip`"));
         assert!(l.contains("[x] Write parser") && l.contains("[~] Comments"));
         assert!(l.contains("npm run dev"));
+    }
+
+    #[test]
+    fn a_subagents_edits_and_commands_count() {
+        let mut sub = HashMap::new();
+        sub.insert("s1".to_string(), ToolOutput::ok("ok"));
+        sub.insert("s2".to_string(), ToolOutput::ok("ok"));
+        let mut agent = ToolOutput::ok("Fixed the lexer.");
+        agent.display = Some(crate::tools::Display::Subagent(Box::new(crate::tools::SubagentRun {
+            agent: crate::tools::subagent::SubKind::General,
+            description: "Fix the lexer".into(),
+            messages: vec![
+                ChatMessage::user("brief"),
+                call("s1", "Edit", serde_json::json!({"file_path":"src/lexer.rs"})),
+                ChatMessage::tool("s1", "ok"),
+                call("s2", "Bash", serde_json::json!({"command":"cargo test lexer"})),
+                ChatMessage::tool("s2", "ok"),
+            ],
+            tool_results: sub,
+            compactions: Vec::new(),
+            tokens: 0,
+            elapsed_ms: 0,
+        })));
+        let m = vec![
+            ChatMessage::user("Fix the lexer."),
+            call("a1", "Agent", serde_json::json!({"description":"Fix the lexer","prompt":"…","subagent_type":"general"})),
+            ChatMessage::tool("a1", "Fixed the lexer."),
+        ];
+        let mut r = HashMap::new();
+        r.insert("a1".to_string(), agent);
+        let l = build(&m, &r, &[], &[], 10_000, false);
+        assert!(l.contains("`src/lexer.rs`: edited once"), "{l}");
+        assert!(l.contains("✓ `cargo test lexer`"), "{l}");
     }
 
     #[test]
