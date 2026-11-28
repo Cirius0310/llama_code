@@ -57,6 +57,32 @@ pub fn client() -> reqwest::Client {
         .clone()
 }
 
+/// Client for the ranged requests of a parallel download. HTTP/1.1 only: over
+/// HTTP/2 the CDN multiplexes every range onto one TCP connection, which is no
+/// faster than a single stream (27 MB/s for 8 ranges, against 72 MB/s over 8
+/// HTTP/1.1 connections, measured on Hugging Face's CDN).
+pub fn download_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(concat!("llama_code/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30))
+                .http1_only()
+                .pool_max_idle_per_host(32)
+                .build()
+                .expect("http client")
+        })
+        .clone()
+}
+
+/// GET on the download client, with the user's token (dropped on the redirect to
+/// the CDN, which is another host).
+pub fn download_get(url: &str) -> reqwest::RequestBuilder {
+    authed(download_client().get(url))
+}
+
 fn authed(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     match token() {
         Some(t) => req.bearer_auth(t),

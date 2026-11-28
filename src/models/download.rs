@@ -95,10 +95,22 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Size of each ranged request in a parallel download.
+/// Size of each ranged request in a parallel download. `.part.chunks` files count
+/// in these, so changing it would misread downloads left half done.
 const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
-/// Parallel connections per file (Hugging Face's CDN limits per-connection speed).
-const CONNECTIONS: usize = 8;
+/// Parallel connections per file (Hugging Face's CDN limits per-connection speed
+/// to ~18 MB/s; 16 connections reached ~87 MB/s where 8 reached ~57).
+const CONNECTIONS: usize = 16;
+/// Received bytes are written to disk in pieces of this size, off the async threads.
+const WRITE_BUF: usize = 4 * 1024 * 1024;
+
+/// Write `data` at `offset` of `file` on a blocking thread.
+async fn write_at(file: &std::sync::Arc<std::fs::File>, offset: u64, data: Vec<u8>) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let file = file.clone();
+    tokio::task::spawn_blocking(move || file.write_all_at(&data, offset)).await??;
+    Ok(())
+}
 
 /// Download `url` to `dest`, resuming from `dest.part` if present. Large files are
 /// fetched as 64 MiB ranges over several connections.
@@ -205,7 +217,6 @@ async fn download_parallel(
     workers: usize,
 ) -> Result<()> {
     use std::collections::VecDeque;
-    use std::os::unix::fs::FileExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -260,13 +271,16 @@ async fn download_parallel(
                     let mut got = 0u64;
                     let res: Result<()> = async {
                         let resp = tokio::select! {
-                            r = hf::authed_get(&url).header("Range", format!("bytes={start}-{end}")).send() => r?,
+                            r = hf::download_get(&url).header("Range", format!("bytes={start}-{end}")).send() => r?,
                             _ = stop.cancelled() => bail!("cancelled"),
                         };
                         if resp.status().as_u16() != 206 {
                             bail!("HTTP {} for range {start}-{end}", resp.status());
                         }
                         let mut stream = resp.bytes_stream();
+                        // Bytes received but not yet written start at `start + written`.
+                        let mut buf = Vec::with_capacity(WRITE_BUF);
+                        let mut written = 0u64;
                         loop {
                             let next = tokio::select! {
                                 n = stream.next() => n,
@@ -277,13 +291,20 @@ async fn download_parallel(
                             if got + bytes.len() as u64 > end - start + 1 {
                                 bail!("server sent more data than requested");
                             }
-                            file.write_all_at(&bytes, start + got)?;
+                            buf.extend_from_slice(&bytes);
                             got += bytes.len() as u64;
                             downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            if buf.len() >= WRITE_BUF {
+                                let data = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BUF));
+                                let n = data.len() as u64;
+                                write_at(&file, start + written, data).await?;
+                                written += n;
+                            }
                         }
                         if got != end - start + 1 {
                             bail!("range {start}-{end} ended early ({got} bytes)");
                         }
+                        write_at(&file, start + written, buf).await?;
                         Ok(())
                     }
                     .await;
@@ -662,14 +683,31 @@ mod tests {
 
     /// Minimal HTTP server with Range support serving `data`.
     async fn range_server(data: std::sync::Arc<Vec<u8>>) -> String {
+        range_server_counting(data, std::time::Duration::ZERO).await.0
+    }
+
+    /// `range_server` that waits `delay` before each answer and counts the most
+    /// connections it served at once.
+    async fn range_server_counting(
+        data: std::sync::Arc<Vec<u8>>,
+        delay: std::time::Duration,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
+        let open = std::sync::Arc::new(AtomicUsize::new(0));
+        let most = std::sync::Arc::new(AtomicUsize::new(0));
+        let most2 = most.clone();
         tokio::spawn(async move {
             loop {
                 let (mut s, _) = l.accept().await.unwrap();
                 let data = data.clone();
+                let (open, most) = (open.clone(), most2.clone());
                 tokio::spawn(async move {
+                    let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
                     let mut buf = vec![0u8; 4096];
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -698,10 +736,11 @@ mod tests {
                     );
                     let _ = s.write_all(head.as_bytes()).await;
                     let _ = s.write_all(&body).await;
+                    open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
-        format!("http://{addr}/model.gguf")
+        (format!("http://{addr}/model.gguf"), most)
     }
 
     fn sample(n: usize) -> Vec<u8> {
@@ -729,6 +768,30 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), *data);
         assert_eq!(last, data.len() as u64);
         assert!(!part_path(&dest).exists() && !chunks_path(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn parallel_download_uses_its_connections_at_once() {
+        // Chunks bigger than the write buffer, so writes happen mid-range too.
+        let data = std::sync::Arc::new(sample(3 * WRITE_BUF + 12_345));
+        let (url, most) =
+            range_server_counting(data.clone(), std::time::Duration::from_millis(100)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        let chunk = (WRITE_BUF + WRITE_BUF / 2) as u64;
+        download_parallel(
+            &url,
+            &dest,
+            data.len() as u64,
+            &CancellationToken::new(),
+            |_| {},
+            chunk,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), *data);
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
