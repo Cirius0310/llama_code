@@ -74,9 +74,11 @@ pub fn MenuItem(
     #[props(default)] danger: bool,
     #[props(default)] icon: String,
     #[props(default)] disabled: bool,
+    /// Tooltip.
+    #[props(default)] title: String,
 ) -> Element {
     rsx! {
-        button { class: if danger { "menu-item danger" } else { "menu-item" }, disabled,
+        button { class: if danger { "menu-item danger" } else { "menu-item" }, disabled, title: "{title}",
             onclick: move |e| onclick.call(e),
             if !icon.is_empty() { Icon { name: icon.clone(), size: 16 } }
             span { class: "menu-label", "{label}" }

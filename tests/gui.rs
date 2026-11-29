@@ -7084,3 +7084,46 @@ fn generate_image_real_stop_then_continue() {
     assert!(log.contains("llama_code: restored slot 0"), "{}", &log[log.len().saturating_sub(3000)..]);
     h.kill_app_and_check_server_exits();
 }
+
+/// The ⋯ menu's "Unload model" stops llama-server (its GPU memory is freed) when a
+/// model is loaded and no run uses it; the next message loads it again.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn unload_model_from_more_menu() {
+    let Some(mut h) = Harness::start("unload", Opts { server: Server::Own, ..Opts::model() }) else {
+        return;
+    };
+    let item = "[...document.querySelectorAll('[data-menu=more-menu] .menu-item')].find(e => e.textContent === 'Unload model')";
+    let menu_open = "!!document.querySelector('[data-menu=more-menu]')";
+    // Nothing loaded yet.
+    h.click(".tb-btn[title=More]");
+    h.wait_js("menu", &format!("!!{item}"), 5);
+    assert!(h.js_bool(&format!("{item}.disabled && {item}.title === 'No model is loaded'")));
+    h.click(".tb-btn[title=More]");
+    h.wait_js("menu closed", &format!("!{menu_open}"), 5);
+    // Not while a run uses the model.
+    h.send_prompt("Reply with just the word: ready");
+    h.click(".tb-btn[title=More]");
+    h.wait_js("in use", &format!("{item}?.disabled && {item}.title.includes('stop it first')"), 5);
+    h.screenshot("in-use");
+    h.click(".tb-btn[title=More]");
+    h.wait_idle(300);
+    assert_eq!(h.servers().len(), 1, "the model is loaded");
+    h.click(".tb-btn[title=More]");
+    h.wait_js("enabled", &format!("!!{item} && !{item}.disabled"), 5);
+    h.screenshot("menu");
+    h.click_text("[data-menu=more-menu] .menu-item", "Unload model");
+    let t = Instant::now();
+    while !h.servers().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "llama-server still running after Unload model");
+        sleep(Duration::from_millis(100));
+    }
+    h.wait_js("idle in the sidebar", "document.querySelector('.side-footer-text')?.textContent === 'llama-server idle'", 10);
+    h.screenshot("unloaded");
+    // The next message loads it again.
+    h.send_prompt("Reply with just the word: again");
+    h.wait_idle(300);
+    assert_eq!(h.servers().len(), 1, "loaded again");
+    assert!(h.last_reply().to_lowercase().contains("again"), "{}", h.last_reply());
+    h.kill_app_and_check_server_exits();
+}

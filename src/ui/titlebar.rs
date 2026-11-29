@@ -6,7 +6,7 @@ use dioxus::prelude::*;
 
 use super::actions;
 use super::icons::Icon;
-use super::state::{Pane, View, use_app};
+use super::state::{Pane, ServerStatus, View, use_app, use_core};
 use super::widgets::{MenuItem, MenuSeparator, Popover};
 
 #[component]
@@ -23,6 +23,15 @@ pub fn TitleBar() -> Element {
     let view = *app.view.read();
     let pane = *app.pane.read();
     let tasks_open = *app.tasks_open.read();
+    let core = use_core();
+    // Unloading is for a loaded model that no run is using.
+    let running = *app.running.read();
+    let loaded = matches!(*app.server.read(), ServerStatus::Ready { .. });
+    let (can_unload, unload_tip) = match (running, loaded) {
+        (true, _) => (false, "A run is using the model: stop it first"),
+        (false, false) => (false, "No model is loaded"),
+        (false, true) => (true, "Stop llama-server to free the GPU and memory; the model loads again with the next message"),
+    };
     let title = match view {
         View::Chat => app.session.read().title.clone(),
         View::Models => "Models".to_string(),
@@ -148,6 +157,9 @@ pub fn TitleBar() -> Element {
                     MenuItem { label: "Background tasks", checked: tasks_open, onclick: move |_| { let o = *app.tasks_open.peek(); if o { app.tasks_open.set(false) } else { app.open_tasks(None) } } }
                     MenuSeparator {}
                     MenuItem { label: "Close pane", onclick: move |_| { app.pane.set(None); app.tasks_open.set(false); } }
+                    MenuSeparator {}
+                    MenuItem { label: "Unload model", disabled: !can_unload, title: unload_tip,
+                        onclick: move |_| actions::unload_model(app, core.clone()) }
                 }
                 div { class: "win-controls",
                     button { class: "win-btn", title: "Minimize", onclick: move |_| w_min.window.set_minimized(true), Icon { name: "minimize", size: 17 } }

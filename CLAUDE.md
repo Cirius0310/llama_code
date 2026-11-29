@@ -124,7 +124,8 @@ with an NVIDIA GPU.
   wake-ups, rewind/edit; one run at a time in the whole app (`AppState::live`, the server has one
   slot), but any session can be opened meanwhile: the running session's state is parked
   (`AppState::parked`) and the run writes through `actions::Live` wherever it is; sessions shown
-  meanwhile are read-only (`read_only`) and keep their own composer draft), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
+  meanwhile are read-only (`read_only`) and keep their own composer draft; `unload_model`, the
+  titlebar ⋯ menu's "Unload model": stops llama-server when it is loaded and no run uses it), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
   unit-tested), `transcript.rs`, `composer.rs`, `panes/` (info, diff, terminal, files, tasks),
   `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`). Styles: `assets/style.css` (palette in CSS variables at the top).
   Icons: `ui/icons.rs` (Lucide paths; `Spinner` is the clay working indicator, a 3×3 dot grid

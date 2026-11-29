@@ -1088,6 +1088,19 @@ pub fn start_build(app: AppState) {
     });
 }
 
+/// Unload the model: stop llama-server, which frees its GPU memory and its RAM
+/// prompt cache. The next message loads it again. Not while a run uses it.
+pub fn unload_model(app: AppState, core: Arc<Core>) {
+    if *app.running.peek() {
+        return;
+    }
+    let mut server = app.server;
+    spawn_forever(async move {
+        let _ = tokio::spawn(async move { core.server.stop().await }).await;
+        server.set(ServerStatus::Stopped);
+    });
+}
+
 /// Look up ComfyUI's latest commit (Settings → Images).
 pub fn comfy_check(app: AppState) {
     let mut comfy = app.comfy;
