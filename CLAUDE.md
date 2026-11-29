@@ -105,8 +105,16 @@ with an NVIDIA GPU.
   fractional ones).
 - `src/pty.rs`: the Terminal pane's commands (`ui/panes/terminal.rs`) run in a pseudo-terminal
   (a new session with the pty as controlling terminal, `TERM=xterm-256color`, pagers left as
-  the user has them), so prompts, `sudo`, REPLs and full-screen programs work there; the model's Bash tool
-  still has no terminal. A `vt100` parser keeps the screen (answers cursor-position and
+  the user has them), so prompts, `sudo`, REPLs and full-screen programs work there. The model's
+  Bash commands get no input unless it sets `interactive`: then `pty::spawn(.., model)` runs it
+  (task keyed by its id, listed like a background task with an "interactive" tag, pagers off) and
+  `bash::answer` returns when it ends or `Pty::settle` sees it wait: terminal out of line mode
+  (reads keys), echo off (a password: the model is told not to type one), or a process of its
+  session blocked in `read` on the pty (`/proc/<pid>/syscall`); else after 15 s quiet or the
+  timeout. `Pty::report` gives the lines since the model's last look (the cursor's line again).
+  TaskInput (`bash::task_input`, keys by name in `pty::named_key`) types and waits the same way;
+  it asks like a command except in Bypass (the card shows the question and what is typed). A
+  `vt100` parser keeps the screen (answers cursor-position and
   device-attribute queries itself); the pane draws `Pty::view` (rows keyed by line number,
   redrawn at most every 8 ms through `pty::subscribe`) and sends keys (`terminal::key_bytes`,
   xterm encoding; Ctrl+C is `^C` to the program, the Interrupt button kills). Pastes and

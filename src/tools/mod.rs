@@ -227,13 +227,24 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "Bash",
-            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Do not run interactive programs. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running, you get a task id at once, and you are notified automatically (<task-notification>) when it exits. Don't start processes with `&` in a normal call: they are stopped when the command finishes.",
+            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Commands get no input: one that asks a question reads end-of-input and usually fails. For a command that needs answers (installers, `npm create`, prompts, REPLs), set interactive: it runs in a terminal, and the call returns when it ends or waits for input, with what it printed and a task id; answer with TaskInput. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running, you get a task id at once, and you are notified automatically (<task-notification>) when it exits. Don't start processes with `&` in a normal call: they are stopped when the command finishes.",
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "description":{"type":"string","description":"5-10 word description of what the command does"},
                 "timeout_ms":{"type":"integer","description":"Timeout in milliseconds (default 120000, max 600000)"},
-                "run_in_background":{"type":"boolean","description":"Start the command and return at once (no timeout). You are notified when it exits; don't poll or sleep"}
+                "run_in_background":{"type":"boolean","description":"Start the command and return at once (no timeout). You are notified when it exits; don't poll or sleep"},
+                "interactive":{"type":"boolean","description":"Run in a terminal that takes input: returns when the command ends or waits for input (or after timeout_ms; it keeps running); answer with TaskInput"}
             },"required":["command"]}),
+        ),
+        tool(
+            "TaskInput",
+            "Type into a command started with Bash interactive: true, then wait until it ends or waits for input again, and see what it printed since. `text` is typed as is, and a newline in it presses Enter (\"y\\n\" answers a yes/no question); `keys` are pressed after it: Enter, Tab, Escape, Backspace, Up, Down, Left, Right, Space, Ctrl+C, Ctrl+D and other Ctrl+letter keys. With neither, it just waits for more output. Never type passwords.",
+            json!({"type":"object","properties":{
+                "task_id":{"type":"string"},
+                "text":{"type":"string","description":"Text to type (a newline presses Enter)"},
+                "keys":{"type":"array","items":{"type":"string"},"description":"Keys to press after the text, e.g. [\"Down\", \"Enter\"]"},
+                "timeout_ms":{"type":"integer","description":"Wait at most this long for it to end or want input (default 120000, max 600000)"}
+            },"required":["task_id"]}),
         ),
         tool(
             "TaskOutput",
@@ -356,6 +367,14 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
             if p.is_empty() { ".".into() } else { p }
         }
         "TaskOutput" | "TaskStop" => s(args, "task_id").to_string(),
+        "TaskInput" => {
+            let typed = bash::input_summary(args);
+            if typed.is_empty() {
+                s(args, "task_id").to_string()
+            } else {
+                format!("{}: {typed}", s(args, "task_id"))
+            }
+        }
         "WebFetch" => match web::urls(args).as_slice() {
             [] => String::new(),
             [one] => one.clone(),
@@ -413,6 +432,7 @@ pub async fn execute_uncut(name: &str, raw_args: &str, ctx: &ToolContext) -> Too
         "TodoWrite" => todo_write(&args, ctx),
         "TaskOutput" => bash::task_output(&args, ctx).await,
         "TaskStop" => bash::task_stop(&args, ctx).await,
+        "TaskInput" => bash::task_input(&args, ctx).await,
         "WebFetch" => web::run(&args, ctx).await,
         "WebSearch" => web_search::run(&args, ctx).await,
         // Answered by the user through the agent loop, never run here.

@@ -55,6 +55,8 @@ pub struct Task {
     pub stop: CancellationToken,
     /// The model has been told how the task ended (a background task is reported once).
     notified: AtomicBool,
+    /// Started with Bash `interactive`: runs in a terminal that takes input (TaskInput).
+    interactive: AtomicBool,
     state: Mutex<State>,
     done: watch::Sender<bool>,
 }
@@ -66,6 +68,7 @@ pub struct TaskView {
     pub title: String,
     pub command: String,
     pub background: bool,
+    pub interactive: bool,
     pub status: TaskStatus,
     pub exit_code: Option<i32>,
     pub elapsed: Duration,
@@ -162,11 +165,20 @@ impl Task {
             title: self.title.clone(),
             command: self.command.clone(),
             background: self.background,
+            interactive: self.is_interactive(),
             status: s.status,
             exit_code: s.exit_code,
             elapsed: s.ended.unwrap_or_else(Instant::now) - self.started,
             started_at: self.started_at,
         }
+    }
+
+    pub fn set_interactive(&self) {
+        self.interactive.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.interactive.load(Ordering::SeqCst)
     }
 
     /// Don't report this task's end to the model (it already knows).
@@ -281,6 +293,7 @@ impl Registry {
             started_at: Local::now(),
             stop: CancellationToken::new(),
             notified: AtomicBool::new(false),
+            interactive: AtomicBool::new(false),
             state: Mutex::new(State {
                 output: Vec::new(),
                 dropped: 0,

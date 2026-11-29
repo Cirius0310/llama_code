@@ -138,7 +138,11 @@ fn TaskCard(task: TaskView) -> Element {
                 Icon { name: if open() { "chevron-down" } else { "chevron-right" }, size: 14 }
                 if running { Spinner {} }
                 span { class: "task-title ellipsis", title: "{task.title}", "{task.title}" }
-                if task.background { span { class: "task-tag", "background" } }
+                if task.interactive {
+                    span { class: "task-tag", "interactive" }
+                } else if task.background {
+                    span { class: "task-tag", "background" }
+                }
                 match task.status {
                     TaskStatus::Failed => rsx! { span { class: "task-state err", if let Some(c) = task.exit_code { "exit {c}" } else { "failed" } } },
                     TaskStatus::Stopped => rsx! { span { class: "task-state", "stopped" } },

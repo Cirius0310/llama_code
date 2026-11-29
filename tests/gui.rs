@@ -1523,6 +1523,135 @@ fn permission_prompt_allow_and_deny() {
     h.screenshot("done");
 }
 
+/// The model runs a command that asks questions (Bash interactive) and answers
+/// them with TaskInput; in ask mode each answer shows the question and what will
+/// be typed before it is sent.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn model_answers_prompts() {
+    use serde_json::json;
+    let (port, seen) = serve_chat(|req, idx| {
+        let say = |text: &str| {
+            sse(&[
+                json!({"choices":[{"delta":{"content": text}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3600,"completion_tokens":10}}),
+            ])
+        };
+        if req.get("tools").is_none() {
+            return say("Setup");
+        }
+        // The task id in the last tool result's note.
+        let last_tool = req["messages"]
+            .as_array()
+            .and_then(|m| m.iter().rev().find(|m| m["role"] == "tool"))
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let task = last_tool
+            .rfind("[Task ")
+            .map(|i| last_tool[i + 6..].split(' ').next().unwrap().to_string())
+            .unwrap_or_default();
+        let call = |name: &str, args: Value| {
+            sse(&[
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("call_{idx}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":40}}),
+            ])
+        };
+        match idx {
+            0 => call(
+                "Bash",
+                json!({"command": "read -p 'Project name? ' n; read -p 'Install deps? [y/N] ' a; echo \"made $n ($a)\"", "description": "Run the setup script", "interactive": true}),
+            ),
+            1 => call("TaskInput", json!({"task_id": task, "text": "demo\n"})),
+            2 => call("TaskInput", json!({"task_id": task, "text": "y", "keys": ["Enter"]})),
+            _ => say("Done: the setup made demo."),
+        }
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(h) = Harness::start(
+        "model-answers",
+        Opts { mode: "ask", with_model: true, env, ..Default::default() },
+    ) else {
+        return;
+    };
+    h.send_prompt("Run the setup");
+    h.wait_js("command card", "!!document.querySelector('.perm-card') && document.querySelector('.perm-card').textContent.includes('Project name?')", 30);
+    h.click(".perm-card .btn.primary");
+    // The answer's card: the command, its question, what will be typed.
+    h.wait_js("first answer card", "!!document.querySelector('.perm-card .perm-typed')", 30);
+    assert!(h.js_bool("document.querySelector('.perm-card').textContent.includes('Allow typing into this command?')"));
+    assert!(h.js_bool("document.querySelector('.perm-card .perm-screen').textContent.trim() === 'Project name?'"));
+    assert!(h.js_bool("document.querySelector('.perm-card .perm-typed code').textContent === '\"demo\" Enter'"));
+    h.screenshot("answer-card");
+    h.click(".perm-card .btn.primary");
+    h.wait_js(
+        "second answer card",
+        "!!document.querySelector('.perm-card .perm-typed') && document.querySelector('.perm-card .perm-screen').textContent.includes('Install deps? [y/N]')",
+        30,
+    );
+    assert!(h.js_bool("document.querySelector('.perm-card .perm-screen').textContent.includes('Project name? demo')"));
+    h.click(".perm-card .perm-always");
+    h.wait_idle(30);
+    h.wait_js("reply", "document.querySelector('.transcript').textContent.includes('Done: the setup made demo.')", 10);
+    h.screenshot("done");
+    // What the model saw at each step.
+    let tool_results: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|r| r.get("tools").is_some())
+        .and_then(|r| r["messages"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(tool_results.len(), 3, "{tool_results:?}");
+    assert!(tool_results[0].starts_with("Project name?\n[Task ") && tool_results[0].contains("waiting for input"), "{tool_results:?}");
+    assert!(tool_results[1].starts_with("Project name? demo\nInstall deps? [y/N]\n[Task "), "{tool_results:?}");
+    assert_eq!(tool_results[2], "Install deps? [y/N] y\nmade demo (y)");
+    // The transcript sums the steps up.
+    assert!(
+        h.js_bool("document.querySelector('.transcript').textContent.includes('answered 2 prompts')"),
+        "group summary"
+    );
+}
+
+/// The real model meets a script that only runs in a terminal and asks two
+/// questions: it runs it interactive and answers with TaskInput.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn model_runs_an_interactive_script() {
+    let Some(h) = Harness::start("model-interactive", Opts::model()) else {
+        return;
+    };
+    let script = h.project.join("setup.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/bash\n\
+         [ -t 0 ] || { echo 'setup.sh asks questions: run it in a terminal.'; exit 1; }\n\
+         read -p 'Project name: ' name\n\
+         read -p 'Use TypeScript? (y/n) ' ts\n\
+         [ -n \"$name\" ] || { echo 'Aborted: no name.'; exit 1; }\n\
+         mkdir -p \"$name\" && echo \"typescript=$ts\" > \"$name/config.txt\" && echo \"Created $name.\"\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&script).status().unwrap();
+    h.send_prompt("Run ./setup.sh in the project. When it asks, call the project demo and say yes to TypeScript.");
+    h.wait_idle(400);
+    h.screenshot("done");
+    let made = std::fs::read_to_string(h.project.join("demo/config.txt")).unwrap_or_default();
+    assert_eq!(made.trim(), "typescript=y", "the script's answers");
+    assert!(
+        h.js_bool("[...document.querySelectorAll('.transcript *')].some(e => e.textContent.includes('answered'))"),
+        "TaskInput used"
+    );
+}
+
 /// "Always allow" for a command is saved for the project: a new session there
 /// runs it without asking, Settings → Permissions lists it, and removing it
 /// there makes the agent ask again.

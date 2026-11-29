@@ -9,6 +9,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::tasks::{Task, TaskStatus, registry};
+use crate::pty::{Pty, Settled, Waiting};
 use super::{ToolContext, ToolOutput};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -95,11 +96,13 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
     if background {
         return run_background(args, command, &cwd, ctx);
     }
-    let timeout_ms = args
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
-        .clamp(1000, MAX_TIMEOUT_MS);
+    let timeout_ms = timeout_of(args);
+    if args.get("interactive").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return match crate::pty::spawn(command, ctx, &title_of(args, command), true) {
+            Ok(pty) => answer(&pty, Duration::from_millis(timeout_ms), ctx).await,
+            Err(e) => ToolOutput::err(format!("Failed to start bash: {e}")),
+        };
+    }
 
     // Merge stderr into stdout. The final working directory goes to a file of its
     // own (written on exit, also after `exit` or a `set -e` failure), so nothing the
@@ -181,6 +184,116 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
         Some(c) => ToolOutput::err(format!("{out}\n[exit code {c}]")),
         None => ToolOutput::err(format!("{out}\n[terminated by {}]", signal_name(signal))),
     }
+}
+
+fn timeout_of(args: &Value) -> u64 {
+    args.get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(1000, MAX_TIMEOUT_MS)
+}
+
+/// Wait until an interactive command (Bash `interactive`) ends or wants input,
+/// and tell the model what it printed meanwhile and what it can do next.
+async fn answer(pty: &Arc<Pty>, timeout: Duration, ctx: &ToolContext) -> ToolOutput {
+    let id = pty.task.id.clone();
+    let Some(settled) = pty.settle(timeout, &ctx.cancel).await else {
+        pty.task.mark_notified();
+        pty.task.request_stop();
+        let _ = tokio::time::timeout(Duration::from_secs(5), pty.wait_end()).await;
+        return ToolOutput::err(format!("{}\nCommand interrupted by user.", pty.report()).trim_start().to_string());
+    };
+    let screen = pty.report();
+    let screen = if screen.trim().is_empty() { "(no output yet)".to_string() } else { screen };
+    let next = |what: String| ToolOutput::ok(format!("{screen}\n[{what}]"));
+    match settled {
+        Settled::Ended => {
+            pty.task.mark_notified();
+            if pty.failed().unwrap_or(false) {
+                ToolOutput::err(screen)
+            } else {
+                ToolOutput::ok(screen)
+            }
+        }
+        Settled::Waiting(Waiting::Line) => next(format!(
+            "Task {id} is waiting for input. Answer with TaskInput (task_id \"{id}\"): text is typed, and a newline in it presses Enter. TaskStop stops it."
+        )),
+        Settled::Waiting(Waiting::Keys) => next(format!(
+            "Task {id} reads keys itself (a menu, REPL, pager or editor). Send them with TaskInput (task_id \"{id}\"): text to type, keys such as [\"Down\", \"Enter\"]. TaskStop stops it."
+        )),
+        Settled::Waiting(Waiting::Password) => next(format!(
+            "Task {id} asks for a password or another secret (what is typed isn't shown). Don't type or guess one: stop it with TaskStop, then ask the user to run the command themselves (in the app's Terminal pane), or find a way that needs no password."
+        )),
+        Settled::Quiet => next(format!(
+            "Task {id} is still running and has printed nothing for {} s. If it is asking something, answer with TaskInput; to wait for more, call TaskInput with no text or keys; TaskStop stops it.",
+            crate::pty::QUIET_LONG.as_secs()
+        )),
+        Settled::Running => next(format!(
+            "Task {id} is still running after {} s. Call TaskInput with no text or keys to wait for more, or TaskStop to stop it.",
+            timeout.as_secs()
+        )),
+    }
+}
+
+/// TaskInput tool: type into an interactive command, then wait like Bash did.
+pub async fn task_input(args: &Value, ctx: &ToolContext) -> ToolOutput {
+    let id = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let Some(task) = registry().get(id).filter(|t| t.owner == ctx.owner) else {
+        return ToolOutput::err(format!("No task `{id}`."));
+    };
+    let Some(pty) = crate::pty::session(id) else {
+        if !task.is_interactive() {
+            return ToolOutput::err(format!(
+                "Task {id} doesn't take input: only commands started with Bash interactive: true do."
+            ));
+        }
+        let out = task_output(&serde_json::json!({ "task_id": id }), ctx).await;
+        return ToolOutput::err(format!("It has ended, so it takes no input. {}", out.content));
+    };
+    let mut bytes = args
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .replace("\r\n", "\n")
+        .replace('\n', "\r")
+        .into_bytes();
+    let keys: Vec<String> = match args.get("keys") {
+        Some(Value::Array(a)) => a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+        Some(Value::String(k)) if !k.trim().is_empty() => vec![k.clone()],
+        _ => Vec::new(),
+    };
+    for k in &keys {
+        match crate::pty::named_key(k, pty.application_cursor()) {
+            Some(b) => bytes.extend(b),
+            None => {
+                return ToolOutput::err(format!("Unknown key `{k}`. Keys: {}.", crate::pty::KEY_NAMES));
+            }
+        }
+    }
+    if !bytes.is_empty() {
+        pty.write(&bytes);
+    }
+    answer(&pty, Duration::from_millis(timeout_of(args)), ctx).await
+}
+
+/// What TaskInput types, for labels: `"y" Enter`.
+pub fn input_summary(args: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(t) = args.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+        let shown = t.trim_end_matches('\n');
+        if !shown.is_empty() {
+            parts.push(format!("\"{}\"", shown.replace('\n', "⏎")));
+        }
+        if t.ends_with('\n') {
+            parts.push("Enter".into());
+        }
+    }
+    match args.get("keys") {
+        Some(Value::Array(a)) => parts.extend(a.iter().filter_map(|k| k.as_str().map(str::to_string))),
+        Some(Value::String(k)) => parts.push(k.clone()),
+        _ => {}
+    }
+    parts.join(" ")
 }
 
 /// "signal 15 (SIGTERM)" for the common ones.
@@ -304,6 +417,99 @@ pub async fn task_stop(args: &Value, ctx: &ToolContext) -> ToolOutput {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn interactive_ctx() -> (tempfile::TempDir, ToolContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ToolContext::new(dir.path().to_path_buf());
+        ctx.owner = format!("interactive-test-{}", uuid::Uuid::new_v4());
+        (dir, ctx)
+    }
+
+    /// The task id in an interactive command's note.
+    fn task_of(out: &str) -> String {
+        let i = out.rfind("[Task ").unwrap_or_else(|| panic!("no task note in {out:?}"));
+        out[i + 6..].split(' ').next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn interactive_commands_take_answers() {
+        let (_d, ctx) = interactive_ctx();
+        let cmd = r#"read -p 'name? ' n; read -p 'sure? [y/N] ' a; echo "hi $n ($a)""#;
+        let out = run(&json!({"command": cmd, "interactive": true}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.starts_with("name?\n[Task "), "{}", out.content);
+        assert!(out.content.contains("is waiting for input"), "{}", out.content);
+        let id = task_of(&out.content);
+        // The line the cursor was on comes again, with the answer.
+        let out = task_input(&json!({"task_id": id, "text": "llama\n"}), &ctx).await;
+        assert!(out.content.starts_with("name? llama\nsure? [y/N]\n[Task "), "{}", out.content);
+        let out = task_input(&json!({"task_id": id, "text": "y", "keys": ["Enter"]}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, "sure? [y/N] y\nhi llama (y)");
+        // The model saw the end: no notification for it.
+        assert!(registry().take_finished(&ctx.owner).is_empty());
+        let out = task_input(&json!({"task_id": id, "text": "more\n"}), &ctx).await;
+        assert!(out.is_error && out.content.starts_with("It has ended"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn interactive_failures_and_passwords() {
+        let (_d, ctx) = interactive_ctx();
+        let out = run(&json!({"command": "read -s -p 'Password: ' p", "interactive": true}), &ctx).await;
+        assert!(out.content.contains("asks for a password"), "{}", out.content);
+        let id = task_of(&out.content);
+        task_stop(&json!({"task_id": id}), &ctx).await;
+        // A command that fails without asking anything.
+        let out = run(&json!({"command": "echo nope; exit 4", "interactive": true}), &ctx).await;
+        assert!(out.is_error);
+        assert_eq!(out.content, "nope\n[exit code 4]");
+    }
+
+    #[tokio::test]
+    async fn interactive_repls_read_keys() {
+        let (_d, ctx) = interactive_ctx();
+        let out = run(&json!({"command": "python3 -q", "interactive": true}), &ctx).await;
+        assert!(out.content.contains(">>>") && out.content.contains("reads keys itself"), "{}", out.content);
+        let id = task_of(&out.content);
+        let out = task_input(&json!({"task_id": id, "text": "6*7\n"}), &ctx).await;
+        assert!(out.content.starts_with(">>> 6*7\n42\n>>>"), "{}", out.content);
+        let out = task_input(&json!({"task_id": id, "keys": ["Ctrl+D"]}), &ctx).await;
+        assert!(!out.is_error && !out.content.contains("[Task"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn interactive_timeouts_and_bad_input() {
+        let (_d, ctx) = interactive_ctx();
+        let cmd = "while true; do echo tick; sleep 0.2; done";
+        let out = run(&json!({"command": cmd, "interactive": true, "timeout_ms": 1000}), &ctx).await;
+        assert!(out.content.contains("tick") && out.content.contains("still running after 1 s"), "{}", out.content);
+        let id = task_of(&out.content);
+        let out = task_input(&json!({"task_id": id, "keys": ["Hyper+Q"]}), &ctx).await;
+        assert!(out.is_error && out.content.starts_with("Unknown key `Hyper+Q`"), "{}", out.content);
+        // Waiting again reports only what is new.
+        let out = task_input(&json!({"task_id": id, "timeout_ms": 1000}), &ctx).await;
+        assert!(out.content.starts_with("tick\n"), "{}", out.content);
+        let out = task_input(&json!({"task_id": id, "keys": ["Ctrl+C"]}), &ctx).await;
+        assert!(out.is_error && !out.content.contains("[Task"), "{}", out.content);
+        // Commands that weren't started interactive take no input.
+        let bg = run(&json!({"command": "sleep 5", "run_in_background": true}), &ctx).await;
+        let bg_id = background_id(&bg.content);
+        let out = task_input(&json!({"task_id": bg_id, "text": "x"}), &ctx).await;
+        assert!(out.is_error && out.content.contains("doesn't take input"), "{}", out.content);
+        task_stop(&json!({"task_id": bg_id}), &ctx).await;
+    }
+
+    fn background_id(out: &str) -> String {
+        out.strip_prefix("Started background task ").unwrap().split('.').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn input_summaries() {
+        assert_eq!(input_summary(&json!({"text": "y\n"})), "\"y\" Enter");
+        assert_eq!(input_summary(&json!({"text": "a", "keys": ["Down", "Enter"]})), "\"a\" Down Enter");
+        assert_eq!(input_summary(&json!({"keys": "Ctrl+C"})), "Ctrl+C");
+        assert_eq!(input_summary(&json!({})), "");
+    }
 
     #[tokio::test]
     async fn runs_and_persists_cwd() {

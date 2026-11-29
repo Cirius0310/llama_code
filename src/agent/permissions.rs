@@ -148,7 +148,7 @@ pub fn decide(
         // Reading web pages and searching change nothing, and commands are often
         // just reads (git log, ls, cargo tree), so plan mode asks for them like
         // ask mode; file edits wait for the approved plan.
-        PermissionMode::Plan if !matches!(tool, "WebFetch" | "WebSearch" | "Bash") => Decision::Deny(
+        PermissionMode::Plan if !matches!(tool, "WebFetch" | "WebSearch" | "Bash" | "TaskInput") => Decision::Deny(
             "Plan mode is on, so nothing may change yet. Finish exploring, then present your plan with ExitPlanMode; once the user approves it, you can make changes."
                 .into(),
         ),

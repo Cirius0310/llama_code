@@ -379,7 +379,7 @@ pub fn compress_tool_output(
                 "[Read {path}: {lines} lines, cleared from context ({why}). Read the file again if you need it; it may have changed since. {full}]"
             ))
         }
-        "Bash" | "TaskOutput" => {
+        "Bash" | "TaskOutput" | "TaskInput" => {
             if total <= TRIMMED_TOOL_CHARS {
                 return None;
             }

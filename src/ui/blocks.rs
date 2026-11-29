@@ -193,6 +193,14 @@ impl Step {
             "WebSearch" => format!("Searched the web for {}", self.query()),
             "TaskOutput" => format!("Checked task {}", self.arg("task_id")),
             "TaskStop" => format!("Stopped task {}", self.arg("task_id")),
+            "TaskInput" => {
+                let typed = crate::tools::bash::input_summary(&self.args);
+                if typed.is_empty() {
+                    format!("Waited for task {}", self.arg("task_id"))
+                } else {
+                    format!("Typed {typed} into task {}", self.arg("task_id"))
+                }
+            }
             "History" => {
                 let q = self.arg("query");
                 if q.is_empty() {
@@ -486,6 +494,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
     let mut created: Vec<String> = Vec::new();
     let (mut commands, mut searches, mut lists, mut todos, mut tasks, mut other) = (0, 0, 0, 0, 0, 0);
     let mut history = 0;
+    let mut typed = 0;
     // One host per page fetched.
     let mut pages: Vec<String> = Vec::new();
     // What was searched for on the web.
@@ -508,6 +517,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "LS" => "listed",
             "TodoWrite" => "todos",
             "TaskOutput" | "TaskStop" => "tasks",
+            "TaskInput" => "typed",
             "History" => "history",
             "WebFetch" => "fetched",
             "WebSearch" => "web",
@@ -544,6 +554,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "LS" => lists += 1,
             "TodoWrite" => todos += 1,
             "TaskOutput" | "TaskStop" => tasks += 1,
+            "TaskInput" => typed += 1,
             "History" => history += 1,
             "WebFetch" => pages.extend(s.web_hosts()),
             "WebSearch" => queries.push(s.query()),
@@ -579,6 +590,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
                 [one] => vec![("searched the web for ".into(), false), (one.clone(), true)],
                 many => vec![(format!("searched the web {} times", many.len()), false)],
             },
+            "typed" => plain(typed, format!("answered {}", plural(typed, "a prompt", "prompts"))),
             "tasks" => plain(
                 tasks,
                 format!("checked {}", plural(tasks, "a background task", "background tasks")),

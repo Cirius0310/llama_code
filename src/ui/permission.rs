@@ -78,6 +78,10 @@ pub fn PermissionCard() -> Element {
             "Allow searching the web?".to_string(),
             "Always allow web searches".to_string(),
         ),
+        "TaskInput" => (
+            "Allow typing into this command?".to_string(),
+            "Always allow typing into commands".to_string(),
+        ),
         _ => (format!("Allow {name}?"), format!("Always allow {name}")),
     };
     let always_tip = if rule_keys(&name, &args).iter().all(|r| kept_per_project(r)) {
@@ -119,6 +123,19 @@ pub fn PermissionCard() -> Element {
             let q = tools::web_search::query(&args);
             rsx! { div { class: "code-block perm-query", pre { "{q}" } } }
         }
+        "TaskInput" => {
+            // The command, the end of its screen (the question) and what is typed.
+            let id = arg("task_id");
+            let command = tools::tasks::registry().get(&id).map(|t| t.command.clone()).unwrap_or_default();
+            let screen = crate::pty::session(&id).map(|p| p.tail_text(8)).unwrap_or_default();
+            let typed = tools::bash::input_summary(&args);
+            let typed = if typed.is_empty() { "(nothing: waits for more output)".to_string() } else { typed };
+            rsx! {
+                if !command.is_empty() { div { class: "perm-desc", "{command}" } }
+                if !screen.is_empty() { div { class: "code-block perm-screen", pre { "{screen}" } } }
+                div { class: "perm-typed", span { class: "muted", "Types " } code { "{typed}" } }
+            }
+        }
         _ => {
             let json = serde_json::to_string_pretty(&args).unwrap_or_default();
             rsx! { div { class: "code-block", pre { "{json}" } } }
@@ -133,7 +150,7 @@ pub fn PermissionCard() -> Element {
     rsx! {
         div { class: "perm-card",
             div { class: "perm-head",
-                Icon { name: match name.as_str() { "Bash" => "terminal", "WebFetch" => "globe", "WebSearch" => "search", _ => "file" }, size: 17 }
+                Icon { name: match name.as_str() { "Bash" | "TaskInput" => "terminal", "WebFetch" => "globe", "WebSearch" => "search", _ => "file" }, size: 17 }
                 span { class: "perm-q", "{question}" }
             }
             if let Some(f) = from { div { class: "perm-from", "{f}" } }

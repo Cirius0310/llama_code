@@ -12,14 +12,16 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::tools::ToolContext;
 use crate::tools::bash::{self, kill_group};
-use crate::tools::tasks::{TaskStatus, registry};
+use crate::tools::tasks::{Task, TaskStatus, registry};
 
 /// Lines kept above the screen while a command runs.
 const SCROLLBACK: usize = 5000;
@@ -36,6 +38,9 @@ pub struct Run {
 }
 
 pub type Line = Vec<Run>;
+
+/// Lines with their numbers (see [`View`]).
+type Numbered = Vec<(usize, Line)>;
 
 /// A line of plain text (notes such as "[exit code 1]").
 pub fn text_line(text: &str) -> Line {
@@ -135,14 +140,27 @@ fn new_parser(rows: u16, cols: u16) -> Parser {
     p
 }
 
-/// A command running in a pseudo-terminal.
+/// A command running in a pseudo-terminal: one of the Terminal pane's (keyed by
+/// its tab, `term:<tab>`) or one the model started with Bash `interactive`
+/// (keyed by its task id).
 pub struct Pty {
+    pub task: Arc<Task>,
+    key: String,
     master: OwnedFd,
+    /// The terminal's device (`/dev/pts/N`), to see who reads it.
+    pts: PathBuf,
     pid: Option<u32>,
     input: mpsc::Sender<Vec<u8>>,
     parser: Mutex<Parser>,
     /// The user typed Ctrl+C (an exit by SIGINT then needs no note).
     interrupted: AtomicBool,
+    last_output: Mutex<Instant>,
+    last_input: Mutex<Instant>,
+    /// The first line (numbered as in [`View`]) the model hasn't seen in full.
+    reported: Mutex<usize>,
+    /// Every line it left (numbered, notes last) and whether it failed.
+    finished: Mutex<Option<(Numbered, bool)>>,
+    ended: watch::Sender<bool>,
 }
 
 /// What the pane is showing while a command runs: the end of its output with a
@@ -153,12 +171,88 @@ pub struct View {
     pub alternate: bool,
 }
 
+/// How a command waits for the keyboard.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Waiting {
+    /// A line of input (a question, `read`, `input()`).
+    Line,
+    /// A line typed without echo: a password.
+    Password,
+    /// It reads keys itself (menus, REPLs, editors, pagers).
+    Keys,
+}
+
+/// Why [`Pty::settle`] returned.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Settled {
+    Ended,
+    Waiting(Waiting),
+    /// Nothing new printed for [`QUIET_LONG`], and it doesn't look like waiting
+    /// for input (it may be working, or reading in a way not seen here).
+    Quiet,
+    /// Still printing when the time ran out.
+    Running,
+}
+
+/// Output quiet this long before a command counts as waiting for input.
+const QUIET: Duration = Duration::from_millis(700);
+/// Quiet this long, the model hears back anyway.
+pub const QUIET_LONG: Duration = Duration::from_secs(15);
+/// Lines in one report to the model (the end of them).
+const REPORT_LINES: usize = 300;
+
+/// The keys [`named_key`] knows, for the model.
+pub const KEY_NAMES: &str = "Enter, Tab, Shift+Tab, Escape, Backspace, Delete, Up, Down, Left, Right, Home, End, PageUp, PageDown, Space, and Ctrl+letter (Ctrl+C, Ctrl+D, ...)";
+
+/// What a terminal sends for a key named by the model ("Enter", "Down", "Ctrl+C").
+pub fn named_key(name: &str, app_cursor: bool) -> Option<Vec<u8>> {
+    let lower = name.trim().to_ascii_lowercase().replace([' ', '_'], "");
+    let lower = lower.strip_prefix("arrow").unwrap_or(&lower);
+    let cursor = |c: char| if app_cursor { format!("\x1bO{c}") } else { format!("\x1b[{c}") };
+    let seq = match lower {
+        "enter" | "return" => "\r".to_string(),
+        "tab" => "\t".to_string(),
+        "shift+tab" | "backtab" => "\x1b[Z".to_string(),
+        "escape" | "esc" => "\x1b".to_string(),
+        "backspace" => "\x7f".to_string(),
+        "delete" | "del" => "\x1b[3~".to_string(),
+        "up" => cursor('A'),
+        "down" => cursor('B'),
+        "right" => cursor('C'),
+        "left" => cursor('D'),
+        "home" => cursor('H'),
+        "end" => cursor('F'),
+        "pageup" => "\x1b[5~".to_string(),
+        "pagedown" => "\x1b[6~".to_string(),
+        "space" => " ".to_string(),
+        _ => {
+            let rest = lower.strip_prefix("ctrl+").or_else(|| lower.strip_prefix("ctrl-"))?;
+            let mut chars = rest.chars();
+            let c = match (chars.next(), chars.next()) {
+                (Some(c), None) => c,
+                _ => return None,
+            };
+            let b = match c {
+                'a'..='z' => c as u8 - b'a' + 1,
+                '[' => 0x1b,
+                '\\' => 0x1c,
+                ']' => 0x1d,
+                '@' | ' ' => 0,
+                _ => return None,
+            };
+            return Some(vec![b]);
+        }
+    };
+    Some(seq.into_bytes())
+}
+
 impl Pty {
     /// Send bytes to the program (keys as a terminal encodes them).
     pub fn write(&self, bytes: &[u8]) {
         if bytes == [3] {
             self.interrupted.store(true, Ordering::SeqCst);
         }
+        *self.last_input.lock().unwrap() = Instant::now();
         let _ = self.input.send(bytes.to_vec());
     }
 
@@ -203,57 +297,207 @@ impl Pty {
     pub fn view(&self, max: usize) -> View {
         let mut parser = self.parser.lock().unwrap();
         let (screen, cb) = parser.screen_and_callbacks_mut();
-        let dropped = cb.dropped;
-        let rows = screen.size().0.get();
         let alternate = screen.alternate_screen();
-        let (crow, ccol) = screen.cursor_position();
-        let cursor = !screen.hide_cursor();
-        let mut grid: Vec<Line> = (0..rows)
-            .map(|r| line_at(screen, r, (cursor && r == crow).then_some(ccol)))
-            .collect();
-        if !alternate {
-            let keep = grid
-                .iter()
-                .rposition(|l| !l.is_empty())
-                .map_or(0, |i| i + 1)
-                .max(usize::from(crow) + 1);
-            grid.truncate(keep);
-        }
-        let back = if alternate { 0 } else { screen.scrollback_len() };
-        let from = back - max.saturating_sub(grid.len()).min(back);
-        let first = if alternate { 0 } else { dropped };
-        let mut lines: Vec<(usize, Line)> = scrollback_lines(screen, from)
-            .into_iter()
-            .enumerate()
-            .map(|(i, l)| (first + from + i, l))
-            .collect();
-        lines.extend(grid.into_iter().enumerate().map(|(i, l)| (first + back + i, l)));
-        if !alternate && lines.first().is_some_and(|(n, l)| *n == 0 && l.is_empty()) {
-            lines.remove(0);
-        }
+        let lines = lines_from(screen, cb.dropped, 0, Some(max), true);
         View { lines, alternate }
     }
 
+    /// The last `n` lines on screen as text (for the permission card).
+    pub fn tail_text(&self, n: usize) -> String {
+        let lines: Vec<Line> = self.view(n).lines.into_iter().map(|(_, l)| l).collect();
+        plain_text(&lines).trim_end().to_string()
+    }
+
     /// Everything the command left on the screen and above it.
-    fn final_lines(&self) -> Vec<Line> {
+    fn final_lines(&self) -> Vec<(usize, Line)> {
         let mut parser = self.parser.lock().unwrap();
         if parser.screen().alternate_screen() {
             // Killed inside a full-screen program: show the normal screen.
             parser.process(b"\x1b[?1049l");
         }
         let (screen, cb) = parser.screen_and_callbacks_mut();
-        let dropped = cb.dropped;
-        let mut lines = scrollback_lines(screen, 0);
-        let rows = screen.size().0.get();
-        lines.extend((0..rows).map(|r| line_at(screen, r, None)));
-        while lines.last().is_some_and(|l| l.is_empty()) {
+        let mut lines = lines_from(screen, cb.dropped, 0, None, false);
+        while lines.last().is_some_and(|(_, l)| l.is_empty()) {
             lines.pop();
-        }
-        if dropped == 0 && lines.first().is_some_and(|l| l.is_empty()) {
-            lines.remove(0);
         }
         lines
     }
+
+    /// Keep the task's output (Tasks pane, TaskOutput) to the screen's text.
+    fn mirror(&self) {
+        let lines: Vec<Line> = self.view(400).lines.into_iter().map(|(_, l)| l).collect();
+        self.task.set_output(plain_text(&lines).trim_end());
+    }
+
+    /// Whether the command is waiting for the keyboard: the terminal's mode says
+    /// a program reads keys itself or reads a password, or a process of the
+    /// command is blocked reading the terminal.
+    pub fn waiting(&self) -> Option<Waiting> {
+        // SAFETY: tcgetattr fills the struct; on a pty master it reports the
+        // terminal's mode as set by the program.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(self.master.as_raw_fd(), &mut t) } != 0 {
+            return None;
+        }
+        if t.c_lflag & libc::ICANON == 0 {
+            return Some(Waiting::Keys);
+        }
+        if t.c_lflag & libc::ECHO == 0 {
+            return Some(Waiting::Password);
+        }
+        self.reading_terminal().then_some(Waiting::Line)
+    }
+
+    /// A process of this command's session sleeps in `read` on the terminal.
+    fn reading_terminal(&self) -> bool {
+        let Some(sid) = self.pid else { return false };
+        let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+        for e in dir.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+            // After the command name: state, ppid, pgrp, session.
+            let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else { continue };
+            let f: Vec<&str> = rest.split_whitespace().take(4).collect();
+            if f.len() < 4 || f[3].parse::<u32>() != Ok(sid) || f[0] != "S" {
+                continue;
+            }
+            let Ok(call) = std::fs::read_to_string(format!("/proc/{pid}/syscall")) else { continue };
+            let mut it = call.split_whitespace();
+            let (Some(nr), Some(fd)) = (it.next(), it.next()) else { continue };
+            if nr.parse::<i64>() != Ok(libc::SYS_read) {
+                continue;
+            }
+            let Ok(fd) = u64::from_str_radix(fd.trim_start_matches("0x"), 16) else { continue };
+            if let Ok(target) = std::fs::read_link(format!("/proc/{pid}/fd/{fd}"))
+                && (target == self.pts || target == Path::new("/dev/tty"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Wait until the command ends, waits for input, stays quiet for
+    /// [`QUIET_LONG`] or `timeout` passes. `None`: cancelled.
+    pub async fn settle(&self, timeout: Duration, cancel: &CancellationToken) -> Option<Settled> {
+        let start = Instant::now();
+        let mut ended = self.ended.subscribe();
+        loop {
+            if *ended.borrow() {
+                return Some(Settled::Ended);
+            }
+            let last = (*self.last_output.lock().unwrap()).max(*self.last_input.lock().unwrap());
+            if last.elapsed() >= QUIET
+                && let Some(w) = self.waiting()
+            {
+                return Some(Settled::Waiting(w));
+            }
+            if last.max(start).elapsed() >= QUIET_LONG {
+                return Some(Settled::Quiet);
+            }
+            if start.elapsed() >= timeout {
+                return Some(Settled::Running);
+            }
+            tokio::select! {
+                _ = ended.changed() => {}
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                _ = cancel.cancelled() => return None,
+            }
+        }
+    }
+
+    pub async fn wait_end(&self) {
+        let mut ended = self.ended.subscribe();
+        let _ = ended.wait_for(|e| *e).await;
+    }
+
+    /// Whether it failed, once it has ended.
+    pub fn failed(&self) -> Option<bool> {
+        self.finished.lock().unwrap().as_ref().map(|(_, e)| *e)
+    }
+
+    /// What the model sees: the lines printed since its last look (the line the
+    /// cursor was on is shown again, with what was typed there since), or a
+    /// full-screen program's screen.
+    pub fn report(&self) -> String {
+        let from = *self.reported.lock().unwrap();
+        let (lines, next, alternate) = match &*self.finished.lock().unwrap() {
+            Some((all, _)) => (all.iter().filter(|(n, _)| *n >= from).cloned().collect::<Vec<_>>(), usize::MAX, false),
+            None => {
+                let mut parser = self.parser.lock().unwrap();
+                let (screen, cb) = parser.screen_and_callbacks_mut();
+                let dropped = cb.dropped;
+                let alternate = screen.alternate_screen();
+                let (crow, _) = screen.cursor_position();
+                let next = if alternate { from } else { dropped + screen.scrollback_len() + usize::from(crow) };
+                let mut lines = lines_from(screen, dropped, if alternate { 0 } else { from }, Some(REPORT_LINES), false);
+                while lines.last().is_some_and(|(_, l)| l.is_empty()) {
+                    lines.pop();
+                }
+                (lines, next, alternate)
+            }
+        };
+        *self.reported.lock().unwrap() = next;
+        let mut text = String::new();
+        if alternate {
+            text.push_str("[A full-screen program; its screen now:]\n");
+        } else if lines.first().is_some_and(|(n, _)| *n > from) {
+            text.push_str("[… earlier lines not shown …]\n");
+        }
+        let lines: Vec<Line> = lines.into_iter().map(|(_, l)| l).collect();
+        text.push_str(&plain_text(&lines));
+        text
+    }
+}
+
+/// Main-screen lines numbered from the first one ever printed (`dropped` of them
+/// are gone from the scrollback), from line `from` on, the last `max` at most;
+/// a full-screen program's rows instead. The screen's rows end at the last
+/// written one, or the cursor's (`cursor`: marked). The hidden command-line row
+/// (line 0) is left out while empty.
+fn lines_from(screen: &mut vt100::Screen, dropped: usize, from: usize, max: Option<usize>, cursor: bool) -> Vec<(usize, Line)> {
+    let rows = screen.size().0.get();
+    let alternate = screen.alternate_screen();
+    let (crow, ccol) = screen.cursor_position();
+    let mark = cursor && !screen.hide_cursor();
+    let mut grid: Vec<Line> = (0..rows)
+        .map(|r| line_at(screen, r, (mark && r == crow).then_some(ccol)))
+        .collect();
+    if alternate {
+        return grid.into_iter().enumerate().collect();
+    }
+    let keep = grid
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(0, |i| i + 1)
+        .max(if cursor { usize::from(crow) + 1 } else { 0 });
+    grid.truncate(keep);
+    let back = screen.scrollback_len();
+    let end = dropped + back + grid.len();
+    let mut from = from.max(dropped);
+    if let Some(m) = max {
+        from = from.max(end.saturating_sub(m));
+    }
+    let skip = from - dropped;
+    let mut lines: Vec<(usize, Line)> = if skip < back {
+        scrollback_lines(screen, skip)
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| (from + i, l))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    lines.extend(
+        grid.into_iter()
+            .enumerate()
+            .map(|(i, l)| (dropped + back + i, l))
+            .filter(|(n, _)| *n >= from),
+    );
+    if lines.first().is_some_and(|(n, l)| *n == 0 && l.is_empty()) {
+        lines.remove(0);
+    }
+    lines
 }
 
 fn nz(n: u16) -> NonZeroU16 {
@@ -393,9 +637,10 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Pty>>>> = LazyLock::new(Defa
 static SIZE: Mutex<(u16, u16)> = Mutex::new((24, 80));
 static REV: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
 
-/// The command running in a terminal tab (`term:<tab>`), if any.
-pub fn session(owner: &str) -> Option<Arc<Pty>> {
-    SESSIONS.lock().unwrap().get(owner).cloned()
+/// The command running in a terminal tab (`term:<tab>`), or the model's
+/// interactive command with this task id, if it is running.
+pub fn session(key: &str) -> Option<Arc<Pty>> {
+    SESSIONS.lock().unwrap().get(key).cloned()
 }
 
 /// Changes whenever a terminal's screen changes.
@@ -448,28 +693,57 @@ fn open_pty(rows: u16, cols: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok(fds)
 }
 
+/// The device name of a pty's other end.
+fn pts_name(master: &OwnedFd) -> PathBuf {
+    let mut buf = [0u8; 128];
+    // SAFETY: ptsname_r writes a NUL-terminated name into the buffer.
+    if unsafe { libc::ptsname_r(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return PathBuf::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
+    PathBuf::from(String::from_utf8_lossy(&buf[..end]).to_string())
+}
+
 /// Run `command` in a new pseudo-terminal (the session's controlling terminal)
 /// until it ends or the user stops its task; the tab's directory follows a `cd`.
 pub async fn run(command: &str, ctx: &ToolContext) -> Finished {
-    let failed = |e: String| Finished { lines: vec![text_line(&format!("Failed to start bash: {e}"))], is_error: true };
+    let title = command.lines().next().unwrap_or("").trim().to_string();
+    match spawn(command, ctx, &title, false) {
+        Ok(pty) => {
+            pty.wait_end().await;
+            let (lines, is_error) = pty.finished.lock().unwrap().take().unwrap_or_default();
+            Finished { lines: lines.into_iter().map(|(_, l)| l).collect(), is_error }
+        }
+        Err(e) => Finished { lines: vec![text_line(&format!("Failed to start bash: {e}"))], is_error: true },
+    }
+}
+
+/// Start `command` in a new pseudo-terminal, whose screen and input go through
+/// the returned [`Pty`] until it ends. `model`: for the model (Bash
+/// `interactive`): its task is listed like a background one and pagers print
+/// everything; else for the Terminal pane, whose working directory follows a `cd`.
+pub fn spawn(command: &str, ctx: &ToolContext, title: &str, model: bool) -> Result<Arc<Pty>, String> {
     let cwd = {
         let c = ctx.cwd.lock().unwrap().clone();
         if c.is_dir() { c } else { ctx.project.clone() }
     };
     let (rows, cols) = *SIZE.lock().unwrap();
-    let (master, slave) = match open_pty(rows, cols) {
-        Ok(fds) => fds,
-        Err(e) => return failed(e.to_string()),
-    };
+    let (master, slave) = open_pty(rows, cols).map_err(|e| e.to_string())?;
     let fds = (|| Ok::<_, std::io::Error>((master.try_clone()?, master.try_clone()?, slave.try_clone()?, slave.try_clone()?)))();
-    let Ok((reader_fd, writer_fd, slave_in, slave_out)) = fds else {
-        return failed("could not duplicate the terminal".into());
+    let (reader_fd, writer_fd, slave_in, slave_out) = fds.map_err(|_| "could not duplicate the terminal".to_string())?;
+    let cwd_file = (!model).then(|| std::env::temp_dir().join(format!("llama-code-cwd-{}", uuid::Uuid::new_v4())));
+    let script = match &cwd_file {
+        Some(_) => format!("trap 'printf %s \"$PWD\" > \"$__LLAMA_CODE_CWD_FILE\" 2>/dev/null' EXIT\n{command}\n"),
+        None => format!("{command}\n"),
     };
-    let cwd_file = std::env::temp_dir().join(format!("llama-code-cwd-{}", uuid::Uuid::new_v4()));
-    let script = format!("trap 'printf %s \"$PWD\" > \"$__LLAMA_CODE_CWD_FILE\" 2>/dev/null' EXIT\n{command}\n");
     let mut cmd = bash::shell_base(script, &cwd);
-    cmd.env("__LLAMA_CODE_CWD_FILE", &cwd_file)
-        .env("TERM", "xterm-256color")
+    if let Some(f) = &cwd_file {
+        cmd.env("__LLAMA_CODE_CWD_FILE", f);
+    }
+    if model {
+        cmd.env("PAGER", "cat").env("GIT_PAGER", "cat");
+    }
+    cmd.env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .stdin(Stdio::from(slave_in))
         .stdout(Stdio::from(slave_out))
@@ -488,22 +762,31 @@ pub async fn run(command: &str, ctx: &ToolContext) -> Finished {
     let spawned = cmd.spawn();
     // Our copies of the terminal's other end: reading sees EOF once the command's are gone.
     drop(cmd);
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => return failed(e.to_string()),
-    };
-    let title = command.lines().next().unwrap_or("").trim().to_string();
-    let task = registry().start(&ctx.owner, &title, command, false);
+    let child = spawned.map_err(|e| e.to_string())?;
+    let task = registry().start(&ctx.owner, title, command, model);
+    if model {
+        task.set_interactive();
+    }
     let pid = child.id();
     task.set_pgid(pid);
 
     let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+    let now = Instant::now();
     let pty = Arc::new(Pty {
+        key: if model { task.id.clone() } else { ctx.owner.clone() },
+        task,
+        pts: pts_name(&master),
         master,
         pid,
         input,
         parser: Mutex::new(new_parser(rows, cols)),
         interrupted: AtomicBool::new(false),
+        last_output: Mutex::new(now),
+        last_input: Mutex::new(now),
+        // Line 0 is the command line's row.
+        reported: Mutex::new(1),
+        finished: Mutex::new(None),
+        ended: watch::channel(false).0,
     });
     std::thread::spawn(move || write_loop(writer_fd, input_rx));
     let stop_reading = Arc::new(AtomicBool::new(false));
@@ -515,15 +798,32 @@ pub async fn run(command: &str, ctx: &ToolContext) -> Finished {
             let _ = done_tx.send(());
         });
     }
-    SESSIONS.lock().unwrap().insert(ctx.owner.clone(), pty.clone());
+    SESSIONS.lock().unwrap().insert(pty.key.clone(), pty.clone());
     bump();
+    tokio::spawn(supervise(pty.clone(), child, done_rx, stop_reading, cwd_file, ctx.cwd.clone()));
+    Ok(pty)
+}
 
-    let (status, stopped) = tokio::select! {
-        s = child.wait() => (s.ok(), false),
-        _ = task.stop.cancelled() => {
-            pty.kill();
-            let _ = child.wait().await;
-            (None, true)
+/// Wait for the command to end (or be stopped), then keep what it left.
+async fn supervise(
+    pty: Arc<Pty>,
+    mut child: tokio::process::Child,
+    done_rx: oneshot::Receiver<()>,
+    stop_reading: Arc<AtomicBool>,
+    cwd_file: Option<PathBuf>,
+    cwd: Arc<Mutex<PathBuf>>,
+) {
+    let model = cwd_file.is_none();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let (status, stopped) = loop {
+        tokio::select! {
+            s = child.wait() => break (s.ok(), false),
+            _ = pty.task.stop.cancelled() => {
+                pty.kill();
+                let _ = child.wait().await;
+                break (None, true);
+            }
+            _ = tick.tick(), if model => pty.mirror(),
         }
     };
     // Processes the command left running keep the terminal open.
@@ -533,13 +833,15 @@ pub async fn run(command: &str, ctx: &ToolContext) -> Finished {
         left_running = !stopped;
         stop_reading.store(true, Ordering::SeqCst);
     }
-    if let Ok(new_cwd) = std::fs::read_to_string(&cwd_file) {
-        let new_cwd = std::path::PathBuf::from(new_cwd.trim_end_matches('\n'));
-        if new_cwd.is_dir() {
-            *ctx.cwd.lock().unwrap() = new_cwd;
+    if let Some(f) = &cwd_file {
+        if let Ok(new_cwd) = std::fs::read_to_string(f) {
+            let new_cwd = PathBuf::from(new_cwd.trim_end_matches('\n'));
+            if new_cwd.is_dir() {
+                *cwd.lock().unwrap() = new_cwd;
+            }
         }
+        let _ = std::fs::remove_file(f);
     }
-    let _ = std::fs::remove_file(&cwd_file);
 
     let mut lines = pty.final_lines();
     let code = status.and_then(|s| s.code());
@@ -556,17 +858,24 @@ pub async fn run(command: &str, ctx: &ToolContext) -> Finished {
             (None, s) => (Some(format!("[terminated by {}]", bash::signal_name(s))), TaskStatus::Failed),
         }
     };
+    let mut next = lines.last().map_or(1, |(n, _)| n + 1);
+    let mut add = |text: &str| {
+        lines.push((next, text_line(text)));
+        next += 1;
+    };
     if left_running {
-        lines.push(text_line("[processes the command left running were stopped]"));
+        add("[processes the command left running were stopped]");
     }
     if let Some(n) = note {
-        lines.push(text_line(&n));
+        add(&n);
     }
-    SESSIONS.lock().unwrap().remove(&ctx.owner);
-    task.set_output(&plain_text(&lines));
-    task.finish(how, code);
+    let plain: Vec<Line> = lines.iter().map(|(_, l)| l.clone()).collect();
+    pty.task.set_output(&plain_text(&plain));
+    *pty.finished.lock().unwrap() = Some((lines, how != TaskStatus::Done));
+    SESSIONS.lock().unwrap().remove(&pty.key);
+    pty.task.finish(how, code);
+    pty.ended.send_replace(true);
     bump();
-    Finished { lines, is_error: how != TaskStatus::Done }
 }
 
 fn read_loop(pty: &Pty, fd: OwnedFd, stop: &AtomicBool) {
@@ -594,6 +903,7 @@ fn read_loop(pty: &Pty, fd: OwnedFd, stop: &AtomicBool) {
         if n <= 0 {
             break;
         }
+        *pty.last_output.lock().unwrap() = Instant::now();
         let replies = {
             let mut p = pty.parser.lock().unwrap();
             p.process(&buf[..n as usize]);
@@ -637,6 +947,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("never showed {text:?}");
+    }
+
+    /// A pty with no command, fed by hand.
+    fn test_pty(rows: u16, cols: u16) -> (Pty, OwnedFd) {
+        let (master, slave) = open_pty(rows, cols).unwrap();
+        let now = Instant::now();
+        let pty = Pty {
+            task: registry().start("term-test:hand", "t", "t", false),
+            key: String::new(),
+            pts: pts_name(&master),
+            master,
+            pid: None,
+            input: mpsc::channel().0,
+            parser: Mutex::new(new_parser(rows, cols)),
+            interrupted: AtomicBool::new(false),
+            last_output: Mutex::new(now),
+            last_input: Mutex::new(now),
+            reported: Mutex::new(1),
+            finished: Mutex::new(None),
+            ended: watch::channel(false).0,
+        };
+        (pty, slave)
     }
 
     #[tokio::test]
@@ -741,14 +1073,7 @@ mod tests {
 
     #[test]
     fn long_output_keeps_the_end_and_numbers_lines() {
-        let (master, _slave) = open_pty(5, 20).unwrap();
-        let pty = Pty {
-            master,
-            pid: None,
-            input: mpsc::channel().0,
-            parser: Mutex::new(new_parser(5, 20)),
-            interrupted: AtomicBool::new(false),
-        };
+        let (pty, _slave) = test_pty(5, 20);
         let text: String = (1..=30).map(|i| format!("line {i}\r\n")).collect();
         pty.parser.lock().unwrap().process(text.as_bytes());
         let v = pty.view(8);
@@ -760,7 +1085,9 @@ mod tests {
         assert!(v.lines[7].1[0].cursor);
         let all = pty.final_lines();
         assert_eq!(all.len(), 30);
-        assert_eq!(plain_text(&all[..2]), "line 1\nline 2");
+        assert_eq!(all[0].0, 1);
+        assert_eq!(plain_text(&[all[0].1.clone(), all[1].1.clone()]), "line 1\nline 2");
+        pty.task.finish(TaskStatus::Done, Some(0));
     }
 
     #[tokio::test]
@@ -804,6 +1131,19 @@ mod tests {
         let texts: Vec<(&str, &str)> = out.0.iter().map(|r| (r.text.as_str(), r.style.as_str())).collect();
         assert_eq!(texts, [("a\n", ""), ("b", "color:red;"), (" c\n\nd", "")]);
         assert!(Output::from_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn named_keys() {
+        assert_eq!(named_key("Enter", false).unwrap(), b"\r");
+        assert_eq!(named_key("down", false).unwrap(), b"\x1b[B");
+        assert_eq!(named_key("ArrowDown", true).unwrap(), b"\x1bOB");
+        assert_eq!(named_key("Ctrl+C", false).unwrap(), [3]);
+        assert_eq!(named_key("ctrl-d", false).unwrap(), [4]);
+        assert_eq!(named_key("Shift+Tab", false).unwrap(), b"\x1b[Z");
+        assert_eq!(named_key("Space", false).unwrap(), b" ");
+        assert_eq!(named_key("Hyper+Q", false), None);
+        assert_eq!(named_key("Ctrl+CC", false), None);
     }
 
     #[test]

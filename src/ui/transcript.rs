@@ -866,7 +866,7 @@ fn LiveOutput() -> Element {
     let owner = (app.session_id)();
     let text = crate::tools::tasks::registry()
         .latest(&owner)
-        .filter(|t| t.status() == crate::tools::tasks::TaskStatus::Running && !t.background)
+        .filter(|t| t.status() == crate::tools::tasks::TaskStatus::Running && (!t.background || t.is_interactive()))
         .map(|t| t.output_tail(16 * 1024))
         .unwrap_or_default();
     // Show the end of long output.
