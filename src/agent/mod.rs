@@ -73,6 +73,8 @@ pub enum AgentEvent {
         id: String,
         text: String,
     },
+    /// The app's llama-server was paused for a tool (GenerateImage) and what became of it.
+    Server(crate::llama::server::ServerChange),
     Todos(Vec<Todo>),
     /// Progress of the subagent started by the Agent call `call` (its permission
     /// requests come as `PermissionRequest`, like the main run's).
@@ -366,7 +368,9 @@ pub async fn compact_messages(
 
 /// Build the system prompt with environment info and project instructions.
 /// `scratch`: the session's scratchpad (`crate::scratch`), if it has one.
-pub fn system_prompt(project: &Path, model_name: &str, scratch: Option<&Path>) -> String {
+/// The system prompt. `images`: GenerateImage is offered (Settings → Images is on),
+/// and the prompt says how to use it.
+pub fn system_prompt(project: &Path, model_name: &str, scratch: Option<&Path>, images: bool) -> String {
     let is_git = project.join(".git").exists();
     let mut s = format!(
         "You are Llama Code, an interactive coding agent running locally (model: {model_name}). \
@@ -408,6 +412,9 @@ Put temporary files in the scratchpad directory, not in the project and not in /
             dir.display()
         ));
     }
+    if images {
+        s.push_str(IMAGES_SECTION);
+    }
     for name in ["AGENTS.md", "CLAUDE.md", "LLAMA.md"] {
         if let Ok(text) = std::fs::read_to_string(project.join(name)) {
             let text: String = text.chars().take(20_000).collect();
@@ -416,6 +423,16 @@ Put temporary files in the scratchpad directory, not in the project and not in /
     }
     s
 }
+
+/// How to make images, while GenerateImage is offered. MOSS-Image works best at 1 to
+/// 2 megapixels; the user wants 2 unless they say otherwise.
+const IMAGES_SECTION: &str = "\n# Making images\n\
+GenerateImage draws a picture from a description with a local image model and saves it as a PNG. \
+Unless the user asks for a particular size, make images of about 2 megapixels: leave width and height out and give \
+aspect_ratio for the shape the picture calls for (1:1, 4:3 or 3:4, 3:2 or 2:3, 16:9 or 9:16; a banner is wide, a poster \
+or phone wallpaper tall), and the image is made at about 2 megapixels in that shape. Pass width and height only when \
+the user gives a size (sides are multiples of 16, 512 to 2048). \
+Each image takes a minute or two while you are paused, so make only the images the task needs.\n";
 
 fn interrupted(id: &str) -> (ChatMessage, ToolOutput) {
     let out = ToolOutput::err("Tool call was interrupted by the user.");
@@ -992,10 +1009,13 @@ async fn execute(
     let out = if name == "History" {
         history::run(&run.messages, args)
     } else if name == tools::image::NAME {
-        let progress = |text: String| {
-            let _ = events.send(AgentEvent::ToolProgress { id: id.to_string(), text });
+        let report = |r: tools::image::Report| {
+            let _ = events.send(match r {
+                tools::image::Report::Progress(text) => AgentEvent::ToolProgress { id: id.to_string(), text },
+                tools::image::Report::Server(change) => AgentEvent::Server(change),
+            });
         };
-        let (out, moved) = tools::image::run(args, &run.ctx, run.server.as_deref(), run.vision, &progress).await;
+        let (out, moved) = tools::image::run(args, &run.ctx, run.server.as_deref(), run.vision, &report).await;
         // llama-server came back on another port (its own was taken meanwhile).
         if let Some(info) = moved {
             run.base_url = info.base_url;

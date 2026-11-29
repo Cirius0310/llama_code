@@ -138,15 +138,20 @@ pub enum Command {
         /// Where to save the PNG.
         #[arg(short, long, default_value = "image.png")]
         output: PathBuf,
-        #[arg(long, default_value_t = 1024)]
-        width: u32,
-        #[arg(long, default_value_t = 1024)]
-        height: u32,
+        /// Shape as width:height, e.g. 16:9 (default 1:1); with no size, about 2 megapixels.
+        #[arg(long)]
+        aspect: Option<String>,
+        /// Width in pixels (default: about 2 megapixels in all).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Height in pixels (default: about 2 megapixels in all).
+        #[arg(long)]
+        height: Option<u32>,
         #[arg(long)]
         seed: Option<u64>,
-        /// Use the slower "Best" settings (50 steps) instead of "Fast".
+        /// Use the faster "Fast" settings (ComfyUI's template) instead of OpenMOSS's own.
         #[arg(long)]
-        best: bool,
+        fast: bool,
     },
 }
 
@@ -296,20 +301,26 @@ pub async fn main(cmd: Command) -> Result<()> {
             width,
             height,
             seed,
-            best,
+            fast,
+            aspect,
         } => {
             use crate::comfy;
             if let Some(why) = comfy::not_ready() {
                 bail!("{why}");
             }
-            let (width, height) = crate::tools::image::fit_size(Some(width), Some(height));
+            let ratio = match aspect.as_deref() {
+                Some(a) => Some(crate::tools::image::parse_ratio(a).ok_or_else(|| anyhow!("can't read --aspect {a:?} (e.g. 16:9)"))?),
+                None => None,
+            };
+            let (width, height) = crate::tools::image::fit_size(width, height, ratio);
+            let quality = if fast { crate::config::ImageQuality::Fast } else { crate::config::ImageQuality::Best };
             let req = comfy::workflow::Request {
                 prompt,
-                negative: comfy::workflow::DEFAULT_NEGATIVE.into(),
+                negative: comfy::workflow::default_negative(quality).into(),
                 width,
                 height,
                 seed: seed.unwrap_or_else(crate::tools::image::random_seed),
-                quality: if best { crate::config::ImageQuality::Best } else { crate::config::ImageQuality::Fast },
+                quality,
             };
             let _lock = comfy::LOCK.lock().await;
             let started = std::time::Instant::now();
@@ -505,7 +516,7 @@ async fn run_headless(
         .await?;
     // Built once: a prompt that changes between turns makes llama-server reprocess
     // the whole conversation.
-    let system_prompt = agent::system_prompt(&project, &model_alias(&spec.model), Some(&scratch));
+    let system_prompt = agent::system_prompt(&project, &model_alias(&spec.model), Some(&scratch), cfg.images.enabled);
     let mode = PermissionMode::from_key(mode);
     if !images.is_empty() && !info.vision {
         bail!("this model has no vision projector loaded (download an mmproj file next to it)");
@@ -566,6 +577,7 @@ async fn run_headless(
                     eprint!("\x1b[2m{t}\x1b[0m");
                 }
                 AgentEvent::ToolProgress { text, .. } => eprintln!("  [{text}]"),
+                AgentEvent::Server(change) => eprintln!("[server] {change:?}"),
                 AgentEvent::AssistantMessage(m) => {
                     println!();
                     for c in m.tool_calls.unwrap_or_default() {

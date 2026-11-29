@@ -510,6 +510,9 @@ fn LlamaSection(q: String) -> Element {
             "Running {model}{}",
             n_ctx.map(|n| format!(" · context {n}")).unwrap_or_default()
         ),
+        ServerStatus::Paused { model, .. } => {
+            format!("Paused while an image is made ({model} comes back by itself)")
+        }
         ServerStatus::Error(e) => format!("Error: {e}"),
     };
     rsx! {
@@ -639,9 +642,11 @@ fn ImagesSection(q: String) -> Element {
         if let Some((done, total)) = c.download.filter(|d| d.1 > 0 && q.is_empty()) {
             div { class: "progress comfy-progress", div { class: "progress-fill", style: "width: {done * 100 / total}%" } }
         }
-        Row { title: "Quality", desc: "Fast: 25 steps (ComfyUI's settings). Best: 50 steps (OpenMOSS's own), about twice as slow.", q: q.clone(),
-            div { class: "segmented",
-                for (key, label) in [(ImageQuality::Fast, "Fast"), (ImageQuality::Best, "Best")] {
+        Row { title: "Quality",
+            desc: "Best: OpenMOSS's own settings (Euler, 50 steps, CFG 3, shift 5, layer 22 skipped on the negative branch, no negative prompt). Fast: ComfyUI's template (er_sde, 25 steps, CFG 2.5, a stock negative prompt), in about half the time.",
+            q: q.clone(),
+            div { class: "segmented", id: "image-quality",
+                for (key, label) in [(ImageQuality::Best, "Best"), (ImageQuality::Fast, "Fast")] {
                     button { key: "{label}", class: if cfg.quality == key { "on" } else { "" },
                         onclick: move |_| { config.write().images.quality = key; app.save_config(); },
                         "{label}"

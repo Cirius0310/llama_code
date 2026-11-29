@@ -96,13 +96,20 @@ with an NVIDIA GPU.
   then saves the PNG (`file_path`, else `<scratchpad>/images/<slug>.png`; a write for
   permissions, so the scratchpad never asks) and attaches it for a model with vision.
   Progress comes as `AgentEvent::ToolProgress` (`RunState::tool_progress`, shown on the
-  running group line). `src/comfy/`: the ComfyUI under `<data>/comfyui` (`ComfyUI/` checkout
+  running group line); the pause as `AgentEvent::Server(ServerChange)`, shown as
+  `ServerStatus::Paused` in the sidebar, info pane and Settings. While it is on, the system
+  prompt has a "# Making images" section (`agent::IMAGES_SECTION`: about 2 megapixels in a
+  fitting aspect ratio unless the user gives a size; `Core::system_prompt` rebuilds when the
+  setting changes), and a size not given defaults to ~2 MP (`image::fit_size`). `src/comfy/`: the ComfyUI under `<data>/comfyui` (`ComfyUI/` checkout
   of Comfy-Org/ComfyUI master, `venv/` made with uv when found, PyTorch from the wheel index
   for the driver's CUDA (`install::torch_index`), requirements reinstalled when their hash
   changes, a failed update goes back to the previous commit, `INSTALLED` written last;
   `base/` is ComfyUI's `--base-directory`), MOSS-Image SFT int8 convrot files from
-  `Comfy-Org/MOSS-Image` (`models.rs`), the graph from ComfyUI's own template without its
-  prompt rewriter (`workflow.rs`; Fast = template settings, Best = OpenMOSS's), the HTTP and
+  `Comfy-Org/MOSS-Image` (`models.rs`), the graph without the template's prompt rewriter
+  (`workflow.rs`; Best, the default = OpenMOSS's pipeline defaults: euler/sgm_uniform, 50
+  steps, CFG 3, shift 5 (`ModelSamplingAuraFlow`), block 22 skipped on the negative branch
+  for all steps, empty negative prompt; Fast = ComfyUI's template: er_sde, 25 steps, CFG 2.5,
+  the guide's negative tags), the HTTP and
   websocket client (`client.rs`), and `setup` (install/update + downloads). With
   "Update ComfyUI automatically" the app updates it at launch and daily (`actions::comfy_auto_update`).
   Never use the user's own ComfyUI. `llama_code comfy install|update|status` and
@@ -231,8 +238,10 @@ reinstall the release build so the KDE menu launcher runs the new version.
 - Image generation tests: `fake_comfy` (HTTP + websocket stand-in, `LLAMA_CODE_COMFY_URL`)
   with `serve_chat_vision`; the install test uses a local git repo (`LLAMA_CODE_COMFY_REPO`),
   `LLAMA_CODE_COMFY_TORCH=skip`, a stand-in Hub (`LLAMA_CODE_HF_URL`) and its own
-  `LLAMA_CODE_COMFY_DIR`. `generate_image_real_model` runs the real model and ComfyUI, only
-  with `LLAMA_CODE_TEST_COMFY=1` (after `llama_code comfy install`).
+  `LLAMA_CODE_COMFY_DIR`. The `generate_image_real_*` tests run the real model and ComfyUI
+  (size given, default 2 MP, two in a row, Stop then continue), only with
+  `LLAMA_CODE_TEST_COMFY=1` (after `llama_code comfy install`); run them with
+  `--test-threads=1 --nocapture` and look at the PNGs they print.
 - Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),
   `LLAMA_CODE_SERVER_URL` (use a running llama-server, e.g. from `llama_code serve --port N`,

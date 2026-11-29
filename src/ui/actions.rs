@@ -389,7 +389,7 @@ fn start_run(live: Live, core: Arc<Core>) {
             vision: info.vision,
             role: Default::default(),
             base_url: info.base_url,
-            system_prompt: core.system_prompt(&snapshot.id, &snapshot.project, &model_name),
+            system_prompt: core.system_prompt(&snapshot.id, &snapshot.project, &model_name, cfg.images.enabled),
             messages: snapshot.messages,
             tool_results: snapshot.tool_results,
             always_allow: snapshot
@@ -402,7 +402,7 @@ fn start_run(live: Live, core: Arc<Core>) {
             server: Some(core.server.clone()),
             images: cfg.images.enabled,
         };
-        live.session(|s| s.model = Some(model_name));
+        live.session(|s| s.model = Some(model_name.clone()));
         let base_url = agent_run.base_url.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let agent_task = tokio::spawn(agent::run(agent_run, tx));
@@ -490,6 +490,7 @@ fn start_run(live: Live, core: Arc<Core>) {
                 AgentEvent::ToolProgress { id, text } => live.run(|w| {
                     w.tool_progress.insert(id, text);
                 }),
+                AgentEvent::Server(change) => server_changed(live.app, &model_name, change),
                 AgentEvent::ToolResult {
                     id,
                     output,
@@ -1404,6 +1405,26 @@ pub fn rename_current(app: AppState, title: String) {
     rename_session(app, &id, title);
 }
 
+/// Show what a tool's pause did to llama-server (GenerateImage stops it while
+/// ComfyUI has the GPU).
+fn server_changed(app: AppState, model: &str, change: crate::llama::server::ServerChange) {
+    use crate::llama::server::ServerChange;
+    let mut server = app.server;
+    match change {
+        ServerChange::Paused => {
+            let n_ctx = match &*server.peek() {
+                ServerStatus::Ready { n_ctx, .. } => *n_ctx,
+                _ => None,
+            };
+            server.set(ServerStatus::Paused { model: model.to_string(), n_ctx });
+        }
+        ServerChange::Loading(s) => server.set(ServerStatus::Starting(s)),
+        ServerChange::Back { n_ctx } => server_ready(app, model.to_string(), n_ctx),
+        ServerChange::Down(None) => server.set(ServerStatus::Stopped),
+        ServerChange::Down(Some(e)) => server.set(ServerStatus::Error(e)),
+    }
+}
+
 /// Show the server as ready, and remember the context size if llama.cpp picked it.
 fn server_ready(app: AppState, model: String, n_ctx: Option<u64>) {
     let mut server = app.server;
@@ -1508,7 +1529,7 @@ fn compact(live: Live, core: Arc<Core>, focus: Option<String>) {
             let before = snap
                 .last_usage
                 .map_or(0, |u| u.prompt_tokens + u.completion_tokens);
-            let system = core.system_prompt(&snap.id, &snap.project, &model_name);
+            let system = core.system_prompt(&snap.id, &snap.project, &model_name, cfg.images.enabled);
             let owner = snap.id.clone();
             let todos = snap.todos.clone();
             let images = cfg.images.enabled;

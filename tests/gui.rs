@@ -6626,12 +6626,18 @@ fn generate_image_tool() {
     assert_eq!(std::fs::read(h.project.join("art/apple.png")).unwrap(), png, "the PNG ComfyUI made");
     h.wait_js("summary", "document.querySelector('.tool-group .tg-text')?.textContent === 'Generated an image'", 5);
     assert!(h.js_bool("!!document.querySelector('.tool-group .tg-thumb')"), "thumbnail on the summary line");
-    // What ComfyUI was asked for: MOSS-Image's graph at the given size, Fast preset.
+    // What ComfyUI was asked for: MOSS-Image's graph at the given size, with
+    // OpenMOSS's own settings (the default preset).
     let graph = calls.0.lock().unwrap().prompts[0].clone();
     assert_eq!(graph["6"]["inputs"]["width"], 768);
     assert_eq!(graph["6"]["inputs"]["height"], 512);
     assert_eq!(graph["4"]["inputs"]["text"], "A red apple on a wooden table, soft window light");
-    assert_eq!(graph["7"]["inputs"]["steps"], 25);
+    assert_eq!(graph["7"]["inputs"]["steps"], 50);
+    assert_eq!(graph["7"]["inputs"]["cfg"], 3.0);
+    assert_eq!(graph["7"]["inputs"]["sampler_name"], "euler");
+    assert_eq!(graph["10"]["inputs"]["single_layers"], "22");
+    assert_eq!(graph["11"]["inputs"]["shift"], 5.0);
+    assert_eq!(graph["5"]["inputs"]["text"], "", "no negative prompt");
     assert_eq!(graph["1"]["inputs"]["unet_name"], "moss_image_sft_int8_convrot.safetensors");
     // The model got the image with the result.
     let reqs = seen.lock().unwrap().clone();
@@ -6725,6 +6731,12 @@ fn generate_image_only_when_enabled() {
         agent[i]["tools"].to_string()
     };
     assert!(!tools_of(0).contains("GenerateImage"), "not offered while off");
+    let system_of = |i: usize| {
+        let reqs = seen.lock().unwrap().clone();
+        let agent: Vec<Value> = reqs.into_iter().filter(|r| r.get("tools").is_some()).collect();
+        agent[i]["messages"][0]["content"].as_str().unwrap_or("").to_string()
+    };
+    assert!(!system_of(0).contains("# Making images"), "no image section while off");
     // Turn it on in Settings → Images.
     h.click_text(".side-item", "Settings");
     h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
@@ -6741,6 +6753,11 @@ fn generate_image_only_when_enabled() {
     h.send_prompt("Draw a field");
     h.wait_idle(30);
     assert!(tools_of(1).contains("GenerateImage"), "offered once on");
+    let system = system_of(1);
+    assert!(system.contains("# Making images") && system.contains("about 2 megapixels"), "{system}");
+    // No size given: about 2 megapixels.
+    let graph = _calls.0.lock().unwrap().prompts[0].clone();
+    assert_eq!((graph["6"]["inputs"]["width"].as_u64(), graph["6"]["inputs"]["height"].as_u64()), (Some(1456), Some(1456)));
     // No vision: nothing attached, but the file is in the scratchpad and shown.
     let reqs = seen.lock().unwrap().clone();
     let last = reqs.iter().rfind(|r| r.get("tools").is_some()).unwrap().clone();
@@ -6823,6 +6840,7 @@ fn settings_images_install_and_auto_update() {
     h.wait_js("images section", "!!document.getElementById('images-toggle')", 5);
     let content = || h.js("return document.querySelector('.settings-content').textContent;").as_str().unwrap().to_string();
     assert!(content().contains("Not installed"), "{}", content());
+    assert!(h.js_bool("document.querySelector('#image-quality button.on').textContent === 'Best'"), "Best by default");
     assert!(content().contains("Not downloaded"), "{}", content());
     h.screenshot("before");
     h.click("#images-toggle");
@@ -6865,73 +6883,204 @@ fn settings_images_install_and_auto_update() {
     h.screenshot("updated");
 }
 
-/// The whole thing for real, opt-in (`LLAMA_CODE_TEST_COMFY=1`; needs the app's
-/// ComfyUI installed: `llama_code comfy install`): the real model calls
-/// GenerateImage, llama-server is paused for ComfyUI and MOSS-Image, comes back on
-/// the same port with its slot restored, and the model looks at the image.
+// ---- Image generation with the real model and the app's real ComfyUI (opt-in:
+// `LLAMA_CODE_TEST_COMFY=1`, after `llama_code comfy install`).
+
+/// A real-model image test's harness (its own llama-server, so it can be paused),
+/// with image generation on; `None` when the test is skipped.
+fn real_image_test(name: &str) -> Option<Harness> {
+    if std::env::var_os("LLAMA_CODE_TEST_COMFY").is_none() {
+        eprintln!("skipping {name}: set LLAMA_CODE_TEST_COMFY=1 (needs `llama_code comfy install`)");
+        return None;
+    }
+    // No update of the real ComfyUI in the middle of a test.
+    Harness::start(
+        name,
+        Opts { server: Server::Own, config: "[images]\nenabled = true\nauto_update = false\n", ..Opts::model() },
+    )
+}
+
+/// Width and height of a PNG file, which is kept next to the screenshots
+/// (`<test>-image-<name>`) to look at.
+fn png_dims(path: &Path) -> (u32, u32) {
+    let shots = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gui-shots");
+    let _ = std::fs::create_dir_all(&shots);
+    let test = std::thread::current().name().unwrap_or("test").rsplit("::").next().unwrap_or("test").to_string();
+    let _ = std::fs::copy(path, shots.join(format!("{test}-image-{}", path.file_name().unwrap().to_string_lossy())));
+    let png = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let at = |o: usize| u32::from_be_bytes(png[o..o + 4].try_into().unwrap());
+    (at(16), at(20))
+}
+
+fn comfy_running() -> bool {
+    String::from_utf8_lossy(&Command::new("pgrep").args(["-f", "ComfyUI/main.py --listen"]).output().unwrap().stdout)
+        .lines()
+        .any(|l| !l.trim().is_empty())
+}
+
+impl Harness {
+    /// The port of this app's llama-server, waiting for it to start.
+    fn llama_port(&self) -> String {
+        let port_of = |pid: &str| -> Option<String> {
+            let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let args: Vec<String> = cmd.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect();
+            args.iter().position(|a| a == "--port").and_then(|i| args.get(i + 1).cloned())
+        };
+        let t = Instant::now();
+        loop {
+            if let Some(p) = self.servers().first().and_then(|pid| port_of(pid)) {
+                return p;
+            }
+            assert!(t.elapsed() < Duration::from_secs(300), "llama-server didn't start");
+            sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// The end of llama-server's log, as Settings → llama.cpp shows it.
+    fn llama_log(&self) -> String {
+        self.click_text(".side-item", "Settings");
+        self.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+        self.click_text(".settings-nav-item", "llama.cpp");
+        self.click_text(".set-row .btn", "Show log");
+        self.wait_js("server log", "!!document.querySelector('.settings-content .log')", 5);
+        let log = self.js("return document.querySelector('.settings-content .log').textContent;").as_str().unwrap().to_string();
+        self.key("Escape");
+        self.wait_js("closed", "!document.querySelector('.settings-modal')", 5);
+        log
+    }
+
+    /// The text of the model's last reply.
+    fn last_reply(&self) -> String {
+        self.js("const m = document.querySelectorAll('.transcript .md'); return m.length ? m[m.length - 1].textContent : '';")
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn sidebar_status(&self) -> String {
+        self.js("return document.querySelector('.side-footer-text')?.textContent || '';").as_str().unwrap().to_string()
+    }
+}
+
+/// The real model calls GenerateImage at the size the user gave; llama-server is
+/// paused for ComfyUI (the sidebar says so), comes back on the same port with its
+/// slot restored, and the model looks at the image.
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
 fn generate_image_real_model() {
-    if std::env::var_os("LLAMA_CODE_TEST_COMFY").is_none() {
-        eprintln!("skipping generate_image_real_model: set LLAMA_CODE_TEST_COMFY=1 (needs `llama_code comfy install`)");
-        return;
-    }
-    let Some(mut h) = Harness::start(
-        "genimagereal",
-        // No update of the real ComfyUI in the middle of the test.
-        Opts { server: Server::Own, config: "[images]\nenabled = true\nauto_update = false\n", ..Opts::model() },
-    ) else {
-        return;
-    };
-    let port_of = |pid: &str| -> Option<String> {
-        let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-        let args: Vec<String> = cmd.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect();
-        args.iter().position(|a| a == "--port").and_then(|i| args.get(i + 1).cloned())
-    };
+    let Some(mut h) = real_image_test("genimagereal") else { return };
     h.send_prompt(
-        "Use the GenerateImage tool once to make a 1024x1024 picture of a red apple on a wooden table, saved as apple.png in the project. Then look at the image you got back and describe it in one sentence.",
+        "Use the GenerateImage tool once to make a 1024x1024 picture of an apple on a table, saved as apple.png in the project. Then look at the image you got back and tell me in one sentence what color the apple is and what the table is made of, without naming the file.",
     );
-    // The port llama-server was started on, before it is paused.
-    let t = Instant::now();
-    let before = loop {
-        if let Some(p) = h.servers().first().and_then(|pid| port_of(pid)) {
-            break p;
-        }
-        assert!(t.elapsed() < Duration::from_secs(300), "llama-server didn't start");
-        sleep(Duration::from_millis(200));
-    };
+    let before = h.llama_port();
+    let model = h.model.as_ref().unwrap().file_stem().unwrap().to_string_lossy().to_string();
+    h.wait_js("ready", &format!("document.querySelector('.side-footer-text')?.textContent === {model:?}"), 300);
     h.wait_js(
-        "drawing",
-        "/Generating an image — /.test(document.querySelector('.tool-group .tg-text')?.textContent || '')",
+        "paused in the sidebar",
+        "document.querySelector('.side-footer-text')?.textContent === 'Paused for an image' && document.querySelector('.side-footer .dot-paused')",
         600,
     );
+    h.wait_js("drawing", "/Generating an image — Step/.test(document.querySelector('.tool-group .tg-text')?.textContent || '')", 300);
     h.screenshot("drawing");
     h.wait_idle(900);
     h.screenshot("done");
-    let png = std::fs::read(h.project.join("apple.png")).expect("apple.png");
-    let dim = |o: usize| u32::from_be_bytes(png[o..o + 4].try_into().unwrap());
-    assert_eq!((dim(16), dim(20)), (1024, 1024), "PNG size");
+    assert_eq!(png_dims(&h.project.join("apple.png")), (1024, 1024), "the size asked for");
+    assert_eq!(h.sidebar_status(), model, "ready again in the sidebar");
     let servers = h.servers();
     assert_eq!(servers.len(), 1, "one llama-server after the image");
-    assert_eq!(port_of(&servers[0]).as_deref(), Some(before.as_str()), "back on the same port");
-    assert!(
-        !String::from_utf8_lossy(&Command::new("pgrep").args(["-f", "ComfyUI/main.py --listen"]).output().unwrap().stdout)
-            .lines()
-            .any(|l| !l.trim().is_empty()),
-        "ComfyUI stopped after the image"
-    );
+    assert_eq!(h.llama_port(), before, "back on the same port");
+    assert!(!comfy_running(), "ComfyUI stopped after the image");
     let transcript = h.js("return document.querySelector('.transcript').textContent;").as_str().unwrap().to_lowercase();
-    assert!(transcript.contains("generated apple.png") || transcript.contains("generated an image"), "{transcript}");
-    let reply = h.js("const m = document.querySelectorAll('.transcript .md'); return m[m.length - 1].textContent;");
-    assert!(reply.as_str().unwrap().to_lowercase().contains("apple"), "the model saw the image: {reply}");
-    // The server log (Settings → llama.cpp) says the slot came back.
-    h.click_text(".side-item", "Settings");
-    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
-    h.click_text(".settings-nav-item", "llama.cpp");
-    h.click_text(".set-row .btn", "Show log");
-    h.wait_js("server log", "!!document.querySelector('.settings-content .log')", 5);
-    let log = h.js("return document.querySelector('.settings-content .log').textContent;").as_str().unwrap().to_string();
+    assert!(transcript.contains("generated an image"), "{transcript}");
+    // What only looking at the image tells: the colors and materials it came out with.
+    let reply = h.last_reply().to_lowercase();
+    assert!(
+        ["red", "green", "yellow"].iter().any(|c| reply.contains(c)) && ["wood", "marble", "stone", "glass", "metal"].iter().any(|m| reply.contains(m)),
+        "the model saw the image: {reply}"
+    );
+    let log = h.llama_log();
     assert!(log.contains("llama_code: restored slot 0"), "{}", &log[log.len().saturating_sub(3000)..]);
-    eprintln!("[genimagereal] {}", log.lines().filter(|l| l.contains("llama_code:") || l.contains("slot")).collect::<Vec<_>>().join("\n"));
+    eprintln!("[genimagereal] reply: {reply}");
+    h.kill_app_and_check_server_exits();
+}
+
+/// Without a size from the user the model makes about 2 megapixels, in a shape
+/// that fits the request (a wide banner).
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn generate_image_real_default_size() {
+    let Some(mut h) = real_image_test("genimagesize") else { return };
+    h.send_prompt(
+        "Make a wide banner picture for the top of my blog: a lighthouse on a cliff at sunset, saved as banner.png in the project. Then just say done.",
+    );
+    h.wait_idle(900);
+    h.screenshot("done");
+    let (w, h_px) = png_dims(&h.project.join("banner.png"));
+    let mp = (w * h_px) as f64 / (1024.0 * 1024.0);
+    eprintln!("[genimagesize] banner.png is {w}×{h_px} ({mp:.2} MP)");
+    assert!((1.85..2.2).contains(&mp), "about 2 MP: {w}×{h_px}");
+    assert!(w > h_px, "wide: {w}×{h_px}");
+    assert!(!comfy_running());
+    h.kill_app_and_check_server_exits();
+}
+
+/// Two images in one turn: two pauses, each followed by the model's next step
+/// on a restored slot; text in the images.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn generate_image_real_two_in_a_row() {
+    let Some(mut h) = real_image_test("genimagetwo") else { return };
+    h.send_prompt(
+        "Make two posters, one GenerateImage call at a time: first a dark poster with the big title \"LLAMA CODE\" in bold white letters, saved as poster-dark.png; then the same poster in light colors, saved as poster-light.png. Then tell me in one sentence each whether the title came out right.",
+    );
+    let before = h.llama_port();
+    h.wait_idle(1500);
+    h.screenshot("done");
+    for f in ["poster-dark.png", "poster-light.png"] {
+        let (w, hh) = png_dims(&h.project.join(f));
+        let mp = (w * hh) as f64 / (1024.0 * 1024.0);
+        eprintln!("[genimagetwo] {f}: {w}×{hh} ({mp:.2} MP)");
+        // The shape is the model's choice (square or tall); the size is the rule.
+        assert!((1.85..2.2).contains(&mp), "about 2 MP: {f} {w}×{hh}");
+    }
+    // One group, or one per image when the model wrote in between.
+    let summary = h.js("return [...document.querySelectorAll('.tool-group .tg-text')].map(e => e.textContent).join(' | ');");
+    let summary = summary.as_str().unwrap();
+    let made = summary.matches("Generated an image").count() + 2 * summary.matches("Generated 2 images").count();
+    assert_eq!(made, 2, "{summary}");
+    assert_eq!(h.llama_port(), before, "back on the same port after both");
+    assert!(!comfy_running());
+    eprintln!("[genimagetwo] reply: {}", h.last_reply());
+    let log = h.llama_log();
+    assert!(log.contains("llama_code: restored slot 0"), "{}", &log[log.len().saturating_sub(3000)..]);
+    h.kill_app_and_check_server_exits();
+}
+
+/// Stop while the image is drawn: ComfyUI goes away, llama-server stays stopped
+/// (the sidebar says idle) until the next message, which brings it back with the
+/// conversation's slot, and the model still knows what the user asked.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn generate_image_real_stop_then_continue() {
+    let Some(mut h) = real_image_test("genimagestopreal") else { return };
+    h.send_prompt("Make a picture of a ginger cat wearing a red scarf, saved as cat.png in the project.");
+    let before = h.llama_port();
+    h.wait_js("drawing", "/Generating an image — Step/.test(document.querySelector('.tool-group .tg-text')?.textContent || '')", 600);
+    h.click(".cmp-icon.stop");
+    h.wait_idle(60);
+    h.screenshot("stopped");
+    assert!(!comfy_running(), "ComfyUI stopped with the run");
+    assert!(h.servers().is_empty(), "llama-server stays stopped until the next message");
+    h.wait_js("idle in the sidebar", "document.querySelector('.side-footer-text')?.textContent === 'llama-server idle'", 5);
+    assert!(!h.project.join("cat.png").exists());
+    h.send_prompt("Never mind the picture. In one short sentence: what did I ask you to draw?");
+    h.wait_idle(600);
+    h.screenshot("continued");
+    let reply = h.last_reply();
+    eprintln!("[genimagestopreal] reply: {reply}");
+    assert!(reply.to_lowercase().contains("cat"), "{reply}");
+    assert_eq!(h.llama_port(), before, "the same port again");
+    let log = h.llama_log();
+    assert!(log.contains("llama_code: restored slot 0"), "{}", &log[log.len().saturating_sub(3000)..]);
     h.kill_app_and_check_server_exits();
 }

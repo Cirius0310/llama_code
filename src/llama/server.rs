@@ -476,6 +476,21 @@ struct Suspended {
     slot: Option<String>,
 }
 
+/// What happened to the app's llama-server while a tool paused it (GenerateImage),
+/// for the app's status display.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerChange {
+    /// Stopped to free the GPU; comes back by itself.
+    Paused,
+    /// Loading again (llama-server's status line).
+    Loading(String),
+    /// Back and ready.
+    Back { n_ctx: Option<u64> },
+    /// Not brought back: the run was stopped (the next message starts it), or it
+    /// failed to start (the error).
+    Down(Option<String>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerInfo {
     pub base_url: String,

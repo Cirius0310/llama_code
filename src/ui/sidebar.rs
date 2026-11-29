@@ -53,6 +53,7 @@ pub fn Sidebar() -> Element {
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
         ServerStatus::Starting(_) => ("dot-busy", "Starting llama-server…".to_string()),
         ServerStatus::Ready { model, .. } => ("dot-ok", model.clone()),
+        ServerStatus::Paused { .. } => ("dot-paused", "Paused for an image".to_string()),
         ServerStatus::Error(_) => ("dot-err", "llama-server error".to_string()),
     };
 

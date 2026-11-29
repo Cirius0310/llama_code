@@ -72,7 +72,8 @@ pub async fn run(
         let mut progressing = false;
         while let Some(ev) = rx.recv().await {
             let update = match ev {
-                ev @ AgentEvent::PermissionRequest { .. } => {
+                // Permission requests and llama-server's state are the app's to show.
+                ev @ (AgentEvent::PermissionRequest { .. } | AgentEvent::Server(_)) => {
                     let _ = events.send(ev);
                     continue;
                 }

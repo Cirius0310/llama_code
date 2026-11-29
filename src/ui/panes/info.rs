@@ -36,6 +36,7 @@ pub fn InfoPane() -> Element {
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
         ServerStatus::Starting(s) => ("dot-busy", s.clone()),
         ServerStatus::Ready { model, .. } => ("dot-ok", model.clone()),
+        ServerStatus::Paused { model, .. } => ("dot-paused", format!("{model} · paused for an image")),
         ServerStatus::Error(e) => ("dot-err", e.clone()),
     };
     let window = crate::ui::state::ctx_window(&server, &app.config.read());

@@ -37,23 +37,28 @@ pub struct Core {
 pub struct SessionPrompt {
     model: String,
     project: PathBuf,
+    /// Built with the image generation section (Settings → Images on).
+    images: bool,
     text: String,
 }
 
 impl Core {
-    pub fn system_prompt(&self, session_id: &str, project: &std::path::Path, model: &str) -> String {
+    /// The session's system prompt. Turning image generation on or off rebuilds it
+    /// (the tool list changes then anyway).
+    pub fn system_prompt(&self, session_id: &str, project: &std::path::Path, model: &str, images: bool) -> String {
         let mut map = self.prompts.lock().unwrap();
         if let Some(p) = map.get(session_id)
             && p.model == model
             && p.project == project
+            && p.images == images
         {
             return p.text.clone();
         }
         let scratch = crate::scratch::dir(session_id);
-        let text = crate::agent::system_prompt(project, model, Some(&scratch));
+        let text = crate::agent::system_prompt(project, model, Some(&scratch), images);
         map.insert(
             session_id.to_string(),
-            SessionPrompt { model: model.to_string(), project: project.to_path_buf(), text: text.clone() },
+            SessionPrompt { model: model.to_string(), project: project.to_path_buf(), images, text: text.clone() },
         );
         text
     }
@@ -129,6 +134,11 @@ pub enum ServerStatus {
         model: String,
         n_ctx: Option<u64>,
     },
+    /// Stopped for a moment to free the GPU (GenerateImage); comes back by itself.
+    Paused {
+        model: String,
+        n_ctx: Option<u64>,
+    },
     Error(String),
 }
 
@@ -138,7 +148,9 @@ pub enum ServerStatus {
 pub fn ctx_window(server: &ServerStatus, cfg: &Config) -> Option<(u64, bool)> {
     use crate::config::CtxGuess;
     match (server, cfg.ctx_guess()) {
-        (ServerStatus::Ready { n_ctx: Some(n), .. }, _) => Some((*n, true)),
+        (ServerStatus::Ready { n_ctx: Some(n), .. } | ServerStatus::Paused { n_ctx: Some(n), .. }, _) => {
+            Some((*n, true))
+        }
         (_, CtxGuess::Fixed(n)) => Some((n, true)),
         (_, CtxGuess::LastAuto(n)) => Some((n, false)),
         (_, CtxGuess::Auto) => None,
@@ -535,12 +547,16 @@ mod tests {
         let notes = dir.path().join("CLAUDE.md");
         std::fs::write(&notes, "first notes").unwrap();
         let core = core();
-        let a = core.system_prompt("s1", dir.path(), "m");
+        let a = core.system_prompt("s1", dir.path(), "m", false);
         assert!(a.contains("first notes"));
+        assert!(!a.contains("GenerateImage"), "no image section while image generation is off");
         std::fs::write(&notes, "second notes").unwrap();
-        assert_eq!(core.system_prompt("s1", dir.path(), "m"), a, "edits wait for the next session");
+        assert_eq!(core.system_prompt("s1", dir.path(), "m", false), a, "edits wait for the next session");
         // A new session, or another model (a new server: nothing cached), reads it again.
-        assert!(core.system_prompt("s2", dir.path(), "m").contains("second notes"));
-        assert!(core.system_prompt("s1", dir.path(), "other").contains("second notes"));
+        assert!(core.system_prompt("s2", dir.path(), "m", false).contains("second notes"));
+        assert!(core.system_prompt("s1", dir.path(), "other", false).contains("second notes"));
+        // Turning image generation on adds its section (2 megapixels unless asked otherwise).
+        let on = core.system_prompt("s1", dir.path(), "other", true);
+        assert!(on.contains("# Making images") && on.contains("about 2 megapixels") && on.contains("aspect_ratio"), "{on}");
     }
 }

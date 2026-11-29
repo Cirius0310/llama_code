@@ -132,6 +132,7 @@ a.link { color: var(--clay); cursor: pointer; }
 .dot-idle { background: var(--faint); }
 .dot-busy { background: var(--amber); animation: pulse 1.2s infinite; }
 .dot-err { background: var(--red); }
+.dot-paused { background: var(--amber); }
 @keyframes pulse { 50% { opacity: .35; } }
 
 /* ---------- Strip (build banner) ---------- */

@@ -96,7 +96,7 @@ impl Default for ImageSettings {
         Self {
             enabled: false,
             auto_update: true,
-            quality: ImageQuality::Fast,
+            quality: ImageQuality::Best,
         }
     }
 }
@@ -105,10 +105,11 @@ impl Default for ImageSettings {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageQuality {
-    /// ComfyUI's template: 25 steps, CFG 2.5, er_sde.
-    #[default]
+    /// ComfyUI's template: er_sde, 25 steps, CFG 2.5, the guide's negative prompt.
     Fast,
-    /// OpenMOSS's own settings: 50 steps, CFG 3, euler, skip-layer guidance.
+    /// OpenMOSS's own settings: Euler, 50 steps, CFG 3, shift 5, block 22 skipped on
+    /// the negative branch, no negative prompt.
+    #[default]
     Best,
 }
 
