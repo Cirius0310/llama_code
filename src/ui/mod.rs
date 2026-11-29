@@ -15,6 +15,7 @@ mod panes;
 mod permission;
 mod plan;
 mod question;
+mod secret;
 mod presentation;
 mod settings;
 mod sidebar;

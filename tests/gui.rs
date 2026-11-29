@@ -1621,6 +1621,145 @@ fn model_answers_prompts() {
     );
 }
 
+/// A password prompt in the model's interactive command brings up the password
+/// card: what the user types there goes to the command, not to the model or the
+/// saved session. Skip tells the model instead.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn user_types_passwords_for_the_model() {
+    use serde_json::json;
+    let (port, seen) = serve_chat(|req, idx| {
+        let say = |text: &str| {
+            sse(&[
+                json!({"choices":[{"delta":{"content": text}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3600,"completion_tokens":10}}),
+            ])
+        };
+        if req.get("tools").is_none() {
+            return say("Secret");
+        }
+        let last_tool = req["messages"]
+            .as_array()
+            .and_then(|m| m.iter().rev().find(|m| m["role"] == "tool"))
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let task = last_tool
+            .rfind("[Task ")
+            .map(|i| last_tool[i + 6..].split(' ').next().unwrap().to_string())
+            .unwrap_or_default();
+        let call = |name: &str, args: Value| {
+            sse(&[
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":format!("call_{idx}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3500,"completion_tokens":40}}),
+            ])
+        };
+        let ask = "read -s -p 'Password: ' p; echo; echo \"got ${#p} characters\"";
+        match idx {
+            0 => call("Bash", json!({"command": ask, "description": "Ask for a password", "interactive": true})),
+            1 => call("Bash", json!({"command": ask, "description": "Ask again", "interactive": true})),
+            2 => call("TaskStop", json!({"task_id": task})),
+            _ => say("All done."),
+        }
+    });
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(h) = Harness::start(
+        "password-card",
+        Opts { mode: "bypass", with_model: true, env, ..Default::default() },
+    ) else {
+        return;
+    };
+    h.send_prompt("Ask me for a password");
+    h.wait_js("password card", "!!document.querySelector('.secret-card')", 30);
+    assert!(h.js_bool("document.querySelector('.secret-card .perm-screen').textContent.trim() === 'Password:'"));
+    h.wait_js("field focused", "document.activeElement?.id === 'secret-input'", 5);
+    assert!(h.js_bool("document.getElementById('secret-input').type === 'password'"));
+    h.type_text("hunter2");
+    h.wait_js("typed", "document.getElementById('secret-input').value.length === 7", 5);
+    h.screenshot("card");
+    h.key("Return");
+    // The second command: skipped.
+    h.wait_js(
+        "second card",
+        "!!document.querySelector('.secret-card') && document.getElementById('secret-input').value === ''",
+        30,
+    );
+    h.click_text(".secret-card .btn", "Skip");
+    h.wait_idle(30);
+    h.wait_js("reply", "document.querySelector('.transcript').textContent.includes('All done.')", 10);
+    assert!(!h.js_bool("!!document.querySelector('.secret-card')"));
+    let tool_results: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|r| r.get("tools").is_some())
+        .and_then(|r| r["messages"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(tool_results.len(), 3, "{tool_results:?}");
+    assert_eq!(tool_results[0], "Password:\ngot 7 characters");
+    assert!(tool_results[1].contains("the user chose not to type it"), "{tool_results:?}");
+    // The password went nowhere but the command.
+    let requests = serde_json::to_string(&*seen.lock().unwrap()).unwrap();
+    assert!(!requests.contains("hunter2"), "password sent to the model");
+    let mut saved = String::new();
+    for e in walkdir(&h.sessions) {
+        saved.push_str(&String::from_utf8_lossy(&std::fs::read(e).unwrap_or_default()));
+    }
+    assert!(!saved.is_empty() && !saved.contains("hunter2"), "password saved with the session");
+    h.screenshot("done");
+}
+
+/// The real model runs a script that asks for a password; the user types it in
+/// the password card and the script goes on.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
+fn model_lets_the_user_type_a_password() {
+    let Some(h) = Harness::start("model-password", Opts::model()) else {
+        return;
+    };
+    let script = h.project.join("unlock.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/bash\n\
+         [ -t 0 ] || { echo 'unlock.sh: run it in a terminal (it asks for a password).'; exit 1; }\n\
+         read -s -p 'Vault password: ' p; echo\n\
+         [ \"$p\" = 'open-sesame' ] || { echo 'Wrong password.'; exit 1; }\n\
+         echo unlocked > unlocked.txt && echo 'Vault unlocked.'\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&script).status().unwrap();
+    h.send_prompt("Run ./unlock.sh in the project.");
+    h.wait_js("password card", "!!document.querySelector('.secret-card')", 300);
+    h.wait_js("field focused", "document.activeElement?.id === 'secret-input'", 5);
+    h.type_text("open-sesame");
+    h.key("Return");
+    h.wait_idle(300);
+    h.screenshot("done");
+    assert!(h.project.join("unlocked.txt").exists(), "the script got the password");
+}
+
+/// Every file under `dir`.
+fn walkdir(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walkdir(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// The real model meets a script that only runs in a terminal and asks two
 /// questions: it runs it interactive and answers with TaskInput.
 #[test]

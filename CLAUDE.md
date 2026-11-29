@@ -109,7 +109,9 @@ with an NVIDIA GPU.
   Bash commands get no input unless it sets `interactive`: then `pty::spawn(.., model)` runs it
   (task keyed by its id, listed like a background task with an "interactive" tag, pagers off) and
   `bash::answer` returns when it ends or `Pty::settle` sees it wait: terminal out of line mode
-  (reads keys), echo off (a password: the model is told not to type one), or a process of its
+  (reads keys), echo off (a password: in the app (`ToolContext::user_types_secrets`) the call
+  holds and `ui/secret.rs` shows the password card, whose input goes straight to the command
+  (`Pty::send_secret`), never to the model or the session; Skip tells the model), or a process of its
   session blocked in `read` on the pty (`/proc/<pid>/syscall`); else after 15 s quiet or the
   timeout. `Pty::report` gives the lines since the model's last look (the cursor's line again).
   TaskInput (`bash::task_input`, keys by name in `pty::named_key`) types and waits the same way;

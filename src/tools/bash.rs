@@ -9,7 +9,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::tasks::{Task, TaskStatus, registry};
-use crate::pty::{Pty, Settled, Waiting};
+use crate::pty::{Pty, Secret, Settled, Waiting};
 use super::{ToolContext, ToolOutput};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -197,11 +197,33 @@ fn timeout_of(args: &Value) -> u64 {
 /// and tell the model what it printed meanwhile and what it can do next.
 async fn answer(pty: &Arc<Pty>, timeout: Duration, ctx: &ToolContext) -> ToolOutput {
     let id = pty.task.id.clone();
-    let Some(settled) = pty.settle(timeout, &ctx.cancel).await else {
+    let interrupted = || async {
         pty.task.mark_notified();
         pty.task.request_stop();
         let _ = tokio::time::timeout(Duration::from_secs(5), pty.wait_end()).await;
-        return ToolOutput::err(format!("{}\nCommand interrupted by user.", pty.report()).trim_start().to_string());
+        ToolOutput::err(format!("{}\nCommand interrupted by user.", pty.report()).trim_start().to_string())
+    };
+    let settled = loop {
+        let Some(s) = pty.settle(timeout, &ctx.cancel).await else {
+            return interrupted().await;
+        };
+        // A password prompt waits for the user (the app's password card): what
+        // they type goes to the command, and the model only sees what follows.
+        if s != Settled::Waiting(Waiting::Password) || !ctx.user_types_secrets || pty.secret_state() == Secret::Skipped {
+            break s;
+        }
+        pty.ask_secret();
+        tokio::select! {
+            _ = pty.secret_answered() => {}
+            _ = pty.wait_end() => {}
+            _ = ctx.cancel.cancelled() => {
+                pty.skip_secret();
+                return interrupted().await;
+            }
+        }
+        if pty.secret_state() == Secret::Skipped {
+            break s;
+        }
     };
     let screen = pty.report();
     let screen = if screen.trim().is_empty() { "(no output yet)".to_string() } else { screen };
@@ -220,6 +242,9 @@ async fn answer(pty: &Arc<Pty>, timeout: Duration, ctx: &ToolContext) -> ToolOut
         )),
         Settled::Waiting(Waiting::Keys) => next(format!(
             "Task {id} reads keys itself (a menu, REPL, pager or editor). Send them with TaskInput (task_id \"{id}\"): text to type, keys such as [\"Down\", \"Enter\"]. TaskStop stops it."
+        )),
+        Settled::Waiting(Waiting::Password) if pty.secret_state() == Secret::Skipped => next(format!(
+            "Task {id} asks for a password or another secret, and the user chose not to type it. Don't type or guess one: stop it with TaskStop and find a way that needs no password, or ask the user what to do."
         )),
         Settled::Waiting(Waiting::Password) => next(format!(
             "Task {id} asks for a password or another secret (what is typed isn't shown). Don't type or guess one: stop it with TaskStop, then ask the user to run the command themselves (in the app's Terminal pane), or find a way that needs no password."
@@ -463,6 +488,64 @@ mod tests {
         let out = run(&json!({"command": "echo nope; exit 4", "interactive": true}), &ctx).await;
         assert!(out.is_error);
         assert_eq!(out.content, "nope\n[exit code 4]");
+    }
+
+    /// The command of `owner` whose password card is up, once it is.
+    async fn asking(owner: &str) -> Arc<Pty> {
+        for _ in 0..200 {
+            if let Some(p) = crate::pty::asking_secret(owner).into_iter().next() {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no password card");
+    }
+
+    #[tokio::test]
+    async fn passwords_are_typed_by_the_user() {
+        let (_d, mut ctx) = interactive_ctx();
+        ctx.user_types_secrets = true;
+        let owner = ctx.owner.clone();
+        let user = tokio::spawn(async move {
+            let p = asking(&owner).await;
+            p.send_secret("x");
+            // A second prompt brings the card back.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let p = asking(&owner).await;
+            assert!(p.tail_text(3).ends_with("Again:"), "{}", p.tail_text(3));
+            p.send_secret("hunter2");
+        });
+        let cmd = r#"read -s -p 'Password: ' a; echo; read -s -p 'Again: ' b; echo; echo "got ${#a}+${#b}""#;
+        let out = run(&json!({"command": cmd, "interactive": true}), &ctx).await;
+        user.await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, "Password:\nAgain:\ngot 1+7");
+        assert!(crate::pty::asking_secret(&ctx.owner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn skipped_and_cancelled_password_prompts() {
+        let (_d, mut ctx) = interactive_ctx();
+        ctx.user_types_secrets = true;
+        let owner = ctx.owner.clone();
+        tokio::spawn(async move { asking(&owner).await.skip_secret() });
+        let out = run(&json!({"command": "read -s -p 'Password: ' p", "interactive": true}), &ctx).await;
+        assert!(out.content.contains("the user chose not to type it"), "{}", out.content);
+        // The model's next look doesn't bring the card back.
+        let id = task_of(&out.content);
+        let out = task_input(&json!({"task_id": id, "timeout_ms": 1000}), &ctx).await;
+        assert!(out.content.contains("chose not to type it"), "{}", out.content);
+        task_stop(&json!({"task_id": id}), &ctx).await;
+        // Stopping the run while the card is up stops the command.
+        let cancel = ctx.cancel.clone();
+        let owner = ctx.owner.clone();
+        tokio::spawn(async move {
+            asking(&owner).await;
+            cancel.cancel();
+        });
+        let out = run(&json!({"command": "read -s -p 'Password: ' p", "interactive": true}), &ctx).await;
+        assert!(out.is_error && out.content.ends_with("Command interrupted by user."), "{}", out.content);
+        assert!(crate::pty::asking_secret(&ctx.owner).is_empty());
     }
 
     #[tokio::test]

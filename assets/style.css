@@ -357,6 +357,8 @@ a.link { color: var(--clay); cursor: pointer; }
 .perm-desc { color: var(--muted); font-size: 14px; margin-bottom: -4px; }
 .perm-screen pre { white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto; }
 .perm-typed { font-size: 14px; }
+.secret-note { color: var(--muted); font-size: 13.5px; }
+.secret-input { flex: 1; min-width: 160px; }
 .perm-typed code { font-family: "Noto Sans Mono", "DejaVu Sans Mono", ui-monospace, monospace; background: var(--code); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
 .perm-from { color: var(--muted); font-size: 13.5px; margin-top: -6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .perm-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

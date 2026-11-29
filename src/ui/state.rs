@@ -67,6 +67,7 @@ impl Core {
                 c.owner = session_id.to_string();
                 c.scratch = Some(crate::scratch::dir(session_id));
                 c.history = Some(crate::file_history::dir(session_id));
+                c.user_types_secrets = true;
                 c
             });
         // Fresh cancel token per run; cwd/todos are shared.

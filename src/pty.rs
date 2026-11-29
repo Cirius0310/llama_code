@@ -161,6 +161,7 @@ pub struct Pty {
     /// Every line it left (numbered, notes last) and whether it failed.
     finished: Mutex<Option<(Numbered, bool)>>,
     ended: watch::Sender<bool>,
+    secret: watch::Sender<Secret>,
 }
 
 /// What the pane is showing while a command runs: the end of its output with a
@@ -180,6 +181,17 @@ pub enum Waiting {
     Password,
     /// It reads keys itself (menus, REPLs, editors, pagers).
     Keys,
+}
+
+/// The user's part in a password prompt of the model's command.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Secret {
+    #[default]
+    None,
+    /// The password card is up; the model's call waits for the user.
+    Asking,
+    /// The user chose not to type one: the model hears about the prompt.
+    Skipped,
 }
 
 /// Why [`Pty::settle`] returned.
@@ -404,6 +416,39 @@ impl Pty {
                 _ = cancel.cancelled() => return None,
             }
         }
+    }
+
+    /// Show the user the password card for this command (see [`asking_secret`]).
+    pub fn ask_secret(&self) {
+        self.secret.send_replace(Secret::Asking);
+        SECRETS.send_modify(|r| *r = r.wrapping_add(1));
+    }
+
+    /// The user typed the password: it goes to the command and Enter after it,
+    /// never through the model.
+    pub fn send_secret(&self, secret: &str) {
+        self.write(format!("{secret}\r").as_bytes());
+        self.set_secret(Secret::None);
+    }
+
+    /// The user won't type a password here.
+    pub fn skip_secret(&self) {
+        self.set_secret(Secret::Skipped);
+    }
+
+    fn set_secret(&self, s: Secret) {
+        self.secret.send_replace(s);
+        SECRETS.send_modify(|r| *r = r.wrapping_add(1));
+    }
+
+    pub fn secret_state(&self) -> Secret {
+        *self.secret.borrow()
+    }
+
+    /// Until the user has typed the password or skipped it.
+    pub async fn secret_answered(&self) {
+        let mut rx = self.secret.subscribe();
+        let _ = rx.wait_for(|s| *s != Secret::Asking).await;
     }
 
     pub async fn wait_end(&self) {
@@ -636,6 +681,27 @@ fn line_at(screen: &vt100::Screen, row: u16, cursor: Option<u16>) -> Line {
 static SESSIONS: LazyLock<Mutex<HashMap<String, Arc<Pty>>>> = LazyLock::new(Default::default);
 static SIZE: Mutex<(u16, u16)> = Mutex::new((24, 80));
 static REV: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+/// Changes when a password card comes up or goes.
+static SECRETS: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+
+/// The model's commands of `owner` (a session) waiting for the user to type a
+/// password, oldest first.
+pub fn asking_secret(owner: &str) -> Vec<Arc<Pty>> {
+    let mut v: Vec<Arc<Pty>> = SESSIONS
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|p| p.task.owner == owner && p.secret_state() == Secret::Asking)
+        .cloned()
+        .collect();
+    v.sort_by_key(|p| p.task.started);
+    v
+}
+
+/// Changes when a password card should come up or go.
+pub fn subscribe_secrets() -> watch::Receiver<u64> {
+    SECRETS.subscribe()
+}
 
 /// The command running in a terminal tab (`term:<tab>`), or the model's
 /// interactive command with this task id, if it is running.
@@ -787,6 +853,7 @@ pub fn spawn(command: &str, ctx: &ToolContext, title: &str, model: bool) -> Resu
         reported: Mutex::new(1),
         finished: Mutex::new(None),
         ended: watch::channel(false).0,
+        secret: watch::channel(Secret::None).0,
     });
     std::thread::spawn(move || write_loop(writer_fd, input_rx));
     let stop_reading = Arc::new(AtomicBool::new(false));
@@ -875,6 +942,9 @@ async fn supervise(
     SESSIONS.lock().unwrap().remove(&pty.key);
     pty.task.finish(how, code);
     pty.ended.send_replace(true);
+    if pty.secret_state() == Secret::Asking {
+        pty.set_secret(Secret::None);
+    }
     bump();
 }
 
@@ -967,6 +1037,7 @@ mod tests {
             reported: Mutex::new(1),
             finished: Mutex::new(None),
             ended: watch::channel(false).0,
+            secret: watch::channel(Secret::None).0,
         };
         (pty, slave)
     }

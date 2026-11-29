@@ -124,6 +124,10 @@ pub struct ToolContext {
     /// The session's file history (`crate::file_history`): Write and Edit keep
     /// a copy of each file they change there. `None`: no copies (CLI, tests).
     pub history: Option<PathBuf>,
+    /// Someone can type a password into the model's interactive commands (the
+    /// app's password card): a password prompt waits for them instead of going
+    /// back to the model. Not for the CLI or tests.
+    pub user_types_secrets: bool,
 }
 
 impl ToolContext {
@@ -136,6 +140,7 @@ impl ToolContext {
             cancel: CancellationToken::new(),
             scratch: None,
             history: None,
+            user_types_secrets: false,
         }
     }
 
@@ -227,7 +232,7 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             "Bash",
-            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Commands get no input: one that asks a question reads end-of-input and usually fails. For a command that needs answers (installers, `npm create`, prompts, REPLs), set interactive: it runs in a terminal, and the call returns when it ends or waits for input, with what it printed and a task id; answer with TaskInput. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running, you get a task id at once, and you are notified automatically (<task-notification>) when it exits. Don't start processes with `&` in a normal call: they are stopped when the command finishes.",
+            "Run a bash command in the project. The working directory persists between calls. Output (stdout+stderr) is truncated if very long. Commands get no input: one that asks a question reads end-of-input and usually fails. For a command that needs answers (installers, `npm create`, prompts, REPLs), set interactive: it runs in a terminal, and the call returns when it ends or waits for input, with what it printed and a task id; answer with TaskInput. A password prompt (sudo) needs interactive too: the user types the password in the app, and you see what follows. For servers, watchers or anything that runs for a long time, set run_in_background: the command keeps running, you get a task id at once, and you are notified automatically (<task-notification>) when it exits. Don't start processes with `&` in a normal call: they are stopped when the command finishes.",
             json!({"type":"object","properties":{
                 "command":{"type":"string"},
                 "description":{"type":"string","description":"5-10 word description of what the command does"},

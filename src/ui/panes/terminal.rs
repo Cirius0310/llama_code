@@ -20,8 +20,17 @@ use crate::ui::widgets::{MenuItem, MenuSeparator, Popover, set_input_value};
 
 /// Focus the prompt (or, while a command runs, the element that takes Ctrl+C).
 const FOCUS_INPUT: &str = "setTimeout(() => (document.getElementById('term-keys') || document.getElementById('term-input'))?.focus(), 0)";
-/// Focus the prompt once a finished command's output is on screen.
-const FOCUS_PROMPT: &str = "setTimeout(() => document.getElementById('term-input')?.focus(), 30)";
+/// Focus the prompt once it is on screen (it is hidden while a command runs and
+/// shows again after a render, which can take a while on a busy machine), trying
+/// for about a second. After a command ends (`force` false) only if nothing else
+/// took the focus meanwhile, e.g. the message box.
+fn focus_prompt(force: bool) -> String {
+    format!(
+        "(function f(n) {{ const i = document.getElementById('term-input'); const a = document.activeElement; \
+         if (!{force} && a && a !== document.body && a !== i && a.id !== 'term-keys') return; \
+         if (i && i.offsetParent) i.focus(); else if (n > 0) setTimeout(() => f(n - 1), 30); }})(30)"
+    )
+}
 
 /// Reports the pane's size in character cells (`["size", cols, rows]`, measured
 /// with `#term-measure`; one row is left for the command line above the output)
@@ -315,7 +324,7 @@ pub fn TerminalPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element 
                     }
                     t.running = false;
                 }
-                document::eval(FOCUS_PROMPT);
+                document::eval(&focus_prompt(false));
             });
         }
     };
@@ -528,7 +537,7 @@ fn close_tab(app: AppState, core: &Core, id: u64) {
             s.active = s.active.saturating_sub(1).min(s.tabs.len() - 1);
         }
     }
-    document::eval(FOCUS_PROMPT);
+    document::eval(&focus_prompt(true));
 }
 
 #[cfg(test)]

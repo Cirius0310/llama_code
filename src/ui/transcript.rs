@@ -13,6 +13,7 @@ use super::highlight;
 use super::icons::{Icon, Spinner};
 use super::markdown::{to_html, to_html_in};
 use super::permission::PermissionCard;
+use super::secret::SecretCard;
 use super::plan::{PlanCard, PlanRow};
 use super::question::QuestionCard;
 use super::state::{Pane, use_app, use_core};
@@ -182,6 +183,7 @@ pub fn ChatView() -> Element {
                     Icon { name: "arrow-down", size: 16 }
                 }
                 if has_pending { PermissionCard {} }
+                if run.running { SecretCard {} }
                 if has_question { QuestionCard {} }
                 if has_plan { PlanCard {} }
                 if read_only { RunningElsewhere {} }
