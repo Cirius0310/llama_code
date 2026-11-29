@@ -6,6 +6,7 @@ pub mod bash;
 pub mod chrome;
 pub mod extension;
 pub mod fs;
+pub mod image;
 pub mod kwin;
 pub mod plan;
 pub mod search;
@@ -183,7 +184,9 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     // Starting a subagent asks nothing; its own calls ask like any other.
     subagent::NAME,
 ];
-pub const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
+/// Tools that write a file the model names (`file_path`): allowed in "accept edits"
+/// mode, and inside the scratchpad in every mode.
+pub const EDIT_TOOLS: &[&str] = &["Write", "Edit", image::NAME];
 
 pub fn is_read_only(name: &str) -> bool {
     READ_ONLY_TOOLS.contains(&name)
@@ -200,9 +203,10 @@ pub(crate) fn tool(name: &str, description: &str, parameters: Value) -> Value {
     })
 }
 
-/// OpenAI-style tool schemas sent to llama-server.
-pub fn definitions() -> Vec<Value> {
-    vec![
+/// OpenAI-style tool schemas sent to llama-server. `images`: GenerateImage too
+/// (Settings → Images is on).
+pub fn definitions(images: bool) -> Vec<Value> {
+    let mut v = vec![
         tool(
             "Read",
             "Read a text file, or look at an image (png, jpg, webp, gif, bmp). Text comes back as lines prefixed with line numbers (`N\\t`); use offset/limit for large files. Always read a file before editing it. An image you read is shown to you only; to show it to the user, put a markdown image in your reply: ![caption](path/to/image.png).",
@@ -332,7 +336,11 @@ pub fn definitions() -> Vec<Value> {
         ask::definition(),
         plan::definition(),
         subagent::definition(),
-    ]
+    ];
+    if images {
+        v.push(image::definition());
+    }
+    v
 }
 
 fn s<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -405,6 +413,7 @@ pub fn summarize(name: &str, args: &Value, ctx: Option<&ToolContext>) -> String 
         ask::NAME => ask::summary(args),
         subagent::NAME => subagent::parse(args).map(|c| c.description).unwrap_or_default(),
         plan::NAME => plan::summary(args),
+        image::NAME => image::summary(args),
         _ => String::new(),
     }
 }
@@ -444,8 +453,9 @@ pub async fn execute_uncut(name: &str, raw_args: &str, ctx: &ToolContext) -> Too
         ask::NAME => ToolOutput::err(format!("{} needs the app to show the questions.", ask::NAME)),
         plan::NAME => ToolOutput::err(format!("{} needs the app to show the plan.", plan::NAME)),
         subagent::NAME => ToolOutput::err(format!("{} runs in the agent loop.", subagent::NAME)),
+        image::NAME => ToolOutput::err(format!("{} runs in the agent loop.", image::NAME)),
         other => ToolOutput::err(format!(
-            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History, AskUserQuestion, ExitPlanMode, Agent"
+            "Unknown tool `{other}`. Available: Read, Write, Edit, Bash, TaskOutput, TaskStop, TaskInput, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, History, AskUserQuestion, ExitPlanMode, Agent, GenerateImage (when image generation is on)"
         )),
     }
 }
@@ -503,7 +513,7 @@ mod tests {
     #[test]
     fn web_search_summary_is_the_query() {
         assert_eq!(summarize("WebSearch", &json!({"query": " rust wreq "}), None), "rust wreq");
-        assert!(definitions().iter().any(|d| d["function"]["name"] == "WebSearch"));
+        assert!(definitions(false).iter().any(|d| d["function"]["name"] == "WebSearch"));
     }
 
     #[tokio::test]

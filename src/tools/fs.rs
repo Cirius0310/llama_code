@@ -68,7 +68,7 @@ pub fn image_data_url(path: &std::path::Path) -> anyhow::Result<String> {
 }
 
 /// A path as a markdown link destination (in `<…>` when it has spaces).
-fn markdown_dest(path: &str) -> String {
+pub(crate) fn markdown_dest(path: &str) -> String {
     if path.contains(char::is_whitespace) { format!("<{path}>") } else { path.to_string() }
 }
 
@@ -276,7 +276,7 @@ pub async fn write(args: &Value, ctx: &ToolContext) -> ToolOutput {
 
 /// Where a Write or Edit to `path` keeps a copy of the file first: the
 /// session's file history, unless the file is in the scratchpad.
-fn history_dir<'a>(ctx: &'a ToolContext, path: &std::path::Path) -> Option<&'a std::path::Path> {
+pub(crate) fn history_dir<'a>(ctx: &'a ToolContext, path: &std::path::Path) -> Option<&'a std::path::Path> {
     let dir = ctx.history.as_deref()?;
     match ctx.scratch.as_deref() {
         Some(scratch) if crate::scratch::contains(scratch, path) => None,

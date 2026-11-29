@@ -1,5 +1,6 @@
 mod agent;
 mod cli;
+mod comfy;
 mod config;
 mod file_history;
 mod install;

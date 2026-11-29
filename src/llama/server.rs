@@ -223,6 +223,14 @@ pub fn command(spec: &ServerSpec, port: u16) -> Result<std::process::Command> {
     if !extra.iter().any(|a| a == "--cache-reuse") {
         cmd.args(["--cache-reuse", "256"]);
     }
+    // Where GenerateImage saves the slot while llama-server is paused for it
+    // (`ServerHandle::suspend`).
+    if !has_flag(&extra, &["--slot-save-path"]) {
+        let dir = slots_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        prune_slots(&dir, |pid| Path::new(&format!("/proc/{pid}")).exists());
+        cmd.arg("--slot-save-path").arg(&dir);
+    }
     if !has_flag(&extra, &["-cram", "--cache-ram"])
         && let Some(mib) = std::fs::read_to_string("/proc/meminfo")
             .ok()
@@ -253,6 +261,38 @@ pub fn cache_ram_mib(meminfo: &str) -> Option<u64> {
         .parse()
         .ok()?;
     Some((kib / 1024 / 3).clamp(8 * 1024, 32 * 1024))
+}
+
+/// Folder llama-server saves slots in (`--slot-save-path`).
+pub fn slots_dir() -> PathBuf {
+    crate::config::data_dir().join("slots")
+}
+
+/// Delete slots saved for a pause by app processes that are gone (`alive` says
+/// whether a pid still runs): an app that quit or crashed while llama-server was
+/// paused leaves a few GB behind.
+fn prune_slots(dir: &Path, alive: impl Fn(u32) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let pid = name
+            .strip_prefix("gpu-pause-")
+            .and_then(|r| r.strip_suffix(".bin"))
+            .and_then(|p| p.parse::<u32>().ok());
+        if let Some(pid) = pid
+            && !alive(pid)
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The port to start on: `want` if it is free, else any free one.
+fn port_for(want: Option<u16>) -> Result<u16> {
+    match want {
+        Some(p) if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() => Ok(p),
+        _ => free_port(),
+    }
 }
 
 /// A llama-server that is already running, to use instead of starting one:
@@ -302,11 +342,12 @@ impl Server {
     /// Cancelling `cancel` kills the server and returns an error at once.
     pub async fn start(
         spec: &ServerSpec,
+        port: Option<u16>,
         logs: Logs,
         cancel: &CancellationToken,
         status: impl Fn(String),
     ) -> Result<Server> {
-        let port = free_port()?;
+        let port = port_for(port)?;
         let mut cmd = Command::from(command(spec, port)?);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -421,6 +462,18 @@ pub struct ServerHandle {
     logs: Mutex<Option<Logs>>,
     /// Cancels the load in progress, if any (used by `stop`).
     loading: Mutex<Option<CancellationToken>>,
+    /// The server [`ServerHandle::suspend`] stopped, to bring back as it was.
+    suspended: Mutex<Option<Suspended>>,
+}
+
+/// A server stopped to free the GPU: started again with the same spec on the same
+/// port, with its slot (the conversation's cache) restored from `slot`.
+#[derive(Debug)]
+struct Suspended {
+    spec: ServerSpec,
+    port: u16,
+    /// File name in [`slots_dir`], if saving the slot worked.
+    slot: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -475,13 +528,43 @@ impl ServerHandle {
             status("Stopping previous llama-server".into());
             old.stop().await;
         }
+        // Coming back from a pause for the same model: the same port (the run
+        // in progress keeps using its URL) and the saved slot.
+        let resumed = {
+            let mut slot = self.suspended.lock().unwrap();
+            match slot.take() {
+                Some(s) if &s.spec == spec => Some(s),
+                Some(s) => {
+                    remove_slot(s.slot.as_deref());
+                    None
+                }
+                None => None,
+            }
+        };
         let logs: Logs = Default::default();
         *self.logs.lock().unwrap() = Some(logs.clone());
         let load = cancel.child_token();
         *self.loading.lock().unwrap() = Some(load.clone());
-        let started = Server::start(spec, logs, &load, status).await;
+        let started = Server::start(spec, resumed.as_ref().map(|r| r.port), logs, &load, &status).await;
         *self.loading.lock().unwrap() = None;
-        let s = started?;
+        let s = match started {
+            Ok(s) => s,
+            Err(e) => {
+                // Cancelled while loading: the next start still restores it.
+                if let Some(r) = resumed {
+                    *self.suspended.lock().unwrap() = Some(r);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(file) = resumed.and_then(|r| r.slot) {
+            status("Restoring the conversation's cache".into());
+            match slot_action(&s.base_url(), "restore", &file).await {
+                Ok(v) => push_log(&s.logs, format!("llama_code: restored slot 0 from {file}: {v}")),
+                Err(e) => push_log(&s.logs, format!("llama_code: restoring slot 0 from {file} failed: {e:#}")),
+            }
+            remove_slot(Some(&file));
+        }
         let info = ServerInfo {
             base_url: s.base_url(),
             n_ctx: s.n_ctx,
@@ -490,6 +573,56 @@ impl ServerHandle {
         };
         *guard = Some(s);
         Ok(info)
+    }
+
+    /// Free the GPU for something else (GenerateImage): save the slot to disk and
+    /// stop the server. The next [`ensure`](Self::ensure) for the same spec (or
+    /// [`resume`](Self::resume)) brings it back on the same port with that slot.
+    /// `false` when there was nothing to stop (none running, or an external one,
+    /// which isn't the app's to stop).
+    pub async fn suspend(&self) -> bool {
+        if external_url().is_some() {
+            return false;
+        }
+        if let Some(c) = self.loading.lock().unwrap().take() {
+            c.cancel();
+        }
+        let mut guard = self.inner.lock().await;
+        let Some(mut s) = guard.take() else {
+            return false;
+        };
+        if !s.is_alive() {
+            return false;
+        }
+        let file = format!("gpu-pause-{}.bin", std::process::id());
+        let slot = match slot_action(&s.base_url(), "save", &file).await {
+            Ok(v) => {
+                push_log(&s.logs, format!("llama_code: saved slot 0 to {file}: {v}"));
+                Some(file)
+            }
+            Err(e) => {
+                push_log(&s.logs, format!("llama_code: saving slot 0 failed: {e:#}"));
+                remove_slot(Some(&file));
+                None
+            }
+        };
+        let (spec, port) = (s.spec.clone(), s.port);
+        // Waits until it has exited, so its VRAM is free.
+        s.stop().await;
+        if let Some(old) = self.suspended.lock().unwrap().replace(Suspended { spec, port, slot }) {
+            remove_slot(old.slot.as_deref());
+        }
+        true
+    }
+
+    /// Bring back the server [`suspend`](Self::suspend) stopped. `None` if there
+    /// was none (e.g. another model was chosen meanwhile and started already).
+    pub async fn resume(&self, cancel: &CancellationToken, status: impl Fn(String)) -> Result<Option<ServerInfo>> {
+        let spec = match self.suspended.lock().unwrap().as_ref() {
+            Some(s) => s.spec.clone(),
+            None => return Ok(None),
+        };
+        self.ensure(&spec, cancel, status).await.map(Some)
     }
 
     /// Stop the server, cancelling a load in progress.
@@ -508,6 +641,29 @@ impl ServerHandle {
             Some(l) => log_tail(l, n),
             None => Vec::new(),
         }
+    }
+}
+
+/// Save or restore slot 0 (`action`) to or from `file` in [`slots_dir`].
+async fn slot_action(base: &str, action: &str, file: &str) -> Result<serde_json::Value> {
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/slots/0?action={action}"))
+        .json(&serde_json::json!({ "filename": file }))
+        // A long conversation's state is a few GB.
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("{status}: {}", body.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or(""));
+    }
+    Ok(body)
+}
+
+fn remove_slot(file: Option<&str>) {
+    if let Some(f) = file.filter(|f| !f.contains('/')) {
+        let _ = std::fs::remove_file(slots_dir().join(f));
     }
 }
 
@@ -606,6 +762,87 @@ mod tests {
             .expect("stop doesn't wait for the load");
         let r = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         assert!(is_cancelled(&r.unwrap_err()));
+    }
+
+    /// A llama-server stand-in (Python) that loads at once and saves and restores
+    /// slots, writing what it was asked to `calls.log` next to it.
+    fn slot_server(dir: &Path) -> ServerSpec {
+        use std::os::unix::fs::PermissionsExt;
+        let mut spec = stuck_server(dir);
+        std::fs::write(
+            &spec.binary,
+            r#"#!/usr/bin/env python3
+import sys, os, json, http.server
+a = sys.argv[1:]
+port = int(a[a.index('--port') + 1])
+slots = a[a.index('--slot-save-path') + 1]
+log = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), 'calls.log')
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *x): pass
+    def reply(self, code, body):
+        b = json.dumps(body).encode()
+        self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        self.reply(200, {'status': 'ok'} if self.path == '/health' else {'default_generation_settings': {'n_ctx': 4096}})
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
+        action = self.path.split('action=')[1]
+        f = os.path.join(slots, req['filename'])
+        if action == 'save':
+            open(f, 'w').write('state')
+        with open(log, 'a') as l:
+            l.write(f"{action} {req['filename']} {port}\n")
+        if os.path.exists(f):
+            self.reply(200, {'id_slot': 0, 'n_tokens': 5})
+        else:
+            self.reply(400, {'error': {'message': 'no such file'}})
+http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&spec.binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        spec.ctx_size = 4096;
+        spec
+    }
+
+    #[tokio::test]
+    async fn a_paused_server_comes_back_on_its_port_with_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = slot_server(dir.path());
+        let handle = ServerHandle::default();
+        let cancel = CancellationToken::new();
+        assert!(!handle.suspend().await, "nothing to pause yet");
+        let first = handle.ensure(&spec, &cancel, |_| {}).await.unwrap();
+        assert!(handle.suspend().await);
+        let health = format!("{}/health", first.base_url);
+        assert!(reqwest::get(&health).await.is_err(), "stopped while paused");
+        let back = handle.resume(&cancel, |_| {}).await.unwrap().expect("resumed");
+        assert_eq!(back.base_url, first.base_url, "same port");
+        assert!(reqwest::get(&health).await.unwrap().status().is_success());
+        let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
+        let file = format!("gpu-pause-{}.bin", std::process::id());
+        let port = first.base_url.rsplit(':').next().unwrap();
+        assert_eq!(calls, format!("save {file} {port}\nrestore {file} {port}\n"));
+        assert!(!slots_dir().join(&file).exists(), "slot file removed after the restore");
+        assert!(handle.logs(50).iter().any(|l| l.starts_with("llama_code: restored slot 0")));
+        // Nothing left to resume.
+        assert!(handle.resume(&cancel, |_| {}).await.unwrap().is_none());
+        handle.stop().await;
+    }
+
+    #[test]
+    fn slots_of_gone_processes_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["gpu-pause-10.bin", "gpu-pause-20.bin", "mine.bin", "gpu-pause-x.bin"] {
+            std::fs::write(dir.path().join(f), b"s").unwrap();
+        }
+        prune_slots(dir.path(), |pid| pid == 20);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["gpu-pause-20.bin", "gpu-pause-x.bin", "mine.bin"]);
     }
 
     #[test]

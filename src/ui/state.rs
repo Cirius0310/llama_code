@@ -19,7 +19,7 @@ use crate::tools::ToolContext;
 
 /// Non-reactive state shared with background tasks.
 pub struct Core {
-    pub server: ServerHandle,
+    pub server: Arc<ServerHandle>,
     /// Permission mode read by running agents (can change mid-run).
     pub mode: Arc<Mutex<PermissionMode>>,
     /// Tool contexts per session (keeps Bash cwd and todos between turns).
@@ -183,6 +183,8 @@ pub struct RunState {
     /// Subagents at work in this run, by the Agent call that started them (once
     /// the call has its result, the transcript reads that instead).
     pub subagents: HashMap<String, LiveSubagent>,
+    /// What running tools report they are doing (GenerateImage: "Step 12/25"), by call.
+    pub tool_progress: HashMap<String, String>,
 }
 
 /// What a running subagent has done so far.
@@ -270,6 +272,37 @@ impl BuildState {
             log: Vec::new(),
             error: self.error.clone(),
             dismissed: self.dismissed,
+            show_log: self.show_log,
+        }
+    }
+}
+
+/// The app's ComfyUI (Settings → Images): install, updates, model downloads.
+#[derive(Default, Clone, PartialEq)]
+pub struct ComfyState {
+    pub installed: Option<String>,
+    pub remote: Option<String>,
+    pub checking: bool,
+    /// What the setup in progress does ("Installing ComfyUI", "Downloading MOSS-Image").
+    pub working: Option<String>,
+    /// Model download progress (bytes done, total) while downloading.
+    pub download: Option<(u64, u64)>,
+    pub log: Vec<String>,
+    pub error: Option<String>,
+    pub show_log: bool,
+}
+
+impl ComfyState {
+    /// A copy with an empty log.
+    pub fn clone_without_log(&self) -> ComfyState {
+        ComfyState {
+            installed: self.installed.clone(),
+            remote: self.remote.clone(),
+            checking: self.checking,
+            working: self.working.clone(),
+            download: self.download,
+            log: Vec::new(),
+            error: self.error.clone(),
             show_log: self.show_log,
         }
     }
@@ -371,6 +404,7 @@ pub struct AppState {
     pub session_id: Memo<String>,
     pub server: Signal<ServerStatus>,
     pub build: Signal<BuildState>,
+    pub comfy: Signal<ComfyState>,
     pub view: Signal<View>,
     pub downloads: Signal<Vec<DownloadState>>,
     /// Bumped to make model lists rescan the disk.
@@ -451,7 +485,7 @@ impl AppState {
     fn view_image_where(&mut self, pred: impl Fn(&super::blocks::ViewImage) -> bool) -> bool {
         let items = {
             let s = self.session.read();
-            super::blocks::conversation_images(&s.messages, Some(&s.project))
+            super::blocks::conversation_images(&s.messages, &s.tool_results, Some(&s.project))
         };
         if let Some(i) = items.iter().position(pred) {
             self.viewer.set(Some((items, i)));

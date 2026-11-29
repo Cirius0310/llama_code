@@ -82,6 +82,10 @@ pub fn PermissionCard() -> Element {
             "Allow typing into this command?".to_string(),
             "Always allow typing into commands".to_string(),
         ),
+        tools::image::NAME => (
+            "Generate this image?".to_string(),
+            "Always allow image generation".to_string(),
+        ),
         _ => (format!("Allow {name}?"), format!("Always allow {name}")),
     };
     let always_tip = if rule_keys(&name, &args).iter().all(|r| kept_per_project(r)) {
@@ -136,6 +140,20 @@ pub fn PermissionCard() -> Element {
                 div { class: "perm-typed", span { class: "muted", "Types " } code { "{typed}" } }
             }
         }
+        tools::image::NAME => match tools::image::parse(&args) {
+            Ok(call) => {
+                let dest = ctx.display_path(&tools::image::destination(&call, &ctx));
+                let size = format!("{}×{}", call.width, call.height);
+                rsx! {
+                    div { class: "code-block perm-image-prompt", pre { "{call.prompt}" } }
+                    div { class: "perm-desc perm-image-meta", "{size} · saves {dest} · pauses the model while it draws" }
+                }
+            }
+            Err(_) => {
+                let json = serde_json::to_string_pretty(&args).unwrap_or_default();
+                rsx! { div { class: "code-block", pre { "{json}" } } }
+            }
+        },
         _ => {
             let json = serde_json::to_string_pretty(&args).unwrap_or_default();
             rsx! { div { class: "code-block", pre { "{json}" } } }
@@ -150,7 +168,7 @@ pub fn PermissionCard() -> Element {
     rsx! {
         div { class: "perm-card",
             div { class: "perm-head",
-                Icon { name: match name.as_str() { "Bash" | "TaskInput" => "terminal", "WebFetch" => "globe", "WebSearch" => "search", _ => "file" }, size: 17 }
+                Icon { name: match name.as_str() { "Bash" | "TaskInput" => "terminal", "WebFetch" => "globe", "WebSearch" => "search", tools::image::NAME => "image", _ => "file" }, size: 17 }
                 span { class: "perm-q", "{question}" }
             }
             if let Some(f) = from { div { class: "perm-from", "{f}" } }

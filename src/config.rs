@@ -76,6 +76,40 @@ pub struct Config {
     /// `WebFetch(docs.rs)`, `WebSearch`; `permissions::kept_per_project`), per
     /// project folder. "Allow all edits" stays with its session.
     pub allowed: BTreeMap<String, BTreeSet<String>>,
+    /// Image generation (the GenerateImage tool, through the app's own ComfyUI).
+    pub images: ImageSettings,
+}
+
+/// Settings → Images: the GenerateImage tool and the ComfyUI behind it (`crate::comfy`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ImageSettings {
+    /// Offer the GenerateImage tool to the model (installs ComfyUI and the model).
+    pub enabled: bool,
+    /// Update ComfyUI by itself when a newer commit is out (checked at launch and daily).
+    pub auto_update: bool,
+    pub quality: ImageQuality,
+}
+
+impl Default for ImageSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_update: true,
+            quality: ImageQuality::Fast,
+        }
+    }
+}
+
+/// Sampling preset for MOSS-Image (`comfy::workflow`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageQuality {
+    /// ComfyUI's template: 25 steps, CFG 2.5, er_sde.
+    #[default]
+    Fast,
+    /// OpenMOSS's own settings: 50 steps, CFG 3, euler, skip-layer guidance.
+    Best,
 }
 
 /// Where WebFetch loads pages that turn away plain requests or need JavaScript.
@@ -295,6 +329,7 @@ impl Default for Config {
             last_auto_ctx: BTreeMap::new(),
             web_browser: BrowserMode::Yours,
             allowed: BTreeMap::new(),
+            images: ImageSettings::default(),
         }
     }
 }

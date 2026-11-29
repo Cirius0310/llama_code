@@ -60,7 +60,7 @@ impl Backend {
     }
 }
 
-fn which(bin: &str) -> Option<PathBuf> {
+pub(crate) fn which(bin: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .map(|p| p.join(bin))
@@ -137,10 +137,15 @@ pub fn server_binary() -> Option<PathBuf> {
 
 /// Latest commit on the upstream branch (via `git ls-remote`, no API rate limits).
 pub async fn remote_head() -> Result<String> {
+    ls_remote(REPO_URL, BRANCH).await
+}
+
+/// Latest commit on `branch` of the repo at `url` (also ComfyUI's, `crate::comfy`).
+pub(crate) async fn ls_remote(url: &str, branch: &str) -> Result<String> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         Command::new("git")
-            .args(["ls-remote", REPO_URL, &format!("refs/heads/{BRANCH}")])
+            .args(["ls-remote", url, &format!("refs/heads/{branch}")])
             .stdin(Stdio::null())
             .env("GIT_TERMINAL_PROMPT", "0")
             .kill_on_drop(true)
@@ -180,7 +185,7 @@ fn kill_build_groups() {
 ///
 /// The command gets its own process group, so cancelling (or quitting the app)
 /// stops what it started too (ninja, nvcc, compilers, git helpers).
-async fn run_logged(
+pub(crate) async fn run_logged(
     cmd: &mut Command,
     log: &UnboundedSender<String>,
     cancel: &CancellationToken,
@@ -281,7 +286,7 @@ fn mem_total_gib() -> Option<u64> {
     Some(kb / (1024 * 1024))
 }
 
-async fn git_output(args: &[&str], dir: &Path) -> Result<String> {
+pub(crate) async fn git_output(args: &[&str], dir: &Path) -> Result<String> {
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)

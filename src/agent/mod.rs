@@ -68,6 +68,11 @@ pub enum AgentEvent {
         output: ToolOutput,
         message: ChatMessage,
     },
+    /// What a running tool is doing (GenerateImage: "Step 12/25").
+    ToolProgress {
+        id: String,
+        text: String,
+    },
     Todos(Vec<Todo>),
     /// Progress of the subagent started by the Agent call `call` (its permission
     /// requests come as `PermissionRequest`, like the main run's).
@@ -146,6 +151,11 @@ pub struct AgentRun {
     pub vision: bool,
     /// The user's agent, or a subagent of it (`agent::subagent`).
     pub role: Role,
+    /// The app's llama-server, paused while GenerateImage makes an image (`None`:
+    /// left alone, e.g. in tests).
+    pub server: Option<Arc<crate::llama::server::ServerHandle>>,
+    /// GenerateImage is offered (Settings → Images is on).
+    pub images: bool,
 }
 
 /// What a run needs to know about the configured model's sampling and effort.
@@ -223,11 +233,14 @@ pub struct CompactJob<'a> {
     /// Owner of the session's shell tasks (to list the running ones).
     pub owner: &'a str,
     pub project: &'a Path,
+    /// GenerateImage is among the tools (for the size of the tool list).
+    pub images: bool,
 }
 
-/// Characters of the tool definitions sent with every request.
-pub fn tool_overhead() -> usize {
-    serde_json::to_string(&tools::definitions()).map_or(0, |s| s.len())
+/// Characters of the tool definitions sent with every request (`images`:
+/// GenerateImage among them).
+pub fn tool_overhead(images: bool) -> usize {
+    serde_json::to_string(&tools::definitions(images)).map_or(0, |s| s.len())
 }
 
 /// Summarize everything before a new split point. `Ok(None)` if nothing can be dropped.
@@ -243,7 +256,7 @@ pub async fn compact_messages(
 ) -> anyhow::Result<Option<Compaction>> {
     let start = job.previous.map_or(0, |c| c.at);
     let n = job.n_ctx as f64;
-    let overhead = tool_overhead();
+    let overhead = tool_overhead(job.images);
     let running: Vec<String> = tools::tasks::registry()
         .list(job.owner)
         .into_iter()
@@ -535,7 +548,7 @@ pub(crate) fn run_boxed(
 
 pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
     let cancel = run.ctx.cancel.clone();
-    let tool_defs = tools::definitions();
+    let tool_defs = tools::definitions(run.images);
     let overhead = serde_json::to_string(&tool_defs).map_or(0, |s| s.len());
     let mut ratio = run.token_ratio.unwrap_or_else(compact::default_ratio);
     let mut cancelled = false;
@@ -776,7 +789,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                         let _ = events.send(AgentEvent::ToolStart {
                             id: call.id.clone(),
                         });
-                        execute(&run, name, &call.function.arguments, &args).await
+                        execute(&mut run, &call.id, &events, name, &call.function.arguments, &args).await
                     }
                     Decision::Ask => {
                         let (tx, rx) = oneshot::channel();
@@ -826,7 +839,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                                 let _ = events.send(AgentEvent::ToolStart {
                                     id: call.id.clone(),
                                 });
-                                execute(&run, name, &call.function.arguments, &args).await
+                                execute(&mut run, &call.id, &events, name, &call.function.arguments, &args).await
                             }
                         }
                     }
@@ -966,10 +979,31 @@ fn plan_note(run: &AgentRun, in_plan: bool) -> Option<ChatMessage> {
     }
 }
 
-/// Run a tool. History reads the conversation, which the agent loop owns.
-async fn execute(run: &AgentRun, name: &str, raw_args: &str, args: &Value) -> ToolOutput {
+/// Run a tool. History reads the conversation, which the agent loop owns;
+/// GenerateImage pauses the run's llama-server and reports its progress.
+async fn execute(
+    run: &mut AgentRun,
+    id: &str,
+    events: &UnboundedSender<AgentEvent>,
+    name: &str,
+    raw_args: &str,
+    args: &Value,
+) -> ToolOutput {
     let out = if name == "History" {
         history::run(&run.messages, args)
+    } else if name == tools::image::NAME {
+        let progress = |text: String| {
+            let _ = events.send(AgentEvent::ToolProgress { id: id.to_string(), text });
+        };
+        let (out, moved) = tools::image::run(args, &run.ctx, run.server.as_deref(), run.vision, &progress).await;
+        // llama-server came back on another port (its own was taken meanwhile).
+        if let Some(info) = moved {
+            run.base_url = info.base_url;
+            if let Some(n) = info.n_ctx {
+                run.n_ctx = n;
+            }
+        }
+        out
     } else {
         tools::execute_uncut(name, raw_args, &run.ctx).await
     };
@@ -1043,6 +1077,7 @@ async fn shrink(
             todos: &todos,
             owner: &run.ctx.owner,
             project: &run.ctx.project,
+            images: run.images,
         },
         cancel,
     )
@@ -1226,6 +1261,8 @@ mod tests {
             token_ratio: None,
             vision: false,
             role: Role::Main,
+            server: None,
+            images: false,
         };
         (run, dir)
     }
@@ -1642,7 +1679,7 @@ mod tests {
         tokens_at(
             compact::request_chars(
                 &compact::request_messages("SYSTEM", history, &View::default()),
-                tool_overhead(),
+                tool_overhead(false),
             ),
             compact::default_ratio(),
         )
@@ -1939,7 +1976,7 @@ mod tests {
     #[test]
     fn history_is_a_read_only_tool() {
         assert!(tools::is_read_only("History"));
-        assert!(tools::definitions().iter().any(|d| d["function"]["name"] == "History"));
+        assert!(tools::definitions(false).iter().any(|d| d["function"]["name"] == "History"));
     }
 
     #[test]

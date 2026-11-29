@@ -86,7 +86,9 @@ fn changed_files(
 ) -> Vec<(String, usize, usize)> {
     let mut files: Vec<(String, usize, usize)> = Vec::new();
     for (name, args, ok) in work(messages, results) {
-        if !matches!(name.as_str(), "Write" | "Edit") || ok != Some(true) {
+        // A generated image counts as written where the model asked for it (one
+        // left in the scratchpad by default is a temporary file).
+        if !matches!(name.as_str(), "Write" | "Edit" | crate::tools::image::NAME) || ok != Some(true) {
             continue;
         }
         let Some(p) = args.get("file_path").and_then(Value::as_str) else {
@@ -99,7 +101,7 @@ fn changed_files(
                 files.len() - 1
             }
         };
-        if name == "Write" {
+        if name != "Edit" {
             files[i].1 += 1;
         } else {
             files[i].2 += 1;
@@ -560,6 +562,23 @@ mod tests {
         let l = build(&m, &r, &[], &[], 10_000, false);
         assert!(l.contains("`src/lexer.rs`: edited once"), "{l}");
         assert!(l.contains("✓ `cargo test lexer`"), "{l}");
+    }
+
+    #[test]
+    fn generated_images_count_where_they_were_saved() {
+        let m = vec![
+            ChatMessage::user("Make a logo."),
+            call("g1", "GenerateImage", serde_json::json!({"prompt":"A logo","file_path":"assets/logo.png"})),
+            ChatMessage::tool("g1", "Generated"),
+            call("g2", "GenerateImage", serde_json::json!({"prompt":"A sketch"})),
+            ChatMessage::tool("g2", "Generated"),
+        ];
+        let mut r = HashMap::new();
+        r.insert("g1".to_string(), ToolOutput::ok("Generated"));
+        r.insert("g2".to_string(), ToolOutput::ok("Generated"));
+        let l = build(&m, &r, &[], &[], 10_000, false);
+        assert!(l.contains("`assets/logo.png`: written"), "{l}");
+        assert!(!l.contains("A sketch"), "{l}");
     }
 
     #[test]

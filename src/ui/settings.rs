@@ -25,6 +25,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("sampling", "Sampling", "list"),
     ("llama", "llama.cpp", "server"),
     ("web", "Web", "globe"),
+    ("images", "Images", "image"),
     ("permissions", "Permissions", "shield"),
 ];
 
@@ -73,6 +74,7 @@ pub fn SettingsDialog() -> Element {
                         if searching || section == "sampling" { SamplingSection { q: q.clone() } }
                         if searching || section == "llama" { LlamaSection { q: q.clone() } }
                         if searching || section == "web" { WebSection { q: q.clone() } }
+                        if searching || section == "images" { ImagesSection { q: q.clone() } }
                         if searching || section == "permissions" { PermissionsSection { q: q.clone() } }
                     }
                 }
@@ -537,6 +539,128 @@ fn LlamaSection(q: String) -> Element {
         }
         if !logs.read().is_empty() && q.is_empty() {
             div { class: "log", pre { "{logs.read().join(\"\\n\")}" } }
+        }
+    }
+}
+
+/// Image generation: the GenerateImage tool, the app's ComfyUI and MOSS-Image.
+#[component]
+fn ImagesSection(q: String) -> Element {
+    use crate::comfy::models;
+    use crate::config::ImageQuality;
+    use crate::models::download::human_size;
+    let app = use_app();
+    let mut config = app.config;
+    let cfg = config.read().images.clone();
+    let (c, log_tail) = {
+        let r = app.comfy.read();
+        let n = r.log.len();
+        let tail = if r.show_log { r.log[n.saturating_sub(300)..].join("\n") } else { String::new() };
+        (r.clone_without_log(), tail)
+    };
+    let mut comfy = app.comfy;
+    let working = c.working.is_some();
+    // Files on disk change when a setup ends (it rewrites `comfy`).
+    let missing = models::missing();
+    let installed = match (&c.installed, &c.working) {
+        (_, Some(w)) => format!("{w}…"),
+        (Some(sha), None) => {
+            let state = match &c.remote {
+                Some(r) if r == sha => " · up to date",
+                Some(_) => " · update available",
+                None => "",
+            };
+            format!("Commit {}{state}", short(sha))
+        }
+        (None, None) => "Not installed".into(),
+    };
+    let remote = c.remote.as_deref().map(short).unwrap_or("unknown").to_string();
+    let files = models::FILES
+        .iter()
+        .map(|f| format!("{} {}", f.label, human_size(f.approx_size)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let model_state = match c.download {
+        Some((done, total)) if total > 0 => format!(
+            "Downloading {}% ({} of {})",
+            done * 100 / total,
+            human_size(done),
+            human_size(total)
+        ),
+        _ if missing.is_empty() => "Downloaded".into(),
+        _ if missing.len() == models::FILES.len() => "Not downloaded".into(),
+        _ => format!("{} of {} files missing", missing.len(), models::FILES.len()),
+    };
+    let mut comfy_logs = use_signal(Vec::<String>::new);
+    rsx! {
+        Heading { title: "Images", q: q.clone() }
+        Row { title: "Image generation",
+            desc: "Lets the model make images with MOSS-Image, through a ComfyUI of the app's own. Turning it on installs ComfyUI with PyTorch (about 8 GB) and downloads the model (about 15 GB).",
+            q: q.clone(),
+            Toggle { on: cfg.enabled, id: "images-toggle",
+                onchange: move |v: bool| {
+                    config.write().images.enabled = v;
+                    app.save_config();
+                    let ready = crate::comfy::installed_sha().is_some() && models::missing().is_empty();
+                    if v && !ready && crate::comfy::external_url().is_none() {
+                        actions::comfy_setup(app, false);
+                    }
+                }
+            }
+        }
+        if q.is_empty() {
+            p { class: "set-note",
+                "While an image is made, llama-server is paused to free the GPU; the model reloads afterwards and its conversation is restored. Each image takes a minute or more."
+            }
+        }
+        Row { title: "ComfyUI", desc: "{installed}", q: q.clone(),
+            button { class: "btn", id: "comfy-check", disabled: c.checking, onclick: move |_| actions::comfy_check(app),
+                if c.checking { "Checking…" } else { "Check for updates" }
+            }
+        }
+        Row { title: "Latest on master", desc: "Commit {remote}", q: q.clone(),
+            button { class: "btn primary", id: "comfy-update", disabled: working,
+                onclick: move |_| actions::comfy_setup(app, true),
+                if c.installed.is_none() { "Install" } else { "Update now" }
+            }
+        }
+        Row { title: "Update ComfyUI automatically",
+            desc: "Checks for a newer ComfyUI at launch and once a day, and installs it in the background (never while an image is being made).",
+            q: q.clone(),
+            Toggle { on: cfg.auto_update, id: "images-auto-update",
+                onchange: move |v: bool| { config.write().images.auto_update = v; app.save_config(); }
+            }
+        }
+        Row { title: "Model", desc: "MOSS-Image SFT, int8 ({files}) · {model_state}", q: q.clone(),
+            if !missing.is_empty() && !working {
+                button { class: "btn", id: "comfy-download", onclick: move |_| actions::comfy_setup(app, false), "Download" }
+            }
+        }
+        if let Some((done, total)) = c.download.filter(|d| d.1 > 0 && q.is_empty()) {
+            div { class: "progress comfy-progress", div { class: "progress-fill", style: "width: {done * 100 / total}%" } }
+        }
+        Row { title: "Quality", desc: "Fast: 25 steps (ComfyUI's settings). Best: 50 steps (OpenMOSS's own), about twice as slow.", q: q.clone(),
+            div { class: "segmented",
+                for (key, label) in [(ImageQuality::Fast, "Fast"), (ImageQuality::Best, "Best")] {
+                    button { key: "{label}", class: if cfg.quality == key { "on" } else { "" },
+                        onclick: move |_| { config.write().images.quality = key; app.save_config(); },
+                        "{label}"
+                    }
+                }
+            }
+        }
+        Row { title: "Setup log", desc: "Output of the last install, update or download.", q: q.clone(),
+            button { class: "btn", id: "comfy-log-toggle", onclick: move |_| { let v = !comfy.read().show_log; comfy.write().show_log = v; },
+                if c.show_log { "Hide" } else { "Show" }
+            }
+        }
+        if let Some(e) = &c.error { div { class: "error-text", "{e}" } }
+        if c.show_log && q.is_empty() { div { class: "log comfy-log", pre { "{log_tail}" } } }
+        Row { title: "ComfyUI log", desc: "Output of ComfyUI while it made the last image.", q: q.clone(),
+            button { class: "btn", onclick: move |_| comfy_logs.set(crate::comfy::server::logs(200)), "Show log" }
+        }
+        if !comfy_logs.read().is_empty() && q.is_empty() {
+            div { class: "log", pre { "{comfy_logs.read().join(\"\\n\")}" } }
         }
     }
 }

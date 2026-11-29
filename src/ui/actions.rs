@@ -399,6 +399,8 @@ fn start_run(live: Live, core: Arc<Core>) {
                 .collect(),
             mode: core.mode.clone(),
             ctx,
+            server: Some(core.server.clone()),
+            images: cfg.images.enabled,
         };
         live.session(|s| s.model = Some(model_name));
         let base_url = agent_run.base_url.clone();
@@ -485,6 +487,9 @@ fn start_run(live: Live, core: Arc<Core>) {
                     w.new_phase();
                     w.plan = Some(PendingPlan { id, reply })
                 }),
+                AgentEvent::ToolProgress { id, text } => live.run(|w| {
+                    w.tool_progress.insert(id, text);
+                }),
                 AgentEvent::ToolResult {
                     id,
                     output,
@@ -492,6 +497,7 @@ fn start_run(live: Live, core: Arc<Core>) {
                 } => {
                     live.run(|w| {
                         w.running_tools.remove(&id);
+                        w.tool_progress.remove(&id);
                         // A subagent's result has all it did.
                         w.subagents.remove(&id);
                         if w.running_tools.is_empty() {
@@ -1081,6 +1087,122 @@ pub fn start_build(app: AppState) {
     });
 }
 
+/// Look up ComfyUI's latest commit (Settings → Images).
+pub fn comfy_check(app: AppState) {
+    let mut comfy = app.comfy;
+    if comfy.read().checking {
+        return;
+    }
+    comfy.write().checking = true;
+    spawn_forever(async move {
+        let res = tokio::spawn(crate::comfy::install::remote_head()).await;
+        let mut w = comfy.write();
+        w.checking = false;
+        match res {
+            Ok(Ok(sha)) => w.remote = Some(sha),
+            Ok(Err(e)) => w.error = Some(format!("Update check failed: {e}")),
+            Err(e) => w.error = Some(format!("Update check failed: {e}")),
+        }
+    });
+}
+
+/// Install ComfyUI (or update it, with `update`) and download the model files
+/// that are missing, showing the log and progress in Settings → Images.
+pub fn comfy_setup(app: AppState, update: bool) {
+    let mut comfy = app.comfy;
+    if comfy.read().working.is_some() {
+        return;
+    }
+    {
+        let mut w = comfy.write();
+        w.working = Some(if update && w.installed.is_some() { "Updating ComfyUI" } else { "Setting up" }.into());
+        w.error = None;
+        w.log.clear();
+        w.download = None;
+    }
+    spawn_forever(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<crate::comfy::models::Progress>();
+        let task = tokio::spawn(async move {
+            crate::comfy::setup(update, &tx, move |p| { let _ = ptx.send(p); }, &CancellationToken::new()).await
+        });
+        let label = || {
+            crate::comfy::setup_status().map(|s| {
+                let mut c = s.chars();
+                c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+            })
+        };
+        loop {
+            tokio::select! {
+                line = rx.recv() => {
+                    let Some(line) = line else { break };
+                    let mut w = comfy.write();
+                    w.log.push(line);
+                    let n = w.log.len();
+                    if n > 2000 {
+                        w.log.drain(..n - 2000);
+                    }
+                    if let Some(l) = label() {
+                        w.working = Some(l);
+                    }
+                }
+                Some(p) = prx.recv() => {
+                    let mut w = comfy.write();
+                    w.download = Some((p.downloaded, p.total));
+                    if let Some(l) = label() {
+                        w.working = Some(l);
+                    }
+                }
+            }
+        }
+        let result = task.await;
+        let mut w = comfy.write();
+        w.working = None;
+        w.download = None;
+        w.installed = crate::comfy::installed_sha();
+        match result {
+            Ok(Ok(())) => {
+                if update {
+                    w.remote = w.installed.clone();
+                }
+            }
+            Ok(Err(e)) => {
+                w.error = Some(format!("Image generation setup failed: {e:#}"));
+                w.show_log = true;
+            }
+            Err(e) => w.error = Some(format!("Image generation setup failed: {e}")),
+        }
+    });
+}
+
+/// While image generation is on: finish a setup left undone (install or model
+/// downloads) at launch, and with "Update ComfyUI automatically" install a newer
+/// ComfyUI, checked at launch and once a day.
+pub fn comfy_auto_update(app: AppState) {
+    spawn_forever(async move {
+        loop {
+            let cfg = app.config.peek().images.clone();
+            if cfg.enabled && crate::comfy::external_url().is_none() {
+                let ready = crate::comfy::installed_sha().is_some() && crate::comfy::models::missing().is_empty();
+                if !ready {
+                    comfy_setup(app, false);
+                } else if cfg.auto_update {
+                    let mut comfy = app.comfy;
+                    let remote = tokio::spawn(crate::comfy::install::remote_head()).await;
+                    if let Ok(Ok(sha)) = remote {
+                        let newer = crate::comfy::installed_sha().is_some_and(|i| i != sha);
+                        comfy.write().remote = Some(sha);
+                        if newer {
+                            comfy_setup(app, true);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+        }
+    });
+}
+
 pub fn start_download(app: AppState, variant: Variant) {
     let key = format!("{}/{}", variant.repo, variant.label);
     let mut downloads = app.downloads;
@@ -1389,6 +1511,7 @@ fn compact(live: Live, core: Arc<Core>, focus: Option<String>) {
             let system = core.system_prompt(&snap.id, &snap.project, &model_name);
             let owner = snap.id.clone();
             let todos = snap.todos.clone();
+            let images = cfg.images.enabled;
             let c2 = cancel.clone();
             tokio::spawn(async move {
                 agent::compact_messages(
@@ -1411,6 +1534,7 @@ fn compact(live: Live, core: Arc<Core>, focus: Option<String>) {
                         todos: &todos,
                         owner: &owner,
                         project: &snap.project,
+                        images,
                     },
                     &c2,
                 )

@@ -125,6 +125,39 @@ pub enum Command {
         /// Model path (default: the configured model).
         model: Option<PathBuf>,
     },
+    /// The app's own ComfyUI, which makes images for the GenerateImage tool.
+    Comfy {
+        #[command(subcommand)]
+        action: ComfyCmd,
+    },
+    /// Make an image with MOSS-Image the way the GenerateImage tool does (the app's
+    /// ComfyUI must be installed; the GPU must have room: stop llama-server first).
+    Image {
+        /// What the image shows: a detailed English caption.
+        prompt: String,
+        /// Where to save the PNG.
+        #[arg(short, long, default_value = "image.png")]
+        output: PathBuf,
+        #[arg(long, default_value_t = 1024)]
+        width: u32,
+        #[arg(long, default_value_t = 1024)]
+        height: u32,
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Use the slower "Best" settings (50 steps) instead of "Fast".
+        #[arg(long)]
+        best: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ComfyCmd {
+    /// Install ComfyUI with PyTorch, and download MOSS-Image (about 23 GB in all).
+    Install,
+    /// Update ComfyUI to its latest commit (and download missing model files).
+    Update,
+    /// Show the installed and latest ComfyUI commits and the model files.
+    Status,
 }
 
 pub async fn main(cmd: Command) -> Result<()> {
@@ -255,6 +288,58 @@ pub async fn main(cmd: Command) -> Result<()> {
             // Become llama-server: signals and the exit status are its own.
             use std::os::unix::process::CommandExt;
             Err(anyhow::Error::new(cmd.exec()).context("starting llama-server"))
+        }
+        Command::Comfy { action } => comfy_command(action).await,
+        Command::Image {
+            prompt,
+            output,
+            width,
+            height,
+            seed,
+            best,
+        } => {
+            use crate::comfy;
+            if let Some(why) = comfy::not_ready() {
+                bail!("{why}");
+            }
+            let (width, height) = crate::tools::image::fit_size(Some(width), Some(height));
+            let req = comfy::workflow::Request {
+                prompt,
+                negative: comfy::workflow::DEFAULT_NEGATIVE.into(),
+                width,
+                height,
+                seed: seed.unwrap_or_else(crate::tools::image::random_seed),
+                quality: if best { crate::config::ImageQuality::Best } else { crate::config::ImageQuality::Fast },
+            };
+            let _lock = comfy::LOCK.lock().await;
+            let started = std::time::Instant::now();
+            let cancel = CancellationToken::new();
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    c.cancel();
+                }
+            });
+            let mut last = String::new();
+            let png = comfy::make_image(
+                &req,
+                |p| {
+                    if p != last {
+                        eprintln!("[{:5.1}s] {p}", started.elapsed().as_secs_f64());
+                        last = p;
+                    }
+                },
+                &cancel,
+            )
+            .await?;
+            std::fs::write(&output, png)?;
+            println!(
+                "saved {} ({width}x{height}, seed {}) in {:.1}s",
+                output.display(),
+                req.seed,
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
         }
         Command::Info { model } => {
             let cfg = Config::load();
@@ -394,7 +479,7 @@ async fn run_headless(
         .ok_or_else(|| anyhow!("llama.cpp not built; run `llama_code build`"))?;
     let spec = ServerSpec::from_config(binary, &cfg)
         .ok_or_else(|| anyhow!("no model configured; pass --model"))?;
-    let handle = ServerHandle::default();
+    let handle = Arc::new(ServerHandle::default());
     let mut ctx = ToolContext::new(project.clone());
     ctx.owner = "cli".into();
     // No saved session to delete it with: a temporary folder, left for the user
@@ -465,6 +550,8 @@ async fn run_headless(
             always_allow: std::mem::take(&mut always_allow),
             mode: mode.clone(),
             ctx: ctx.clone(),
+            server: Some(handle.clone()),
+            images: cfg.images.enabled,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(agent::run(run, tx));
@@ -478,6 +565,7 @@ async fn run_headless(
                 AgentEvent::ReasoningDelta(t) => {
                     eprint!("\x1b[2m{t}\x1b[0m");
                 }
+                AgentEvent::ToolProgress { text, .. } => eprintln!("  [{text}]"),
                 AgentEvent::AssistantMessage(m) => {
                     println!();
                     for c in m.tool_calls.unwrap_or_default() {
@@ -687,5 +775,65 @@ async fn wait_for_background(ctx: &ToolContext) -> bool {
             return false;
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+}
+
+async fn comfy_command(action: ComfyCmd) -> Result<()> {
+    use crate::comfy;
+    match action {
+        ComfyCmd::Status => {
+            println!("folder:    {}", comfy::root().display());
+            println!(
+                "installed: {}",
+                comfy::installed_sha().unwrap_or_else(|| "none".into())
+            );
+            println!("latest:    {}", comfy::install::remote_head().await?);
+            for f in comfy::models::FILES {
+                let state = if f.local_path().is_file() { "downloaded" } else { "missing" };
+                println!("{:<14}{} ({state})", format!("{}:", f.label), f.name());
+            }
+            Ok(())
+        }
+        ComfyCmd::Install | ComfyCmd::Update => {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let printer = tokio::spawn(async move {
+                while let Some(line) = rx.recv().await {
+                    println!("{line}");
+                }
+            });
+            let cancel = CancellationToken::new();
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    c.cancel();
+                }
+            });
+            let mut shown = u64::MAX;
+            let r = comfy::setup(
+                matches!(action, ComfyCmd::Update),
+                &tx,
+                |p| {
+                    let pct = p.downloaded * 100 / p.total.max(1);
+                    if pct != shown {
+                        shown = pct;
+                        println!(
+                            "downloading {pct}% ({} of {})",
+                            download::human_size(p.downloaded),
+                            download::human_size(p.total)
+                        );
+                    }
+                },
+                &cancel,
+            )
+            .await;
+            drop(tx);
+            let _ = printer.await;
+            r?;
+            println!(
+                "ComfyUI {} is ready",
+                comfy::installed_sha().as_deref().map(build::short).unwrap_or("?")
+            );
+            Ok(())
+        }
     }
 }

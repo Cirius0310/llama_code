@@ -59,6 +59,8 @@ pub async fn run(
         token_ratio: Some(ratio),
         vision: parent.vision,
         role: Role::Sub(call.kind),
+        server: parent.server.clone(),
+        images: parent.images,
     };
     let started = Instant::now();
     let (tx, mut rx) = unbounded_channel();
@@ -66,6 +68,8 @@ pub async fn run(
         let mut finished = None;
         let mut error = None;
         let mut tokens = 0;
+        // A tool's progress (GenerateImage) shows as its status until the tool ends.
+        let mut progressing = false;
         while let Some(ev) = rx.recv().await {
             let update = match ev {
                 ev @ AgentEvent::PermissionRequest { .. } => {
@@ -74,16 +78,28 @@ pub async fn run(
                 }
                 AgentEvent::AssistantMessage(m) | AgentEvent::Note(m) => SubUpdate::Message(m),
                 AgentEvent::ToolStart { id } => SubUpdate::ToolStart(id),
-                AgentEvent::ToolResult { id, output, message } => SubUpdate::ToolResult {
-                    id,
-                    output: Box::new(output),
-                    message,
-                },
+                AgentEvent::ToolResult { id, output, message } => {
+                    if std::mem::take(&mut progressing) {
+                        let _ = events.send(AgentEvent::Subagent {
+                            call: call_id.to_string(),
+                            update: SubUpdate::Status(None),
+                        });
+                    }
+                    SubUpdate::ToolResult {
+                        id,
+                        output: Box::new(output),
+                        message,
+                    }
+                }
                 AgentEvent::Usage(u) => {
                     tokens = u.prompt_tokens + u.completion_tokens;
                     SubUpdate::Usage(u)
                 }
                 AgentEvent::Compacting => SubUpdate::Status(Some("Compacting its context".into())),
+                AgentEvent::ToolProgress { text, .. } => {
+                    progressing = true;
+                    SubUpdate::Status(Some(text))
+                }
                 AgentEvent::Compacted(_) | AgentEvent::Cleared(_) => SubUpdate::Status(None),
                 AgentEvent::Error(e) => {
                     error = Some(e);

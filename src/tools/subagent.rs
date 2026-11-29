@@ -59,6 +59,9 @@ impl SubKind {
             "Write" | "Edit" if *self == SubKind::Explore => {
                 "This Explore subagent is read-only and can't change files. Say in your report what should change instead.".into()
             }
+            super::image::NAME if *self == SubKind::Explore => {
+                "This Explore subagent is read-only and can't make images. Say in your report what image is needed instead.".into()
+            }
             _ => return None,
         })
     }

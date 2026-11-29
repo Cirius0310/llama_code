@@ -52,6 +52,8 @@ struct Opts {
     effort: &'static str,
     /// No settings for the test model in the config: defaults, as after a download.
     fresh_model_settings: bool,
+    /// More of the config file (tables such as `[images]`), after the rest.
+    config: &'static str,
 }
 
 impl Default for Opts {
@@ -64,6 +66,7 @@ impl Default for Opts {
             env: &[],
             effort: "low",
             fresh_model_settings: false,
+            config: "",
         }
     }
 }
@@ -395,10 +398,11 @@ impl Harness {
         std::fs::write(
             cfg.join("config.toml"),
             format!(
-                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\nweb_browser = \"separate\"\n{model_settings}",
+                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\nweb_browser = \"separate\"\n{model_settings}\n{}",
                 opts.mode,
                 project.display().to_string(),
-                opts.check_updates
+                opts.check_updates,
+                opts.config
             ),
         )
         .unwrap();
@@ -5088,6 +5092,21 @@ fn mtp_drafts_and_speed_shown() {
 fn serve_chat(
     answer: impl Fn(&Value, usize) -> String + Send + 'static,
 ) -> (u16, std::sync::Arc<Mutex<Vec<Value>>>) {
+    serve_chat_with(r#"{"default_generation_settings":{"n_ctx":52000}}"#, answer)
+}
+
+/// [`serve_chat`] for a model that can see images.
+fn serve_chat_vision(
+    answer: impl Fn(&Value, usize) -> String + Send + 'static,
+) -> (u16, std::sync::Arc<Mutex<Vec<Value>>>) {
+    serve_chat_with(r#"{"default_generation_settings":{"n_ctx":52000},"modalities":{"vision":true}}"#, answer)
+}
+
+/// [`serve_chat`] answering /props with `props`.
+fn serve_chat_with(
+    props: &'static str,
+    answer: impl Fn(&Value, usize) -> String + Send + 'static,
+) -> (u16, std::sync::Arc<Mutex<Vec<Value>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -5121,7 +5140,7 @@ fn serve_chat(
             let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
             let (ctype, body) = match path.as_str() {
                 "/health" => ("application/json", r#"{"status":"ok"}"#.to_string()),
-                "/props" => ("application/json", r#"{"default_generation_settings":{"n_ctx":52000}}"#.to_string()),
+                "/props" => ("application/json", props.to_string()),
                 // A token per character.
                 "/tokenize" => {
                     let req: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
@@ -6423,4 +6442,496 @@ fn build_banner_shows_build_indicator() {
     h.wait_js("build failed", "!!document.querySelector('.strip.error')", 20);
     assert!(h.js_bool("!document.querySelector('.strip .clay-spinner')"));
     assert!(!dir.path().join("data/builds").exists());
+}
+
+// ---- Image generation (GenerateImage, Settings → Images)
+
+/// What the fake ComfyUI has been asked to do.
+#[derive(Default)]
+struct ComfyCalls {
+    /// Graphs posted to /prompt, not yet run on the websocket.
+    queued: std::collections::VecDeque<Value>,
+    /// Every graph posted to /prompt.
+    prompts: Vec<Value>,
+    interrupted: bool,
+}
+
+/// A stand-in for ComfyUI's API: runs each posted prompt by reporting stages and
+/// `steps` sampling steps (`step_ms` apart) on the websocket, then serves `png`
+/// as its image. Stops at POST /interrupt.
+fn fake_comfy(steps: u32, step_ms: u64, png: Vec<u8>) -> (u16, std::sync::Arc<(Mutex<ComfyCalls>, std::sync::Condvar)>) {
+    use serde_json::json;
+    use std::sync::{Arc, Condvar};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = Arc::new((Mutex::new(ComfyCalls::default()), Condvar::new()));
+    let st = state.clone();
+    let png = Arc::new(png);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let st = st.clone();
+            let png = png.clone();
+            std::thread::spawn(move || {
+                let mut peek = [0u8; 64];
+                let n = stream.peek(&mut peek).unwrap_or(0);
+                if String::from_utf8_lossy(&peek[..n]).starts_with("GET /ws") {
+                    let Ok(mut ws) = tokio_tungstenite::tungstenite::accept(stream) else { return };
+                    let mut send = |v: Value| ws.send(tokio_tungstenite::tungstenite::Message::text(v.to_string())).is_ok();
+                    let (lock, cv) = &*st;
+                    let graph = {
+                        let mut g = lock.lock().unwrap();
+                        loop {
+                            if let Some(p) = g.queued.pop_front() {
+                                break p;
+                            }
+                            g = cv.wait(g).unwrap();
+                        }
+                    };
+                    let _ = graph;
+                    let pid = "p1";
+                    send(json!({"type": "status", "data": {"status": {"exec_info": {"queue_remaining": 1}}}}));
+                    for node in ["2", "4", "1"] {
+                        send(json!({"type": "executing", "data": {"node": node, "prompt_id": pid}}));
+                        sleep(Duration::from_millis(100));
+                    }
+                    for i in 1..=steps {
+                        if lock.lock().unwrap().interrupted {
+                            send(json!({"type": "execution_interrupted", "data": {"prompt_id": pid}}));
+                            return;
+                        }
+                        send(json!({"type": "progress", "data": {"value": i, "max": steps, "prompt_id": pid, "node": "7"}}));
+                        sleep(Duration::from_millis(step_ms));
+                    }
+                    for node in ["8", "9"] {
+                        send(json!({"type": "executing", "data": {"node": node, "prompt_id": pid}}));
+                    }
+                    send(json!({"type": "executing", "data": {"node": null, "prompt_id": pid}}));
+                    send(json!({"type": "execution_success", "data": {"prompt_id": pid}}));
+                    sleep(Duration::from_millis(500));
+                    return;
+                }
+                let mut stream = stream;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 65536];
+                let head_end = loop {
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let len: usize = head
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+                let mut words = head.split_whitespace();
+                let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or("/"));
+                let (lock, cv) = &*st;
+                let (ctype, out): (&str, Vec<u8>) = match (method, path.split('?').next().unwrap_or("")) {
+                    ("POST", "/prompt") => {
+                        let mut g = lock.lock().unwrap();
+                        g.prompts.push(body["prompt"].clone());
+                        g.queued.push_back(body["prompt"].clone());
+                        cv.notify_all();
+                        ("application/json", br#"{"prompt_id":"p1","number":0,"node_errors":{}}"#.to_vec())
+                    }
+                    ("POST", "/interrupt") => {
+                        lock.lock().unwrap().interrupted = true;
+                        ("application/json", b"{}".to_vec())
+                    }
+                    ("GET", "/history/p1") => (
+                        "application/json",
+                        json!({"p1": {"outputs": {"9": {"images": [
+                            {"filename": "llama_code_00001_.png", "subfolder": "llama_code", "type": "output"}]}}}})
+                        .to_string()
+                        .into_bytes(),
+                    ),
+                    ("GET", "/view") => ("image/png", png.to_vec()),
+                    _ => ("application/json", b"{}".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    out.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&out);
+            });
+        }
+    });
+    (port, state)
+}
+
+/// Environment for a test with a fake model at `chat` and a fake ComfyUI at `comfy`.
+fn image_env(chat: u16, comfy: u16) -> &'static [(&'static str, &'static str)] {
+    let chat: &'static str = Box::leak(format!("http://127.0.0.1:{chat}").into_boxed_str());
+    let comfy: &'static str = Box::leak(format!("http://127.0.0.1:{comfy}").into_boxed_str());
+    Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", chat), ("LLAMA_CODE_COMFY_URL", comfy)]))
+}
+
+/// The model asks for an image: the card shows the prompt, size and file; the step
+/// shows ComfyUI's progress; the PNG is saved where asked, shown in the
+/// transcript and attached for the model, which can see images.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn generate_image_tool() {
+    use serde_json::json;
+    let png = png_sized(768, 512, "firebrick");
+    let (comfy, calls) = fake_comfy(25, 200, png.clone());
+    let (chat, seen) = serve_chat_vision(|req, idx| {
+        if req.get("tools").is_none() {
+            return sse_reply("Apple");
+        }
+        match idx {
+            0 => sse_call(
+                "img_1",
+                "GenerateImage",
+                &json!({"prompt": "A red apple on a wooden table, soft window light", "file_path": "art/apple.png", "width": 768, "height": 512}),
+            ),
+            _ => sse_reply("Here it is: ![apple](art/apple.png)"),
+        }
+    });
+    let Some(h) = Harness::start(
+        "genimage",
+        Opts { with_model: true, env: image_env(chat, comfy), config: "[images]\nenabled = true\n", ..Default::default() },
+    ) else {
+        return;
+    };
+    h.send_prompt("Draw an apple for the site");
+    h.wait_js("card", "document.querySelector('.perm-card .perm-q')?.textContent === 'Generate this image?'", 15);
+    assert!(h.js_bool("document.querySelector('.tool-group .tg-text').textContent === 'Generate an image — waiting for permission'"));
+    let card = h.js("return document.querySelector('.perm-card').textContent;").as_str().unwrap().to_string();
+    assert!(card.contains("A red apple on a wooden table, soft window light"), "{card}");
+    assert!(card.contains("768×512 · saves art/apple.png"), "{card}");
+    assert!(card.contains("Always allow image generation"), "{card}");
+    h.screenshot("card");
+    h.click(".perm-card .btn.primary");
+    h.wait_js(
+        "progress",
+        "/Generating an image — Step \\d+\\/25/.test(document.querySelector('.tool-group .tg-text')?.textContent || '')",
+        15,
+    );
+    h.screenshot("progress");
+    h.wait_idle(30);
+    assert_eq!(std::fs::read(h.project.join("art/apple.png")).unwrap(), png, "the PNG ComfyUI made");
+    h.wait_js("summary", "document.querySelector('.tool-group .tg-text')?.textContent === 'Generated an image'", 5);
+    assert!(h.js_bool("!!document.querySelector('.tool-group .tg-thumb')"), "thumbnail on the summary line");
+    // What ComfyUI was asked for: MOSS-Image's graph at the given size, Fast preset.
+    let graph = calls.0.lock().unwrap().prompts[0].clone();
+    assert_eq!(graph["6"]["inputs"]["width"], 768);
+    assert_eq!(graph["6"]["inputs"]["height"], 512);
+    assert_eq!(graph["4"]["inputs"]["text"], "A red apple on a wooden table, soft window light");
+    assert_eq!(graph["7"]["inputs"]["steps"], 25);
+    assert_eq!(graph["1"]["inputs"]["unet_name"], "moss_image_sft_int8_convrot.safetensors");
+    // The model got the image with the result.
+    let reqs = seen.lock().unwrap().clone();
+    let agent: Vec<&Value> = reqs.iter().filter(|r| r.get("tools").is_some()).collect();
+    assert!(agent[0]["tools"].to_string().contains("GenerateImage"), "offered while Settings → Images is on");
+    let tool_msg = agent[1]["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap().clone();
+    let content = tool_msg["content"].to_string();
+    assert!(content.contains("image_url") && content.contains("data:image/png;base64,"), "{}", &content[..content.len().min(300)]);
+    assert!(content.contains("saved it to art/apple.png"), "{}", &content[..content.len().min(600)]);
+    h.click(".tool-group .muted-line");
+    h.wait_js("expanded", "document.querySelector('.step.has-image .step-title')?.textContent === 'Generated apple.png'", 5);
+    h.screenshot("done");
+}
+
+/// Stop while ComfyUI draws: it is told to interrupt, and the step shows as stopped.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn generate_image_interrupt() {
+    use serde_json::json;
+    let (comfy, calls) = fake_comfy(200, 150, png_sized(64, 64, "navy"));
+    let (chat, _seen) = serve_chat_vision(|req, idx| {
+        if req.get("tools").is_none() {
+            return sse_reply("Night");
+        }
+        match idx {
+            0 => sse_call("img_1", "GenerateImage", &json!({"prompt": "A night sky full of stars"})),
+            _ => sse_reply("Stopped."),
+        }
+    });
+    let Some(h) = Harness::start(
+        "genimagestop",
+        Opts {
+            mode: "bypass",
+            with_model: true,
+            env: image_env(chat, comfy),
+            config: "[images]\nenabled = true\n",
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    h.send_prompt("Make a night sky picture");
+    h.wait_js(
+        "drawing",
+        "/Step \\d+\\/200/.test(document.querySelector('.tool-group .tg-text')?.textContent || '')",
+        15,
+    );
+    h.click(".cmp-icon.stop");
+    h.wait_idle(15);
+    let t = Instant::now();
+    while !calls.0.lock().unwrap().interrupted {
+        assert!(t.elapsed() < Duration::from_secs(5), "ComfyUI wasn't told to stop");
+        sleep(Duration::from_millis(50));
+    }
+    h.wait_js("summary", "document.querySelector('.tool-group .tg-text')?.textContent === 'Tried to generate an image'", 5);
+    h.click(".tool-group .muted-line");
+    h.wait_js("stopped step", "!!document.querySelector('.tg-panel .step-dot.off')", 5);
+    assert!(h.js_bool("document.querySelector('.tg-panel').textContent.includes('Stopped generating an image')"));
+    h.screenshot("stopped");
+}
+
+/// GenerateImage is offered only while Settings → Images is on; turning it on (with
+/// a ComfyUI already there) needs no setup. For a model without vision the image
+/// isn't sent, but the transcript shows it from its file in the scratchpad.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn generate_image_only_when_enabled() {
+    use serde_json::json;
+    let (comfy, _calls) = fake_comfy(5, 50, png_sized(320, 200, "seagreen"));
+    let (chat, seen) = serve_chat(|req, idx| {
+        if req.get("tools").is_none() {
+            return sse_reply("Pictures");
+        }
+        match idx {
+            0 => sse_reply("No image tool here."),
+            1 => sse_call("img_1", "GenerateImage", &json!({"prompt": "A green field under a clear sky"})),
+            _ => sse_reply("Made it."),
+        }
+    });
+    let Some(h) = Harness::start(
+        "genimageoff",
+        Opts { mode: "bypass", with_model: true, env: image_env(chat, comfy), ..Default::default() },
+    ) else {
+        return;
+    };
+    h.send_prompt("Can you draw?");
+    h.wait_idle(20);
+    let tools_of = |i: usize| {
+        let reqs = seen.lock().unwrap().clone();
+        let agent: Vec<Value> = reqs.into_iter().filter(|r| r.get("tools").is_some()).collect();
+        agent[i]["tools"].to_string()
+    };
+    assert!(!tools_of(0).contains("GenerateImage"), "not offered while off");
+    // Turn it on in Settings → Images.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Images");
+    h.wait_js("images section", "!!document.getElementById('images-toggle')", 5);
+    h.screenshot("settings-off");
+    h.click("#images-toggle");
+    h.wait_js("on", "document.getElementById('images-toggle').classList.contains('on')", 5);
+    let saved = std::fs::read_to_string(&h.cfg_file).unwrap();
+    assert!(saved.contains("[images]") && saved.contains("enabled = true"), "{saved}");
+    assert!(h.js_bool("!document.querySelector('.comfy-progress')"), "no setup with a ComfyUI already running");
+    h.key("Escape");
+    h.wait_js("closed", "!document.querySelector('.settings-modal')", 5);
+    h.send_prompt("Draw a field");
+    h.wait_idle(30);
+    assert!(tools_of(1).contains("GenerateImage"), "offered once on");
+    // No vision: nothing attached, but the file is in the scratchpad and shown.
+    let reqs = seen.lock().unwrap().clone();
+    let last = reqs.iter().rfind(|r| r.get("tools").is_some()).unwrap().clone();
+    let tool_msg = last["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap().clone();
+    assert!(!tool_msg["content"].to_string().contains("image_url"), "not sent to a model without vision");
+    let content = tool_msg["content"].as_str().unwrap().to_string();
+    let path = content.split("saved it to ").nth(1).unwrap().split(". ").next().unwrap().to_string();
+    assert!(path.ends_with("images/a-green-field-under-a-clear.png"), "{content}");
+    assert!(Path::new(&path).is_file(), "{path}");
+    h.wait_js("thumbnail", "!!document.querySelector('.tool-group .tg-thumb[src*=\"localimg\"]')", 5);
+    h.screenshot("no-vision");
+}
+
+/// Turning image generation on installs ComfyUI (here a stand-in repository, no
+/// PyTorch) and downloads the model (from a stand-in Hub), with progress and a log
+/// in Settings → Images; at the next launch a newer ComfyUI is installed by itself.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn settings_images_install_and_auto_update() {
+    use serde_json::json;
+    use sha2::Digest;
+    let dir = tempfile::tempdir().unwrap();
+    // A stand-in for ComfyUI's repository.
+    let repo = dir.path().join("comfy-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("main.py"), "print('not really ComfyUI')\n").unwrap();
+    std::fs::write(repo.join("requirements.txt"), "").unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "init.defaultBranch=master"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        String::from_utf8_lossy(&ok.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    let first = git(&["rev-parse", "HEAD"]);
+    // A stand-in Hub with the three files.
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        ("diffusion_models/moss_image_sft_int8_convrot.safetensors", vec![1u8; 300_000]),
+        ("text_encoders/qwen3.5_9b_int8_convrot.safetensors", vec![2u8; 500_000]),
+        ("vae/flux2-vae_small.safetensors", vec![3u8; 100_000]),
+    ];
+    let tree: Vec<Value> = files
+        .iter()
+        .map(|(p, b)| {
+            let sha: String = sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect();
+            json!({"type": "file", "path": p, "size": b.len(), "lfs": {"size": b.len(), "oid": sha}})
+        })
+        .collect();
+    let tree = Value::Array(tree).to_string();
+    let hub_files = files.clone();
+    let (hub, _hub_seen) = serve_http(move |path, _| {
+        if path.starts_with("/api/models/Comfy-Org/MOSS-Image/tree/main") {
+            return ("200 OK", vec![("Content-Type", "application/json".into())], tree.clone());
+        }
+        match hub_files.iter().find(|(p, _)| path == format!("/Comfy-Org/MOSS-Image/resolve/main/{p}")) {
+            // serve_http bodies are strings: these bytes are ASCII control characters.
+            Some((_, b)) => ("200 OK", vec![("Content-Type", "application/octet-stream".into())], String::from_utf8(b.clone()).unwrap()),
+            None => ("404 Not Found", vec![], String::new()),
+        }
+    });
+    let comfy_dir = dir.path().join("comfy");
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_COMFY_DIR", &*Box::leak(comfy_dir.display().to_string().into_boxed_str())),
+        ("LLAMA_CODE_COMFY_REPO", &*Box::leak(repo.display().to_string().into_boxed_str())),
+        ("LLAMA_CODE_COMFY_TORCH", "skip"),
+        ("LLAMA_CODE_HF_URL", &*Box::leak(format!("http://127.0.0.1:{hub}").into_boxed_str())),
+    ]));
+    let Some(mut h) = Harness::start("comfysetup", Opts { env, ..Default::default() }) else {
+        return;
+    };
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Images");
+    h.wait_js("images section", "!!document.getElementById('images-toggle')", 5);
+    let content = || h.js("return document.querySelector('.settings-content').textContent;").as_str().unwrap().to_string();
+    assert!(content().contains("Not installed"), "{}", content());
+    assert!(content().contains("Not downloaded"), "{}", content());
+    h.screenshot("before");
+    h.click("#images-toggle");
+    h.wait_js(
+        "installed and downloaded",
+        &format!(
+            "document.querySelector('.settings-content').textContent.includes('Commit {}') && document.querySelector('.settings-content').textContent.includes('Downloaded')",
+            &first[..7]
+        ),
+        120,
+    );
+    assert_eq!(std::fs::read_to_string(comfy_dir.join("INSTALLED")).unwrap().trim(), first);
+    for (p, b) in &files {
+        assert_eq!(&std::fs::read(comfy_dir.join("base/models").join(p)).unwrap(), b, "{p}");
+    }
+    assert!(comfy_dir.join("venv/bin/python").exists(), "Python environment");
+    h.click("#comfy-log-toggle");
+    h.wait_js("log", "document.querySelector('.comfy-log')?.textContent.includes('is installed')", 5);
+    h.screenshot("installed");
+    // A newer ComfyUI: installed by itself at the next launch.
+    std::fs::write(repo.join("README.md"), "newer\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "second"]);
+    let second = git(&["rev-parse", "HEAD"]);
+    h.stop_app();
+    h.launch_app();
+    let t = Instant::now();
+    while std::fs::read_to_string(comfy_dir.join("INSTALLED")).unwrap_or_default().trim() != second {
+        assert!(t.elapsed() < Duration::from_secs(60), "not updated by itself");
+        sleep(Duration::from_millis(200));
+    }
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Images");
+    h.wait_js(
+        "up to date",
+        &format!("document.querySelector('.settings-content').textContent.includes('Commit {} · up to date')", &second[..7]),
+        30,
+    );
+    h.screenshot("updated");
+}
+
+/// The whole thing for real, opt-in (`LLAMA_CODE_TEST_COMFY=1`; needs the app's
+/// ComfyUI installed: `llama_code comfy install`): the real model calls
+/// GenerateImage, llama-server is paused for ComfyUI and MOSS-Image, comes back on
+/// the same port with its slot restored, and the model looks at the image.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn generate_image_real_model() {
+    if std::env::var_os("LLAMA_CODE_TEST_COMFY").is_none() {
+        eprintln!("skipping generate_image_real_model: set LLAMA_CODE_TEST_COMFY=1 (needs `llama_code comfy install`)");
+        return;
+    }
+    let Some(mut h) = Harness::start(
+        "genimagereal",
+        // No update of the real ComfyUI in the middle of the test.
+        Opts { server: Server::Own, config: "[images]\nenabled = true\nauto_update = false\n", ..Opts::model() },
+    ) else {
+        return;
+    };
+    let port_of = |pid: &str| -> Option<String> {
+        let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args: Vec<String> = cmd.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect();
+        args.iter().position(|a| a == "--port").and_then(|i| args.get(i + 1).cloned())
+    };
+    h.send_prompt(
+        "Use the GenerateImage tool once to make a 1024x1024 picture of a red apple on a wooden table, saved as apple.png in the project. Then look at the image you got back and describe it in one sentence.",
+    );
+    // The port llama-server was started on, before it is paused.
+    let t = Instant::now();
+    let before = loop {
+        if let Some(p) = h.servers().first().and_then(|pid| port_of(pid)) {
+            break p;
+        }
+        assert!(t.elapsed() < Duration::from_secs(300), "llama-server didn't start");
+        sleep(Duration::from_millis(200));
+    };
+    h.wait_js(
+        "drawing",
+        "/Generating an image — /.test(document.querySelector('.tool-group .tg-text')?.textContent || '')",
+        600,
+    );
+    h.screenshot("drawing");
+    h.wait_idle(900);
+    h.screenshot("done");
+    let png = std::fs::read(h.project.join("apple.png")).expect("apple.png");
+    let dim = |o: usize| u32::from_be_bytes(png[o..o + 4].try_into().unwrap());
+    assert_eq!((dim(16), dim(20)), (1024, 1024), "PNG size");
+    let servers = h.servers();
+    assert_eq!(servers.len(), 1, "one llama-server after the image");
+    assert_eq!(port_of(&servers[0]).as_deref(), Some(before.as_str()), "back on the same port");
+    assert!(
+        !String::from_utf8_lossy(&Command::new("pgrep").args(["-f", "ComfyUI/main.py --listen"]).output().unwrap().stdout)
+            .lines()
+            .any(|l| !l.trim().is_empty()),
+        "ComfyUI stopped after the image"
+    );
+    let transcript = h.js("return document.querySelector('.transcript').textContent;").as_str().unwrap().to_lowercase();
+    assert!(transcript.contains("generated apple.png") || transcript.contains("generated an image"), "{transcript}");
+    let reply = h.js("const m = document.querySelectorAll('.transcript .md'); return m[m.length - 1].textContent;");
+    assert!(reply.as_str().unwrap().to_lowercase().contains("apple"), "the model saw the image: {reply}");
+    // The server log (Settings → llama.cpp) says the slot came back.
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "llama.cpp");
+    h.click_text(".set-row .btn", "Show log");
+    h.wait_js("server log", "!!document.querySelector('.settings-content .log')", 5);
+    let log = h.js("return document.querySelector('.settings-content .log').textContent;").as_str().unwrap().to_string();
+    assert!(log.contains("llama_code: restored slot 0"), "{}", &log[log.len().saturating_sub(3000)..]);
+    eprintln!("[genimagereal] {}", log.lines().filter(|l| l.contains("llama_code:") || l.contains("slot")).collect::<Vec<_>>().join("\n"));
+    h.kill_app_and_check_server_exits();
 }

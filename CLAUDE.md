@@ -84,8 +84,29 @@ with an NVIDIA GPU.
 - `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server; `tuning_args`:
   `-c` or automatic context via `--fit` (ctx 0), `-np 1` (one slot: hybrid models keep a recurrent
   state per slot), KV cache type, `--spec-type draft-mtp` plus `--spec-draft-n-ubatch 64` for GGUFs
-  with an MTP head, detected in `models/gguf.rs`), `client.rs`
+  with an MTP head, detected in `models/gguf.rs`; `--slot-save-path <data>/slots`;
+  `ServerHandle::suspend` saves slot 0 and stops the server to free the GPU, and the next
+  `ensure`/`resume` for the same spec starts it on the same port (the run keeps its URL) and
+  restores the slot), `client.rs`
   (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`).
+- Image generation (optional, Settings → Images, `Config::images`): the GenerateImage tool
+  (`tools/image.rs`) is offered only while it is on (`definitions(images)`, `AgentRun::images`)
+  and runs in the agent loop (`agent::execute`): it takes `comfy::LOCK`, pauses llama-server
+  (`suspend`), has the app's own ComfyUI make the image, stops ComfyUI, resumes llama-server,
+  then saves the PNG (`file_path`, else `<scratchpad>/images/<slug>.png`; a write for
+  permissions, so the scratchpad never asks) and attaches it for a model with vision.
+  Progress comes as `AgentEvent::ToolProgress` (`RunState::tool_progress`, shown on the
+  running group line). `src/comfy/`: the ComfyUI under `<data>/comfyui` (`ComfyUI/` checkout
+  of Comfy-Org/ComfyUI master, `venv/` made with uv when found, PyTorch from the wheel index
+  for the driver's CUDA (`install::torch_index`), requirements reinstalled when their hash
+  changes, a failed update goes back to the previous commit, `INSTALLED` written last;
+  `base/` is ComfyUI's `--base-directory`), MOSS-Image SFT int8 convrot files from
+  `Comfy-Org/MOSS-Image` (`models.rs`), the graph from ComfyUI's own template without its
+  prompt rewriter (`workflow.rs`; Fast = template settings, Best = OpenMOSS's), the HTTP and
+  websocket client (`client.rs`), and `setup` (install/update + downloads). With
+  "Update ComfyUI automatically" the app updates it at launch and daily (`actions::comfy_auto_update`).
+  Never use the user's own ComfyUI. `llama_code comfy install|update|status` and
+  `llama_code image <prompt>` (stop llama-server first) for trying it by hand.
 - `src/models/`: Hugging Face search/downloads, GGUF metadata. A model used for the first time
   (`Config::set_up_selected_model`) copies the server settings of a model already set up with
   the same base model (`download::same_base_model`: same `gguf::ModelShape` and size within 5%,
@@ -207,6 +228,11 @@ reinstall the release build so the KDE menu launcher runs the new version.
   extension's entry into a throwaway profile's `Default/Preferences` before Chrome first runs
   (`seed_extension` in the tests; Linux doesn't enforce the entry's MAC). Unix socket paths must stay under ~108 bytes. Bot checks on real sites also judge this IP: many test visits in a row get it
   flagged for a while (Zillow, Glassdoor, Google), so compare setups on the same run.
+- Image generation tests: `fake_comfy` (HTTP + websocket stand-in, `LLAMA_CODE_COMFY_URL`)
+  with `serve_chat_vision`; the install test uses a local git repo (`LLAMA_CODE_COMFY_REPO`),
+  `LLAMA_CODE_COMFY_TORCH=skip`, a stand-in Hub (`LLAMA_CODE_HF_URL`) and its own
+  `LLAMA_CODE_COMFY_DIR`. `generate_image_real_model` runs the real model and ComfyUI, only
+  with `LLAMA_CODE_TEST_COMFY=1` (after `llama_code comfy install`).
 - Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),
   `LLAMA_CODE_SERVER_URL` (use a running llama-server, e.g. from `llama_code serve --port N`,

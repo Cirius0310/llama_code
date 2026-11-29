@@ -7,7 +7,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
-const HUB: &str = "https://huggingface.co";
+/// The Hub, or `LLAMA_CODE_HF_URL` (a stand-in for tests).
+fn hub() -> String {
+    std::env::var("LLAMA_CODE_HF_URL")
+        .ok()
+        .map(|u| u.trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "https://huggingface.co".into())
+}
 
 /// How long a looked-up token is reused before checking again (so logging in
 /// with `huggingface-cli` while the app runs still takes effect).
@@ -100,7 +107,7 @@ pub struct RepoInfo {
 }
 
 pub async fn search(query: &str) -> Result<Vec<RepoInfo>> {
-    let resp = authed(client().get(format!("{HUB}/api/models")).query(&[
+    let resp = authed(client().get(format!("{}/api/models", hub())).query(&[
         ("search", query),
         ("filter", "gguf"),
         ("sort", "downloads"),
@@ -201,9 +208,18 @@ pub fn repo_for_model(path: &std::path::Path) -> Option<String> {
 }
 
 async fn list_gguf_files(repo: &str) -> Result<Vec<RemoteFile>> {
+    Ok(list_files(repo)
+        .await?
+        .into_iter()
+        .filter(|f| f.path.to_lowercase().ends_with(".gguf"))
+        .collect())
+}
+
+/// Every file in `repo` (main branch), with sizes and SHA-256 sums of LFS files.
+pub async fn list_files(repo: &str) -> Result<Vec<RemoteFile>> {
     let resp = authed(
         client()
-            .get(format!("{HUB}/api/models/{repo}/tree/main"))
+            .get(format!("{}/api/models/{repo}/tree/main", hub()))
             .query(&[("recursive", "true")]),
     )
     .send()
@@ -214,7 +230,7 @@ async fn list_gguf_files(repo: &str) -> Result<Vec<RemoteFile>> {
     let entries: Vec<TreeEntry> = resp.json().await?;
     let files: Vec<RemoteFile> = entries
         .into_iter()
-        .filter(|e| e.kind == "file" && e.path.to_lowercase().ends_with(".gguf"))
+        .filter(|e| e.kind == "file")
         .map(|e| RemoteFile {
             size: e.lfs.as_ref().map(|l| l.size).unwrap_or(e.size),
             sha256: e
@@ -260,7 +276,7 @@ pub fn group_variants(repo: &str, files: Vec<RemoteFile>) -> Vec<Variant> {
 }
 
 pub fn file_url(repo: &str, path: &str) -> String {
-    format!("{HUB}/{repo}/resolve/main/{path}")
+    format!("{}/{repo}/resolve/main/{path}", hub())
 }
 
 pub fn authed_get(url: &str) -> reqwest::RequestBuilder {

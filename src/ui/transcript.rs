@@ -643,6 +643,15 @@ pub(super) fn ToolGroup(steps: Vec<Step>, since: Option<Instant>, dark: bool) ->
         Some(s) if s.state == StepState::Waiting => {
             vec![(format!("{} — waiting for permission", s.title()), false)]
         }
+        // What a long tool says it is doing ("Generating an image — Step 12/25").
+        // Read only then, so other groups don't redraw with the run's state.
+        Some(s) if s.state == StepState::Running && s.name() == crate::tools::image::NAME => {
+            let progress = app.run.read().tool_progress.get(&s.call.id).cloned();
+            match progress {
+                Some(p) => vec![(format!("{} — {p}", s.title()), false)],
+                None => vec![(s.title(), false)],
+            }
+        }
         Some(s) => vec![(s.title(), false)],
         None => blocks::summary_parts(&steps),
     };

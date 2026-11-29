@@ -48,8 +48,11 @@ fn image_key(msg: usize, img: usize) -> String {
 
 /// Every image in the conversation, in order: user attachments, images returned
 /// by tools, and (with `project`) local images the model put in its replies.
+/// GenerateImage's image shows from its file when it wasn't sent to the model
+/// (one without vision): `results` says where it is.
 pub fn conversation_images(
     messages: &[ChatMessage],
+    results: &HashMap<String, ToolOutput>,
     project: Option<&std::path::Path>,
 ) -> Vec<ViewImage> {
     let names = tool_image_names(messages);
@@ -74,6 +77,16 @@ pub fn conversation_images(
                 });
             }
         }
+        if m.role == "tool"
+            && m.images.is_empty()
+            && let Some(path) = m.tool_call_id.as_ref().and_then(|id| generated_image(results.get(id)?))
+        {
+            out.push(ViewImage {
+                key: image_key(i, 0),
+                name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Image".into()),
+                url: super::localimg::url_for(&path),
+            });
+        }
         for (j, url) in m.images.iter().enumerate() {
             let name = match m.role.as_str() {
                 "tool" => m
@@ -92,6 +105,16 @@ pub fn conversation_images(
         }
     }
     out
+}
+
+/// The file GenerateImage saved, from its result.
+fn generated_image(r: &ToolOutput) -> Option<std::path::PathBuf> {
+    match &r.display {
+        Some(Display::Image { path }) if !r.is_error && r.content.starts_with("Generated") => {
+            Some(std::path::PathBuf::from(path))
+        }
+        _ => None,
+    }
 }
 
 /// File name a tool call was about, per call id.
@@ -114,6 +137,12 @@ impl Step {
 
     fn arg(&self, k: &str) -> &str {
         self.args.get(k).and_then(|v| v.as_str()).unwrap_or("")
+    }
+
+    /// The file a GenerateImage step saved.
+    fn image_name(&self) -> Option<String> {
+        let path = generated_image(self.result.as_ref()?)?;
+        Some(path.file_name()?.to_string_lossy().to_string())
     }
 
     /// File name only (for compact summaries).
@@ -153,6 +182,14 @@ impl Step {
                 "Edit" => return format!("Edit {}", self.file_name()),
                 "WebFetch" => return format!("Fetching {}", self.pages()),
                 "WebSearch" => return format!("Searching the web for {}", self.query()),
+                tools::image::NAME => {
+                    return match self.state {
+                        StepState::Waiting => "Generate an image",
+                        StepState::Interrupted => "Stopped generating an image",
+                        _ => "Generating an image",
+                    }
+                    .into();
+                }
                 _ => {}
             }
         }
@@ -209,6 +246,10 @@ impl Step {
                     format!("Searched the conversation for {q}")
                 }
             }
+            tools::image::NAME => match self.image_name() {
+                Some(name) if self.state == StepState::Done => format!("Generated {name}"),
+                _ => "Couldn't generate an image".into(),
+            },
             other => format!("Used {other}"),
         }
     }
@@ -304,7 +345,7 @@ pub fn build_keyed(
     let mut blocks: Vec<(String, Block)> = Vec::new();
     // Images per message index ("m3:0" belongs to message 3).
     let mut images: HashMap<usize, Vec<ViewImage>> = HashMap::new();
-    for v in conversation_images(messages, None) {
+    for v in conversation_images(messages, results, None) {
         let msg = v.key[1..]
             .split(':')
             .next()
@@ -495,6 +536,9 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
     let (mut commands, mut searches, mut lists, mut todos, mut tasks, mut other) = (0, 0, 0, 0, 0, 0);
     let mut history = 0;
     let mut typed = 0;
+    let mut images = 0;
+    // Image generations that failed or were stopped.
+    let mut images_tried = 0;
     // One host per page fetched.
     let mut pages: Vec<String> = Vec::new();
     // What was searched for on the web.
@@ -521,6 +565,7 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "History" => "history",
             "WebFetch" => "fetched",
             "WebSearch" => "web",
+            tools::image::NAME => "image",
             _ => "other",
         };
         if !order.contains(&cat) {
@@ -558,6 +603,8 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
             "History" => history += 1,
             "WebFetch" => pages.extend(s.web_hosts()),
             "WebSearch" => queries.push(s.query()),
+            tools::image::NAME if s.state == StepState::Done => images += 1,
+            tools::image::NAME => images_tried += 1,
             _ => other += 1,
         }
     }
@@ -591,6 +638,16 @@ pub fn summary_parts(steps: &[Step]) -> Vec<(String, bool)> {
                 many => vec![(format!("searched the web {} times", many.len()), false)],
             },
             "typed" => plain(typed, format!("answered {}", plural(typed, "a prompt", "prompts"))),
+            "image" => {
+                let mut p = plain(images, format!("generated {}", plural(images, "an image", "images")));
+                if images_tried > 0 {
+                    if !p.is_empty() {
+                        p.push((", ".into(), false));
+                    }
+                    p.push((format!("tried to generate {}", plural(images_tried, "an image", "images")), false));
+                }
+                p
+            }
             "tasks" => plain(
                 tasks,
                 format!("checked {}", plural(tasks, "a background task", "background tasks")),
@@ -1007,7 +1064,7 @@ mod tests {
             assistant(None, vec![call("r1", "Read", r#"{"file_path":"/tmp/x/shot.png"}"#)]),
             tool,
         ];
-        let all = conversation_images(&msgs, None);
+        let all = conversation_images(&msgs, &HashMap::new(), None);
         assert_eq!(all.len(), 2);
         assert_eq!((all[0].key.as_str(), all[0].name.as_str()), ("m0:0", "Attached image"));
         assert_eq!((all[1].key.as_str(), all[1].name.as_str()), ("m2:0", "shot.png"));
@@ -1106,5 +1163,41 @@ mod tests {
             "Build the release binary"
         );
         assert_eq!(summarize(&[mk("Bash", r#"{"command":"ls"}"#)]), "Ran a command");
+    }
+
+    #[test]
+    fn generated_images_are_named_by_their_state() {
+        let step = |state: StepState, result: Option<ToolOutput>| Step {
+            call: call("g", "GenerateImage", r#"{"prompt":"A red apple"}"#),
+            args: serde_json::json!({"prompt": "A red apple"}),
+            result,
+            state,
+            images: Vec::new(),
+            thought: None,
+        };
+        let made = ToolOutput::ok("Generated a 1024×1024 image (seed 1) in 30 s and saved it to images/a-red-apple.png.")
+            .with_display(Display::Image { path: "/tmp/s/images/a-red-apple.png".into() });
+        let done = step(StepState::Done, Some(made.clone()));
+        assert_eq!(done.title(), "Generated a-red-apple.png");
+        assert_eq!(step(StepState::Running, None).title(), "Generating an image");
+        assert_eq!(step(StepState::Waiting, None).title(), "Generate an image");
+        let stopped = step(StepState::Interrupted, Some(ToolOutput::err("Tool call was interrupted by the user.")));
+        assert_eq!(stopped.title(), "Stopped generating an image");
+        let failed = step(StepState::Error, Some(ToolOutput::err("Image generation failed: CUDA out of memory")));
+        assert_eq!(failed.title(), "Couldn't generate an image");
+        assert_eq!(summarize(std::slice::from_ref(&done)), "Generated an image");
+        assert_eq!(summarize(&[done.clone(), done.clone()]), "Generated 2 images");
+        assert_eq!(summarize(std::slice::from_ref(&stopped)), "Tried to generate an image");
+        assert_eq!(summarize(&[done, failed]), "Generated an image, tried to generate an image");
+        // Shown from its file when the model can't see images (nothing on the message).
+        let msgs = vec![
+            assistant(None, vec![call("g", "GenerateImage", r#"{"prompt":"A red apple"}"#)]),
+            ChatMessage::tool("g", &made.content),
+        ];
+        let results = HashMap::from([("g".to_string(), made)]);
+        let all = conversation_images(&msgs, &results, None);
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].key.as_str(), all[0].name.as_str()), ("m1:0", "a-red-apple.png"));
+        assert!(all[0].url.starts_with("/localimg/"), "{}", all[0].url);
     }
 }
