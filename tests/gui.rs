@@ -2516,10 +2516,19 @@ fn fake_google_results(title: &str, results: &[(&str, &str, &str)]) -> String {
             )
         })
         .collect();
+    // An AI Overview as Google lays it out: an inlined thumbnail first, and the
+    // part behind "Show more" hidden from screen readers.
+    let thumb = format!("data:image/png;base64,{}", "iVBORw0KGgo".repeat(2000));
+    let overview = format!(
+        r#"<h1>AI Mode conversation</h1><div role="heading" aria-level="2">AI Overview</div>
+        <div data-container-id="main-col"><div><img src="{thumb}" alt="Herons | Video"></div>
+        <div>Volunteers counted <mark><span data-skip-highlighting="">[Highlight start]</span>4182 grey herons<span data-skip-highlighting="">[Highlight end]</span></mark> in 2026.</div>
+        <div aria-hidden="true">They also found 1907 nests.</div></div>"#
+    );
     format!(
         r#"<html><head><title>{title} - Google Search</title></head><body>
         <div id="searchform"><a href="/search?q=other"><h3>Not a result</h3></a></div>
-        <div id="center_col"><div id="search"><div id="rso">{items}</div></div></div></body></html>"#
+        <div id="center_col"><div id="search"><div id="rso">{overview}{items}</div></div></div></body></html>"#
     )
 }
 
@@ -2629,6 +2638,12 @@ fn web_search_in_your_chrome() {
         5,
     );
     h.screenshot("done");
+    // The AI Overview, read whole from the page Chrome rendered: the hidden part
+    // too, without the inlined thumbnail or Google's labels.
+    let out = h.cli_with(&["web-search", "heron census 2026"], env);
+    let overview = out.split("## Google's AI Overview").nth(1).unwrap_or_else(|| panic!("{out}"));
+    assert!(overview.contains("Volunteers counted 4182 grey herons in 2026.") && overview.contains("1907 nests"), "{out}");
+    assert!(!out.contains("base64") && !out.contains("Highlight") && !out.contains("AI Mode"), "{out}");
     drop(chrome);
 }
 

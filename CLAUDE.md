@@ -41,7 +41,9 @@ with an NVIDIA GPU.
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`),
   `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,
   Readability → Markdown, link shortening, Google results pages as a list (`google_results`:
-  each result's `h3` in its link, snippet from Google's `data-sncf` marker); per-site
+  each result's `h3` in its link, snippet from Google's `data-sncf` marker; the AI Overview
+  (`ai_overview`) from its `main-col` column, the part behind "Show more" (`aria-hidden`, which
+  Readability drops) included, images and "[Highlight start]" labels left out); per-site
   permission rules `WebFetch(host)`;
   blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer);
   `llama_code fetch [--raw|--browser] <url>` to try it), `web_search.rs` (WebSearch: Google

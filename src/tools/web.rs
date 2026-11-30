@@ -705,11 +705,52 @@ fn google_results(html: &str, page: &Url, overview: &str) -> Option<String> {
             md.push_str(&format!("\n   {snippet}"));
         }
     }
-    if overview.contains("AI Overview") {
-        let overview: String = overview.chars().take(4000).collect();
+    if let Some(overview) = ai_overview(&doc, overview, page) {
         md.push_str(&format!("\n\n## Google's AI Overview\n\n{overview}"));
     }
     Some(md)
+}
+
+/// Characters of Google's AI Overview shown to the model.
+const OVERVIEW_CHARS: usize = 5000;
+
+/// Google's AI Overview, if the page has one. The answer has its own column
+/// (`main-col`), read whole: Google hides its second half from screen readers
+/// until "Show more" (`aria-hidden`), and Readability drops hidden parts, so the
+/// model got only the top. Its images (thumbnails, some inlined as `data:` URIs of
+/// tens of KB), buttons and "[Highlight start]" labels go. Without that column,
+/// what Readability kept (`article`), without Google's headings for screen readers.
+/// Tidied before it is cut: cut first, a `data:` image lost its end and stayed
+/// whole, filling the overview with base64.
+fn ai_overview(doc: &Document, article: &str, page: &Url) -> Option<String> {
+    let col = doc.select(r#"[data-container-id="main-col"]"#);
+    let md = if col.exists() {
+        col.select("[data-skip-highlighting]").remove();
+        const SKIP: &[&str] = &["img", "button", "svg", "script", "style", "noscript", "template"];
+        col.nodes().iter().map(|n| n.md(Some(SKIP)).to_string()).collect::<Vec<_>>().join("\n\n")
+    } else if article.contains("AI Overview") {
+        const LABELS: &[&str] = &["## AI Mode conversation", "You said:", "**AI Overview**", "### AI Mode reply for"];
+        article
+            .lines()
+            .filter(|l| !LABELS.iter().any(|p| l.trim_start().starts_with(p)))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(r"\[Highlight start\]", "")
+            .replace(r"\[Highlight end\]", "")
+    } else {
+        return None;
+    };
+    let md = tidy(&md, Some(page));
+    if visible_len(&md) == 0 {
+        return None;
+    }
+    if md.chars().count() <= OVERVIEW_CHARS {
+        return Some(md);
+    }
+    // Cut at the end of a line, so no link is cut in two.
+    let end = md.char_indices().nth(OVERVIEW_CHARS).map_or(md.len(), |(i, _)| i);
+    let cut = md[..end].rfind('\n').filter(|&i| i > end / 2).unwrap_or(end);
+    Some(format!("{}\n[…]", md[..cut].trim_end()))
 }
 
 /// Where a result links to: Google's own pages (more searches, images, maps)
@@ -1401,6 +1442,47 @@ mod tests {
         assert!(!other.starts_with("## Search results"));
         // No results found (a bot check page): None, so the usual extraction runs.
         assert!(google_results("<html><body><p>unusual traffic</p></body></html>", &url("https://www.google.com/search?q=x"), "").is_none());
+    }
+
+    #[test]
+    fn ai_overview_is_read_whole() {
+        // Google's layout (Nov 2026): headings for screen readers around the answer,
+        // its column `main-col` with thumbnails (some inlined), "[Highlight start]"
+        // labels, buttons, and the part behind "Show more" hidden (`aria-hidden`).
+        let thumb = format!("data:image/webp;base64,{}", "UklGRvIgAABXRUJQ".repeat(1000));
+        let html = format!(
+            r#"<html><head><title>yuuka - Google Search</title></head><body><div id="center_col"><div id="rso">
+            <h1>AI Mode conversation</h1><span role="heading" aria-level="2">You said: yuuka</span>
+            <div role="heading" aria-level="2">AI Overview</div><h3>AI Mode reply for yuuka</h3>
+            <div data-container-id="main-col"><div><a href="https://www.tiktok.com/x"><img src="{thumb}" alt="Yuuka | TikTok"></a></div>
+            <div><strong>Hayase Yuuka</strong> is a student with <mark><span data-skip-highlighting="">[Highlight start]</span>navy blue pigtails<span data-skip-highlighting="">[Highlight end]</span></mark>.<button aria-label="View related links"><svg></svg></button></div>
+            <ul><li><strong>Hair:</strong> Waist-length.</li><div aria-hidden="true"><li><strong>Weapon:</strong> Dual SMGs.</li></div></ul>
+            <div aria-hidden="true">Details on the <a href="https://bluearchive.fandom.com/wiki/Hayase_Yuuka">wiki</a>.</div></div>
+            <div data-container-id="rhs-col">Blue Archive Wiki | Fandom</div>
+            <div data-rpos="1"><a href="https://bluearchive.fandom.com/wiki/Hayase_Yuuka"><h3>Hayase Yuuka</h3></a><div data-sncf="1">Appearance.</div></div>
+            </div></div></body></html>"#
+        );
+        let (_, md) = html_to_markdown(&html, "https://www.google.com/search?q=yuuka");
+        let overview = md.split("## Google's AI Overview\n\n").nth(1).unwrap_or_else(|| panic!("{md}"));
+        assert!(overview.starts_with("**Hayase Yuuka** is a student with navy blue pigtails."), "{overview}");
+        assert!(overview.contains("**Weapon:** Dual SMGs."), "{overview}");
+        assert!(overview.ends_with("Details on the [wiki](https://bluearchive.fandom.com/wiki/Hayase_Yuuka)."), "{overview}");
+        for gone in ["base64", "TikTok", "Highlight", "You said", "AI Mode", "View related", "rhs", "Blue Archive Wiki |"] {
+            assert!(!overview.contains(gone), "{gone}: {overview}");
+        }
+        // Without that column: what Readability kept, without Google's headings,
+        // its images made alt text before the cut (cut first, base64 filled it).
+        let page = url("https://www.google.com/search?q=yuuka");
+        let article = format!(
+            "## AI Mode conversation\n\nYou said: yuuka\n\n**AI Overview**\n\n### AI Mode reply for yuuka\n\n![Yuuka \\| TikTok]({thumb})\n\n**Yuuka** has \\[Highlight start\\] navy blue pigtails \\[Highlight end\\] ."
+        );
+        let old = ai_overview(&Document::from("<p>results</p>"), &article, &page).unwrap();
+        assert_eq!(old, "(image: Yuuka \\| TikTok)\n\n**Yuuka** has  navy blue pigtails  .");
+        assert!(ai_overview(&Document::from("<p>results</p>"), "no overview here", &page).is_none());
+        // A long one is cut at the end of a line.
+        let long = format!("AI Overview\n\n{}", "[A source](https://example.com/a) says so.\n".repeat(200));
+        let cut = ai_overview(&Document::from("<p>results</p>"), &long, &page).unwrap();
+        assert!(cut.chars().count() <= OVERVIEW_CHARS + 4 && cut.ends_with("says so.\n[…]"), "{cut}");
     }
 
     #[test]
