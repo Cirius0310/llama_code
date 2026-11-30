@@ -1101,6 +1101,92 @@ pub fn unload_model(app: AppState, core: Arc<Core>) {
     });
 }
 
+/// Auto-tune llama-server for the selected model (Settings → Model): takes the GPU,
+/// probes several settings (`llama::tune`) and saves the best in the model's
+/// settings. Not while a run is active; runs started meanwhile are refused.
+pub fn tune_start(app: AppState, core: Arc<Core>) {
+    let mut tune = app.tune;
+    if app.busy() || tune.peek().running() {
+        return;
+    }
+    let cfg = app.config.peek().clone();
+    let fail = |msg: String| {
+        let mut tune = tune;
+        tune.set(super::state::TuneState { error: Some(msg), ..Default::default() });
+    };
+    if crate::llama::server::external_url().is_some() {
+        return fail("The app uses another llama-server (LLAMA_CODE_SERVER_URL). Auto-tune needs to start its own.".into());
+    }
+    let Some(binary) = build::server_binary() else {
+        return fail("llama.cpp isn't built yet.".into());
+    };
+    let Some(spec) = ServerSpec::from_config(binary, &cfg) else {
+        return fail("No model selected.".into());
+    };
+    let key = crate::config::model_key(&spec.model);
+    let cancel = CancellationToken::new();
+    *core.tune_cancel.lock().unwrap() = Some(cancel.clone());
+    tune.set(super::state::TuneState { model: Some(key.clone()), ..Default::default() });
+    let mut server = app.server;
+    server.set(ServerStatus::Starting("Auto-tuning".into()));
+    let mut config = app.config;
+    spawn_forever(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let c2 = core.clone();
+        let cancel2 = cancel.clone();
+        let task = tokio::spawn(async move {
+            let logs: crate::llama::server::Logs = Default::default();
+            let _gpu = c2.server.lock_gpu(logs.clone()).await;
+            let say = move |s: String| {
+                let _ = tx.send(s);
+            };
+            crate::llama::tune::tune(&spec, logs, &cancel2, &say).await
+        });
+        while let Some(line) = rx.recv().await {
+            if !line.starts_with("  ") {
+                server.set(ServerStatus::Starting(format!("Auto-tuning: {line}")));
+            }
+            tune.write().log.push(line);
+        }
+        let res = task.await;
+        *core.tune_cancel.lock().unwrap() = None;
+        let mut w = tune.write();
+        w.model = None;
+        match res {
+            Ok(Ok(t)) => {
+                w.log.push(crate::llama::tune::summary(&t));
+                config.write().set_tuning(&key, Some(t));
+                app.save_config();
+                // The field is uncontrolled: show the automatic size if it's open.
+                super::widgets::set_input_value("ctx-size", "0");
+            }
+            Ok(Err(_)) if cancel.is_cancelled() => w.log.push("Stopped.".into()),
+            Ok(Err(e)) => w.error = Some(format!("Auto-tune failed: {e:#}")),
+            Err(e) => w.error = Some(format!("Auto-tune failed: {e}")),
+        }
+        server.set(ServerStatus::Stopped);
+    });
+}
+
+/// Stop the auto-tuning in progress (its llama-server goes with it).
+pub fn tune_stop(core: &Core) {
+    if let Some(c) = core.tune_cancel.lock().unwrap().as_ref() {
+        c.cancel();
+    }
+}
+
+/// Forget the selected model's tuning: every weight back on the GPU.
+pub fn tune_clear(app: AppState) {
+    let mut config = app.config;
+    let key = config.peek().model_path.as_deref().map(crate::config::model_key);
+    if let Some(key) = key {
+        config.write().set_tuning(&key, None);
+        app.save_config();
+    }
+    let mut tune = app.tune;
+    tune.set(Default::default());
+}
+
 /// Look up ComfyUI's latest commit (Settings → Images).
 pub fn comfy_check(app: AppState) {
     let mut comfy = app.comfy;
@@ -1460,6 +1546,9 @@ async fn start_server(
     cancel: &CancellationToken,
 ) -> Result<crate::llama::server::ServerInfo, String> {
     let mut server = live.app.server;
+    if live.app.tune.peek().running() {
+        return Err("Auto-tune is measuring the model. Wait for it to finish, or stop it in Settings → Model.".into());
+    }
     let Some(binary) = build::server_binary() else {
         return Err("llama.cpp isn't built yet. Use “Build now” in the banner or Settings.".into());
     };

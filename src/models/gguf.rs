@@ -1,7 +1,7 @@
 //! Minimal GGUF metadata reader (header key/values only; tensor data is never read).
 
 use std::collections::HashMap;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -125,10 +125,25 @@ fn read_value(r: &mut impl Read, ty: u32) -> Result<MetaValue> {
     })
 }
 
-/// Metadata key/values and the tensor names that follow them in the header (a few
+/// A tensor record of the header: its name and where its data starts, relative to
+/// the data section.
+struct TensorRecord {
+    name: String,
+    offset: u64,
+}
+
+/// What [`read_header`] reads.
+struct Header {
+    meta: HashMap<String, MetaValue>,
+    tensors: Vec<TensorRecord>,
+    /// File offset of the data section, if the whole tensor list was read.
+    data_start: Option<u64>,
+}
+
+/// Metadata key/values and the tensor records that follow them in the header (a few
 /// hundred short records, cheap to read). A header that ends inside the tensor list
-/// yields the names read so far.
-fn read_header(path: &Path) -> Result<(HashMap<String, MetaValue>, Vec<String>)> {
+/// yields the records read so far.
+fn read_header(path: &Path) -> Result<Header> {
     let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
@@ -141,40 +156,53 @@ fn read_header(path: &Path) -> Result<(HashMap<String, MetaValue>, Vec<String>)>
     }
     let n_tensors = read_u64(&mut r)?;
     let n_kv = read_u64(&mut r)?;
-    let mut out = HashMap::new();
+    let mut meta = HashMap::new();
     for _ in 0..n_kv {
         let key = read_string(&mut r, true)?;
         let ty = read_u32(&mut r)?;
-        out.insert(key, read_value(&mut r, ty)?);
+        meta.insert(key, read_value(&mut r, ty)?);
     }
-    let mut names = Vec::new();
-    let mut read_info = || -> Result<String> {
-        let name = read_string(&mut r, true)?;
-        let n_dims = read_u32(&mut r)?;
+    let mut tensors = Vec::new();
+    let mut complete = true;
+    let read_info = |r: &mut BufReader<std::fs::File>| -> Result<TensorRecord> {
+        let name = read_string(r, true)?;
+        let n_dims = read_u32(r)?;
         if n_dims > 8 {
             bail!("implausible tensor rank {n_dims}");
         }
         for _ in 0..n_dims {
-            read_u64(&mut r)?;
+            read_u64(r)?;
         }
-        read_u32(&mut r)?; // type
-        read_u64(&mut r)?; // offset
-        Ok(name)
+        read_u32(r)?; // type
+        let offset = read_u64(r)?;
+        Ok(TensorRecord { name, offset })
     };
     for _ in 0..n_tensors.min(1 << 20) {
-        match read_info() {
-            Ok(n) => names.push(n),
-            Err(_) => break,
+        match read_info(&mut r) {
+            Ok(t) => tensors.push(t),
+            Err(_) => {
+                complete = false;
+                break;
+            }
         }
     }
-    Ok((out, names))
+    // Where the header ends (BufReader accounts for what it has buffered).
+    let pos = r.stream_position()?;
+    let align = meta
+        .get("general.alignment")
+        .and_then(|v| v.as_f64())
+        .map(|a| a as u64)
+        .filter(|a| *a > 0)
+        .unwrap_or(32);
+    let data_start = (complete && tensors.len() as u64 == n_tensors).then(|| pos.div_ceil(align) * align);
+    Ok(Header { meta, tensors, data_start })
 }
 
 /// Whether the model carries a multi-token prediction (MTP / NextN) head that
 /// llama-server can draft with (`--spec-type draft-mtp`). Same test as llama.cpp's:
 /// the last block has the NextN projection. Quantizers often strip these tensors
 /// but keep `nextn_predict_layers` in the metadata, so the key alone isn't enough.
-fn has_mtp_head(meta: &HashMap<String, MetaValue>, arch: Option<&str>, tensors: &[String]) -> bool {
+fn has_mtp_head(meta: &HashMap<String, MetaValue>, arch: Option<&str>, tensors: &[TensorRecord]) -> bool {
     let Some(blocks) = arch
         .and_then(|a| meta.get(&format!("{a}.block_count")))
         .and_then(|v| v.as_f64())
@@ -182,7 +210,7 @@ fn has_mtp_head(meta: &HashMap<String, MetaValue>, arch: Option<&str>, tensors: 
         return false;
     };
     let want = format!("blk.{}.nextn.eh_proj.weight", (blocks as u64).saturating_sub(1));
-    tensors.contains(&want)
+    tensors.iter().any(|t| t.name == want)
 }
 
 /// What the app needs to know about a model file.
@@ -226,7 +254,7 @@ fn model_shape(meta: &HashMap<String, MetaValue>, arch: Option<&str>) -> Option<
 }
 
 pub fn model_info(path: &Path) -> Result<ModelInfo> {
-    let (meta, tensors) = read_header(path)?;
+    let Header { meta, tensors, .. } = read_header(path)?;
     let arch = meta
         .get("general.architecture")
         .and_then(|v| v.as_str())
@@ -262,6 +290,59 @@ pub fn model_info(path: &Path) -> Result<ModelInfo> {
         effort_levels,
         default_effort,
         sampling,
+    })
+}
+
+/// A weight tensor and its size in the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tensor {
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// How a model's weights are laid out, for deciding which of them can live in
+/// system RAM (`llama::tune`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Layout {
+    /// Blocks in the file, multi-token prediction ones included.
+    pub block_count: u64,
+    /// Trailing blocks that are multi-token prediction heads (`nextn_predict_layers`).
+    pub nextn_layers: u64,
+    /// Experts per MoE layer (0 = dense).
+    pub experts: u64,
+    /// The context the model was trained for.
+    pub context_length: Option<u64>,
+    pub tensors: Vec<Tensor>,
+}
+
+/// Tensor sizes of a model file. Each size is the distance to the next tensor's
+/// data (alignment padding included), the last one's to the end of the file.
+pub fn layout(path: &Path) -> Result<Layout> {
+    let Header { meta, tensors, data_start } = read_header(path)?;
+    let Some(data_start) = data_start else {
+        bail!("{}: the tensor list is incomplete", path.display());
+    };
+    let file_len = std::fs::metadata(path)?.len();
+    let data_len = file_len.saturating_sub(data_start);
+    let arch = meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+    let num = |k: &str| meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f64()).map(|v| v as u64);
+    let mut order: Vec<usize> = (0..tensors.len()).collect();
+    order.sort_by_key(|&i| tensors[i].offset);
+    let mut bytes = vec![0u64; tensors.len()];
+    for (j, &i) in order.iter().enumerate() {
+        let end = order.get(j + 1).map_or(data_len, |&n| tensors[n].offset);
+        bytes[i] = end.saturating_sub(tensors[i].offset);
+    }
+    Ok(Layout {
+        block_count: num("block_count").unwrap_or(0),
+        nextn_layers: num("nextn_predict_layers").unwrap_or(0),
+        experts: num("expert_count").unwrap_or(0),
+        context_length: num("context_length"),
+        tensors: tensors
+            .into_iter()
+            .zip(bytes)
+            .map(|(t, bytes)| Tensor { name: t.name, bytes })
+            .collect(),
     })
 }
 
@@ -384,6 +465,48 @@ pub fn test_header(arch: &str, layers: u32, embedding: u32) -> Vec<u8> {
     key(&mut b, &format!("{arch}.embedding_length"), 4);
     b.extend(embedding.to_le_bytes());
     b
+}
+
+/// Write a GGUF file with `arch` metadata (`block_count`, `nextn_predict_layers`,
+/// `expert_count`, `context_length` when not 0) and tensors of the given sizes in
+/// this order; the data is sparse (zeros).
+#[cfg(test)]
+pub fn write_test_model(path: &Path, arch: &str, blocks: u32, nextn: u32, experts: u32, ctx: u32, tensors: &[(&str, u64)]) {
+    let mut kvs: Vec<(String, u32)> = vec![(format!("{arch}.block_count"), blocks)];
+    for (k, v) in [("nextn_predict_layers", nextn), ("expert_count", experts), ("context_length", ctx)] {
+        if v > 0 {
+            kvs.push((format!("{arch}.{k}"), v));
+        }
+    }
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend((tensors.len() as u64).to_le_bytes());
+    b.extend((1 + kvs.len() as u64).to_le_bytes());
+    let s = |b: &mut Vec<u8>, t: &str| {
+        b.extend((t.len() as u64).to_le_bytes());
+        b.extend(t.as_bytes());
+    };
+    s(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    s(&mut b, arch);
+    for (k, v) in &kvs {
+        s(&mut b, k);
+        b.extend(4u32.to_le_bytes());
+        b.extend(v.to_le_bytes());
+    }
+    let mut offset = 0u64;
+    for (name, bytes) in tensors {
+        s(&mut b, name);
+        b.extend(1u32.to_le_bytes());
+        b.extend(bytes.to_le_bytes());
+        b.extend(24u32.to_le_bytes()); // i8: one byte per element
+        b.extend(offset.to_le_bytes());
+        offset += bytes.div_ceil(32) * 32;
+    }
+    let data_start = (b.len() as u64).div_ceil(32) * 32;
+    std::fs::write(path, &b).unwrap();
+    std::fs::File::options().write(true).open(path).unwrap().set_len(data_start + offset).unwrap();
 }
 
 #[cfg(test)]
@@ -541,5 +664,24 @@ mod tests {
         let info = model_info(&p).unwrap();
         assert_eq!(info.architecture.as_deref(), Some("qwen35"));
         assert!(!info.mtp);
+    }
+
+    #[test]
+    fn layout_gives_tensor_sizes_from_their_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.gguf");
+        let tensors = [("token_embd.weight", 1000), ("blk.0.ffn_up.weight", 4096), ("blk.0.ffn_down.weight", 64), ("output.weight", 33)];
+        write_test_model(&p, "llama", 1, 0, 0, 131072, &tensors);
+        let l = layout(&p).unwrap();
+        assert_eq!((l.block_count, l.nextn_layers, l.experts, l.context_length), (1, 0, 0, Some(131072)));
+        let sizes: Vec<_> = l.tensors.iter().map(|t| (t.name.as_str(), t.bytes)).collect();
+        // Padded to the 32-byte alignment, except the last one (to the end of the file).
+        assert_eq!(sizes, [("token_embd.weight", 1024), ("blk.0.ffn_up.weight", 4096), ("blk.0.ffn_down.weight", 64), ("output.weight", 64)]);
+        // model_info still reads the same file.
+        assert_eq!(model_info(&p).unwrap().context_length, Some(131072));
+        // A file cut off inside the tensor list has no layout.
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::write(&p, &bytes[..bytes.len().min(150)]).unwrap();
+        assert!(layout(&p).is_err());
     }
 }

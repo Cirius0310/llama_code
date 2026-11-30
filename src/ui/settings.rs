@@ -219,6 +219,18 @@ fn ModelSection(q: String) -> Element {
         Some(p) => format!("Loads {} so the model can read images.", p.file_name().unwrap().to_string_lossy()),
         None => "No vision projector (mmproj) next to this model. Add one on the Models page to enable image input.".into(),
     };
+    let tune = app.tune.read().clone();
+    let busy = app.busy();
+    let tuned = ms.tuning.clone();
+    let tuned_desc = tuned.as_ref().map(|t| {
+        let when = chrono::DateTime::parse_from_rfc3339(&t.tuned_at)
+            .map(|d| d.format("%b %-d, %H:%M").to_string())
+            .unwrap_or_else(|_| t.tuned_at.clone());
+        let build = t.llama_cpp.as_deref().map(|s| format!(" with llama.cpp {}", short(s))).unwrap_or_default();
+        let stale = if cfg.tuning_outdated() { " Server settings changed since then: tune again to measure them." } else { "" };
+        format!("{} Measured {when}{build}.{stale} Undo puts every weight back on the GPU.", crate::llama::tune::summary(t))
+    });
+    let (core_start, core_stop) = (core.clone(), core.clone());
     let restart = move |_| {
         let core = core.clone();
         spawn(async move {
@@ -276,9 +288,29 @@ fn ModelSection(q: String) -> Element {
         Row { title: "{name}", desc: "{model_desc}", q: q.clone(),
             button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Change…" }
         }
-        Row { title: "Context size", desc: "Tokens the model can see at once (-c). 0 picks the largest context that keeps the whole model in VRAM (at least {AUTO_CTX_MIN}). Empty uses the default ({ctx_default}).", q: q.clone(),
+        Row { title: "Context size", desc: "Tokens the model can see at once (-c). 0 picks the largest context that fits in VRAM next to the model's weights (at least {AUTO_CTX_MIN}); Auto-tune makes room for more. Empty uses the default ({ctx_default}).", q: q.clone(),
             input { class: "input set-input", id: "ctx-size", r#type: "number", min: "0", initial_value: "{fmt(ms.ctx_size)}", placeholder: "{ctx_default}",
                 onchange: move |e| { let v = opt(&e.value()); upd1(Box::new(move |m| m.ctx_size = v)); } }
+        }
+        Row { title: "Auto-tune", desc: "Finds the largest context this GPU can hold while generating and reading prompts at half of full speed or more, by keeping some layers' weights in system RAM. Takes a few minutes; llama-server restarts several times.", q: q.clone(),
+            if tune.running() {
+                button { class: "btn", id: "tune-stop", onclick: move |_| actions::tune_stop(&core_stop), "Stop" }
+            } else {
+                button { class: "btn", id: "tune-start", disabled: busy,
+                    title: if busy { "Available when no run is active" } else { "" },
+                    onclick: move |_| actions::tune_start(app, core_start.clone()),
+                    if tuned.is_some() { "Tune again" } else { "Tune" }
+                }
+            }
+        }
+        if q.is_empty() && !tune.log.is_empty() {
+            div { class: "log tune-log", id: "tune-log", pre { "{tune.log.join(\"\\n\")}" } }
+        }
+        if let Some(e) = &tune.error { div { class: "error-text", id: "tune-error", "{e}" } }
+        if let Some(desc) = tuned_desc {
+            Row { title: "Tuned", desc: "{desc}", q: q.clone(),
+                button { class: "btn", id: "tune-clear", disabled: tune.running(), onclick: move |_| actions::tune_clear(app), "Undo" }
+            }
         }
         Row { title: "KV cache type", desc: "-ctk / -ctv. q8_0 halves the cache's VRAM at a small cost in precision, leaving room for more context or layers on the GPU.", q: q.clone(),
             div { class: "segmented", id: "kv-cache",

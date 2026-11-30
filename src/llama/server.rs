@@ -46,6 +46,10 @@ pub struct ServerSpec {
     pub mtp: bool,
     /// KV cache type (`-ctk`/`-ctv`), `None` = llama.cpp's default (f16).
     pub kv_cache: Option<String>,
+    /// Tensors to keep in system RAM (`-ot` value), from auto-tuning.
+    pub cpu_tensors: Option<String>,
+    /// VRAM `--fit` leaves free (`-fitt`, MiB), from auto-tuning.
+    pub fit_target_mib: Option<u32>,
 }
 
 /// Whether an argument list sets `flag` (also as `flag=value`).
@@ -88,6 +92,16 @@ pub fn tuning_args(spec: &ServerSpec, extra: &[String]) -> Vec<String> {
         if !has_flag(extra, &["-ctv", "--cache-type-v"]) {
             push("-ctv", kv.to_string());
         }
+    }
+    // Auto-tuning's choices. More -ot flags add up, so the user's own still apply;
+    // their -fitt wins.
+    if let Some(ot) = &spec.cpu_tensors {
+        push("-ot", ot.clone());
+    }
+    if let Some(mib) = spec.fit_target_mib
+        && !has_flag(extra, &["-fitt", "--fit-target"])
+    {
+        push("-fitt", mib.to_string());
     }
     if spec.mtp && !has_flag(extra, &["--spec-type"]) {
         push("--spec-type", "draft-mtp".into());
@@ -139,6 +153,8 @@ impl ServerSpec {
             mmproj_on_cpu: ms.mmproj_on_cpu,
             mtp: ms.mtp && info.is_some_and(|i| i.mtp),
             kv_cache: ms.kv_cache.clone(),
+            cpu_tensors: ms.tuning.as_ref().and_then(|t| t.cpu_tensors.clone()),
+            fit_target_mib: ms.tuning.as_ref().and_then(|t| t.fit_target_mib),
             model,
         })
     }
@@ -640,6 +656,25 @@ impl ServerHandle {
         self.ensure(&spec, cancel, status).await.map(Some)
     }
 
+    /// Take the GPU for llama-servers of someone else's (auto-tuning): stop the
+    /// app's server, forget a paused one, and hold the lock [`ensure`](Self::ensure)
+    /// takes, so nothing starts one until the guard is dropped. `logs` replaces the
+    /// output Settings → llama.cpp shows meanwhile.
+    pub async fn lock_gpu(&self, logs: Logs) -> tokio::sync::MutexGuard<'_, Option<Server>> {
+        if let Some(c) = self.loading.lock().unwrap().take() {
+            c.cancel();
+        }
+        let mut guard = self.inner.lock().await;
+        if let Some(s) = guard.take() {
+            s.stop().await;
+        }
+        if let Some(s) = self.suspended.lock().unwrap().take() {
+            remove_slot(s.slot.as_deref());
+        }
+        *self.logs.lock().unwrap() = Some(logs);
+        guard
+    }
+
     /// Stop the server, cancelling a load in progress.
     pub async fn stop(&self) {
         if let Some(c) = self.loading.lock().unwrap().take() {
@@ -740,6 +775,8 @@ mod tests {
             image_max_tokens: None,
             mtp: false,
             kv_cache: None,
+            cpu_tensors: None,
+            fit_target_mib: None,
         }
     }
 
@@ -891,6 +928,17 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         spec.kv_cache = Some("f16".into());
         spec.mtp = false;
         assert_eq!(args(&spec, ""), "-c 32768 -np 1");
+        // Auto-tuning's tensors in RAM go with the user's own -ot; their -fitt wins.
+        spec.cpu_tensors = Some(r"blk\.(3|7)\.ffn_(up|gate|gate_up|down)\.=CPU".into());
+        spec.fit_target_mib = Some(704);
+        assert_eq!(
+            args(&spec, ""),
+            r"-c 32768 -np 1 -ot blk\.(3|7)\.ffn_(up|gate|gate_up|down)\.=CPU -fitt 704"
+        );
+        assert_eq!(
+            args(&spec, "-fitt 900 -ot x=CPU"),
+            r"-c 32768 -np 1 -ot blk\.(3|7)\.ffn_(up|gate|gate_up|down)\.=CPU"
+        );
     }
 
     #[test]

@@ -88,7 +88,24 @@ with an NVIDIA GPU.
   `ServerHandle::suspend` saves slot 0 and stops the server to free the GPU, and the next
   `ensure`/`resume` for the same spec starts it on the same port (the run keeps its URL) and
   restores the slot), `client.rs`
-  (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`).
+  (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`),
+  `tune.rs` (auto-tuning, Settings → Model → Auto-tune and `llama_code tune [--save]`: the most
+  context that keeps generation and prompt reading at `SPEED_FLOOR` (half) of full speed. Any model:
+  units are the FFN tensors of each layer (MoE: expert tensors) from `gguf::layout` (tensor sizes
+  from header offsets), largest layers first, MTP layers left out; `-ot <pattern>=CPU` moves the
+  first k and `--fit` (automatic context, forced in probes) picks the context. Each probe starts
+  llama-server, measures prompt speed and generation on code, prose and JSON, and stops it.
+  Generation is compared by time per decoding step, not tokens/s: greedy runs part ways once the
+  arithmetic changes, so draft acceptance differs by chance, while weights in RAM only change the
+  step time, linearly in their bytes (Qwen3.8 27B: +0.036 ms/MiB on 30 ms). After full speed and a
+  2-layer probe `predict` names k, and the walk confirms the edge (4–5 probes, ~2–3 min).
+  llama.cpp's own placement (whole layers) cost 74% for 5 layers and MTP off 55%: neither is used;
+  the KV type (precision) is the user's. It manages `-fitt` only without one in the extra args
+  and without the projector on the GPU (llama-server adds its worst case to the target). The result
+  is `ModelSettings::tuning` (`Config::set_tuning`: forces ctx 0, stores `tuning_fingerprint`;
+  `tuning_outdated` flags it in Settings), applied by `tuning_args`; the GPU is held with
+  `ServerHandle::lock_gpu`, runs are refused meanwhile (`start_server`), `AppState::tune` holds the
+  progress; `--probe <k>` measures given unit counts with per-step details).
 - Image generation (optional, Settings → Images, `Config::images`): the GenerateImage tool
   (`tools/image.rs`) is offered only while it is on (`definitions(images)`, `AgentRun::images`)
   and runs in the agent loop (`agent::execute`): it takes `comfy::LOCK`, pauses llama-server
@@ -175,7 +192,7 @@ with an NVIDIA GPU.
   (`Config::allowed`, `permissions::kept_per_project`; Settings → Permissions removes them);
   "Allow all edits" stays in the session (`Session::always_allow`).
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
-  `src/cli.rs` (`llama_code run|serve|build|download|install|...`; `serve` runs llama-server
+  `src/cli.rs` (`llama_code run|serve|build|download|install|tune|...`; `serve` runs llama-server
   with the app's arguments, `server::command`).
 
 ## Commands
@@ -243,7 +260,12 @@ reinstall the release build so the KDE menu launcher runs the new version.
   (size given, default 2 MP, two in a row, Stop then continue), only with
   `LLAMA_CODE_TEST_COMFY=1` (after `llama_code comfy install`); run them with
   `--test-threads=1 --nocapture` and look at the PNGs they print.
-- Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
+- Auto-tune tests: `fake_tune_server` (Python; context and speeds follow how many layers its
+  `-ot` names, slow while `$FAKE_TUNE_SLOW` exists) with the real model's layout;
+  `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with
+  `LLAMA_CODE_TEST_TUNE=1`.
+- Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_TUNE_TRACE=1`
+  (per-step details of each tuning probe), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),
   `LLAMA_CODE_SERVER_URL` (use a running llama-server, e.g. from `llama_code serve --port N`,
   instead of starting one); data/config/sessions dirs can be overridden with

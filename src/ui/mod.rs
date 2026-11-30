@@ -92,6 +92,7 @@ fn App() -> Element {
             term_ctx: Default::default(),
             vram_mib: Default::default(),
             prompts: Default::default(),
+            tune_cancel: Default::default(),
         })
     });
     let mut app = use_context_provider(|| {
@@ -149,6 +150,7 @@ fn App() -> Element {
                 installed: crate::comfy::installed_sha(),
                 ..Default::default()
             }),
+            tune: Signal::new(Default::default()),
             view: Signal::new(View::Chat),
             downloads: Signal::new(Vec::new()),
             models_rev: Signal::new(0),

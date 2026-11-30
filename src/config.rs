@@ -191,6 +191,41 @@ pub struct ModelSettings {
     /// model, set up before this one was first used ([`ModelSettings::with_server_settings_of`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings_from: Option<String>,
+    /// What auto-tuning chose for this model file (Settings → Model → Auto-tune).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<Tuning>,
+}
+
+/// The result of auto-tuning (`llama::tune`): which weights stay in system RAM so
+/// the context can grow while generation and prompt reading keep at least half of
+/// the speed they have with every weight on the GPU, and what was measured.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Tuning {
+    /// `-ot` value that keeps those tensors in RAM (`None`: all fit on the GPU).
+    pub cpu_tensors: Option<String>,
+    /// The layers whose FFN or expert weights those are.
+    pub cpu_layers: Vec<u32>,
+    pub cpu_mib: u64,
+    /// `-fitt` (MiB of VRAM left free), measured when the extra arguments set none.
+    pub fit_target_mib: Option<u32>,
+    /// Context and speeds (tokens/s) with the tuning, as measured.
+    pub n_ctx: u64,
+    pub gen_tps: f64,
+    pub prompt_tps: f64,
+    /// The same with every weight on the GPU.
+    pub full_n_ctx: u64,
+    pub full_gen_tps: f64,
+    pub full_prompt_tps: f64,
+    /// Generation speed as a share of full speed, per kind of text measured.
+    pub gen_shares: Vec<f64>,
+    /// The trained context was reached.
+    pub max_ctx: bool,
+    /// When (RFC 3339) and with which llama.cpp build it was measured.
+    pub tuned_at: String,
+    pub llama_cpp: Option<String>,
+    /// The server settings it was measured with ([`Config::tuning_fingerprint`]).
+    pub settings: String,
 }
 
 impl ModelSettings {
@@ -239,6 +274,7 @@ impl Default for ModelSettings {
             mtp: true,
             kv_cache: None,
             settings_from: None,
+            tuning: None,
         }
     }
 }
@@ -481,6 +517,49 @@ impl Config {
         let key = model_key(self.model_path.as_deref()?);
         let fresh = self.new_model_settings();
         Some(self.models.entry(key).or_insert(fresh))
+    }
+
+    /// Store (or with `None`, drop) the auto-tuning result of the model `key`. A
+    /// tuning means an automatic context size: what it measured is the context
+    /// llama.cpp picks with it.
+    pub fn set_tuning(&mut self, key: &str, mut tuning: Option<Tuning>) {
+        let selected = self.model_path.as_deref().map(model_key).is_some_and(|k| k == key);
+        if let Some(t) = tuning.as_mut().filter(|_| selected) {
+            t.settings = self.tuning_fingerprint();
+        }
+        let ms = if selected {
+            self.model_settings_mut().expect("a selected model")
+        } else {
+            self.models.entry(key.to_string()).or_default()
+        };
+        if let Some(t) = &tuning {
+            ms.ctx_size = Some(0);
+            let n = t.n_ctx;
+            ms.tuning = tuning;
+            self.last_auto_ctx.insert(key.to_string(), n);
+        } else {
+            ms.tuning = None;
+        }
+    }
+
+    /// The selected model's settings that change what a tuning measured: VRAM per
+    /// token, weights, buffers. A tuning made with others is out of date.
+    pub fn tuning_fingerprint(&self) -> String {
+        let ms = self.model_settings();
+        format!(
+            "kv={} mtp={} vision={} mmproj_on_cpu={} ngl={} extra={}",
+            ms.kv_cache.as_deref().unwrap_or("f16"),
+            ms.mtp,
+            ms.vision,
+            ms.mmproj_on_cpu,
+            self.effective_gpu_layers(),
+            self.effective_extra_args().split_whitespace().collect::<Vec<_>>().join(" ")
+        )
+    }
+
+    /// The selected model's tuning was made with other server settings.
+    pub fn tuning_outdated(&self) -> bool {
+        self.model_settings().tuning.is_some_and(|t| t.settings != self.tuning_fingerprint())
     }
 
     pub fn effective_ctx(&self) -> u32 {
@@ -769,5 +848,61 @@ mod tests {
         }
         // The settings file of a model without the note doesn't mention it.
         assert!(!toml::to_string(&c.models[&model_key(&tuned.path)]).unwrap().contains("settings_from"));
+    }
+
+    #[test]
+    fn tuning_is_kept_per_model_and_reaches_the_server() {
+        let mut c = Config {
+            model_path: Some(PathBuf::from("/m/Qwen3.8-27B-IQ3_S.gguf")),
+            ..Default::default()
+        };
+        c.model_settings_mut().unwrap().ctx_size = Some(32_768);
+        let t = Tuning {
+            cpu_tensors: Some(r"blk\.(3|7)\.ffn_(up|gate|gate_up|down)\.=CPU".into()),
+            cpu_layers: vec![3, 7],
+            cpu_mib: 270,
+            fit_target_mib: Some(704),
+            n_ctx: 61_184,
+            gen_tps: 80.1,
+            full_n_ctx: 54_528,
+            full_gen_tps: 108.4,
+            ..Default::default()
+        };
+        c.set_tuning("Qwen3.8-27B-IQ3_S", Some(t.clone()));
+        // A tuning means an automatic context; the app shows what it measured until
+        // the server says otherwise.
+        assert_eq!(c.effective_ctx(), 0);
+        assert_eq!(c.ctx_guess(), CtxGuess::LastAuto(61_184));
+        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        // Stored with the server settings it was made with.
+        assert_eq!(back.model_settings().tuning, Some(Tuning { settings: back.tuning_fingerprint(), ..t.clone() }));
+        assert!(back.tuning_fingerprint().starts_with("kv=f16 mtp=true"), "{}", back.tuning_fingerprint());
+        let spec = crate::llama::server::ServerSpec::from_config(PathBuf::from("/bin/llama-server"), &back).unwrap();
+        assert_eq!(spec.cpu_tensors, t.cpu_tensors);
+        assert_eq!(spec.fit_target_mib, Some(704));
+        // Measurements belong to the file: a copy of the same base model gets the
+        // server settings but no tuning.
+        let copy = ModelSettings::default().with_server_settings_of("Qwen3.8-27B-IQ3_S", &back.model_settings());
+        assert_eq!((copy.ctx_size, copy.tuning), (Some(0), None));
+        // Changing a server setting it was measured with makes it out of date.
+        assert!(!back.tuning_outdated());
+        let mut changed = back.clone();
+        changed.model_settings_mut().unwrap().kv_cache = Some("q4_0".into());
+        assert!(changed.tuning_outdated());
+        let mut changed = back.clone();
+        changed.model_settings_mut().unwrap().extra_args = Some("-ub 128".into());
+        assert!(changed.tuning_outdated());
+        changed.model_settings_mut().unwrap().sampling.temperature = Some(0.3);
+        changed.model_settings_mut().unwrap().extra_args = None;
+        assert!(!changed.tuning_outdated(), "sampling doesn't matter");
+        // Undo.
+        c.set_tuning("Qwen3.8-27B-IQ3_S", None);
+        assert_eq!(c.model_settings().tuning, None);
+        let spec = crate::llama::server::ServerSpec::from_config(PathBuf::from("/bin/llama-server"), &c).unwrap();
+        assert_eq!((spec.cpu_tensors, spec.fit_target_mib), (None, None));
+        // Another model's tuning can be stored while it isn't selected.
+        c.set_tuning("Other", Some(t));
+        assert!(c.models["Other"].tuning.is_some());
+        assert!(!toml::to_string(&c.model_settings()).unwrap().contains("tuning"));
     }
 }

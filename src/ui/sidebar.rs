@@ -49,7 +49,9 @@ pub fn Sidebar() -> Element {
     let (pinned, groups) = group_sessions(&app.sessions.read(), &query.read());
     let server = app.server.read().clone();
     let installed = app.build.read().installed.clone();
+    let tuning = app.tune.read().running();
     let (dot, server_label) = match &server {
+        _ if tuning => ("dot-busy", "Auto-tuning…".to_string()),
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
         ServerStatus::Starting(_) => ("dot-busy", "Starting llama-server…".to_string()),
         ServerStatus::Ready { model, .. } => ("dot-ok", model.clone()),
