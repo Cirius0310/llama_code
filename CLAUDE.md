@@ -98,7 +98,9 @@ with an NVIDIA GPU.
   Generation is compared by time per decoding step, not tokens/s: greedy runs part ways once the
   arithmetic changes, so draft acceptance differs by chance, while weights in RAM only change the
   step time, linearly in their bytes (Qwen3.8 27B: +0.036 ms/MiB on 30 ms). After full speed and a
-  2-layer probe `predict` names k, and the walk confirms the edge (4–5 probes, ~2–3 min).
+  2-layer probe (doubled while the model doesn't start) `predict` names k; the search tries it, its
+  neighbour, then bisects to the edge: the most units that keep the floor, or the fewest that reach
+  the trained context (Qwen3.8 27B: 4–5 probes, ~2–3 min; a 35 GB MoE takes minutes per probe).
   llama.cpp's own placement (whole layers) cost 74% for 5 layers and MTP off 55%: neither is used;
   the KV type (precision) is the user's. It manages `-fitt` only without one in the extra args
   and without the projector on the GPU (llama-server adds its worst case to the target). The result

@@ -419,26 +419,52 @@ where
             Trial::NoFit(why) => bail!("llama-server didn't start even with {n} layers' weights in RAM: {why}"),
         }
     };
-    let mut k = predict(units, &reference, &p1, n_ctx_train).clamp(1, n);
+    let k = predict(units, &reference, &p1, n_ctx_train).clamp(1, n);
     say(format!("Predicted: {} in RAM.", units.describe(k)));
 
-    // Walk from the prediction until the edge is between two measured neighbours.
-    while order.len() < MAX_PROBES {
-        let t = match tried.get(&k) {
-            Some(t) => t.clone(),
-            None => run(k, &mut tried, &mut order).await?,
-        };
-        let next = match &t {
-            Trial::Measured(p) if keeps_floor(&reference, p) => {
-                if at_max(p, n_ctx_train) { k.checked_sub(1).filter(|&j| j >= 1) } else { Some(k + 1) }
+    // Find the edge: with `lower(k)` (too slow, or the trained context reached
+    // already, so fewer units would do), the first k where it holds. Below the
+    // edge lie configurations with room to grow (and those that didn't fit), above
+    // it ones that cost too much or more than needed. Tried first: the prediction,
+    // then its neighbour on the far side (usually the edge). After that, while the
+    // edge is where speed runs out, each probe predicts it again from the latest one
+    // (closer to the edge, so more exact: the time per step is linear in the
+    // bytes); otherwise, or when that falls outside what is left, the middle is
+    // tried (a context that tops out at the trained one says little about where).
+    let lower = |t: &Trial| match t {
+        Trial::Measured(p) => !keeps_floor(&reference, p) || at_max(p, n_ctx_train),
+        Trial::NoFit(_) => false,
+    };
+    let (mut lo, mut hi) = (0, n + 1);
+    for (j, t) in &tried {
+        if lower(t) { hi = hi.min(*j) } else { lo = lo.max(*j) }
+    }
+    let first = k;
+    let mut latest: Option<Probe> = None;
+    let mut probed_first = false;
+    while hi - lo > 1 && order.len() < MAX_PROBES {
+        let inside = |j: usize| j > lo && j < hi && !tried.contains_key(&j);
+        let speed_edge = matches!(tried.get(&hi), Some(Trial::Measured(p)) if !keeps_floor(&reference, p));
+        let again = latest.as_ref().filter(|_| speed_edge).map(|p| predict(units, &reference, p, None));
+        let next = if latest.is_none() && inside(first) {
+            probed_first = true;
+            first
+        } else if probed_first && latest.as_ref().is_some_and(|p| p.units == first) {
+            // The neighbour on the far side of the prediction.
+            let j = if lower(&tried[&first]) { first - 1 } else { first + 1 };
+            if inside(j) { j } else { (lo + hi) / 2 }
+        } else {
+            match again {
+                Some(j) if inside(j) => j,
+                _ => (lo + hi) / 2,
             }
-            Trial::Measured(_) => k.checked_sub(1).filter(|&j| j >= 1),
-            Trial::NoFit(_) => Some(k + 1),
         };
-        match next {
-            Some(j) if j <= n && !tried.contains_key(&j) => k = j,
-            _ => break,
-        }
+        let t = run(next, &mut tried, &mut order).await?;
+        if lower(&t) { hi = next } else { lo = next }
+        latest = match t {
+            Trial::Measured(p) => Some(p),
+            Trial::NoFit(_) => Some(Probe { units: next, n_ctx: 0, gen_tps: 0.0, prompt_tps: 0.0, gen_kinds: Vec::new(), accept: None, free_mib: None }),
+        };
     }
 
     let measured: Vec<&Probe> = order
@@ -630,7 +656,8 @@ struct Measured {
 
 /// Generation speed on each of the [`SAMPLES`] (greedy, so every probe makes the
 /// same tokens unless the arithmetic differs), prompt speed (the better of two
-/// reads, as the first can include warm-up), and the draft acceptance.
+/// reads, as the first can include warm-up; one if it took over 15 s), and the
+/// draft acceptance.
 async fn measure(base: &str, n_ctx: u64) -> Result<Measured> {
     let client = reqwest::Client::new();
     let post = async |path: &str, body: Value| -> Result<Value> {
@@ -699,7 +726,12 @@ async fn measure(base: &str, n_ctx: u64) -> Result<Measured> {
         accepted += run.accepted;
     }
     let mut prompt_tps: f64 = 0.0;
-    for _ in 0..2 {
+    for i in 0..2 {
+        // A second read only when the first was quick: with weights in RAM a slow
+        // model's first read takes long enough that warm-up doesn't matter.
+        if i == 1 && prompt_tps > 0.0 && pp_n as f64 / prompt_tps > 15.0 {
+            break;
+        }
         let r = post(
             "/completion",
             json!({ "prompt": tokens[..pp_n], "n_predict": 1, "cache_prompt": false }),
@@ -970,6 +1002,17 @@ mod tests {
         let (s, tried) = run_search(&u, 262_144, costly).await;
         let ok = |k: usize| matches!(costly(k), Trial::Measured(p) if p.gen_tps >= 50.0);
         assert!(ok(s.chosen.units) && !ok(s.chosen.units + 1), "{tried:?}");
+        assert_eq!(tried, [0, 6, 8, 7], "the prediction, then its neighbour");
+        // Six times the cost past two layers: the prediction overshoots by several
+        // units, and predicting again from the latest probe finds the edge.
+        let harsh = |k: usize| {
+            let extra = u.mib(k) + 5.0 * (u.mib(k) - u.mib(6)).max(0.0);
+            Trial::Measured(probe(k, 50_000 + k as u64 * 1000, 1000.0 / (10.0 + 0.04 * extra), 2000.0))
+        };
+        let (s, tried) = run_search(&u, 262_144, harsh).await;
+        let ok = |k: usize| matches!(harsh(k), Trial::Measured(p) if p.gen_tps >= 50.0);
+        assert!(ok(s.chosen.units) && !ok(s.chosen.units + 1), "{tried:?}");
+        assert!(tried.len() <= 6, "{tried:?}");
         assert!(tried.len() <= MAX_PROBES);
 
         // Doesn't start with fewer than 8 units in RAM (a model llama.cpp spread
@@ -1092,6 +1135,26 @@ http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
         let fixed = ServerSpec { extra_args: "-c 8192".into(), ..spec };
         let e = tune(&fixed, Default::default(), &CancellationToken::new(), &|_| {}).await.unwrap_err();
         assert!(e.to_string().contains("-c"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn search_bisects_to_the_fewest_units_that_reach_the_trained_context() {
+        // 20 equal MoE layers (3 expert tensors each). It doesn't start with fewer
+        // than 30 tensors in RAM; from 40 on the trained context (262,144) fits,
+        // and speed stays above the floor throughout.
+        let tensors: Vec<Tensor> = (0..20)
+            .flat_map(|l| ["up", "gate", "down"].map(|p| t(&format!("blk.{l}.ffn_{p}_exps.weight"), 100)))
+            .collect();
+        let u = units(&Layout { block_count: 20, experts: 64, tensors, ..Default::default() });
+        let (s, tried) = run_search(&u, 262_144, |k| match k {
+            0 => Trial::Measured(probe(0, 16_384, 30.0, 250.0)),
+            1..30 => Trial::NoFit("out of memory".into()),
+            _ => Trial::Measured(probe(k, (100_000 + (k as u64 - 30) * 17_000).min(262_144), 30.0 - k as f64 * 0.2, 240.0)),
+        })
+        .await;
+        assert_eq!(s.chosen.units, 40, "{tried:?}");
+        assert_eq!(s.chosen.n_ctx, 262_144);
+        assert!(tried.len() <= MAX_PROBES, "{tried:?}");
     }
 
     #[test]
