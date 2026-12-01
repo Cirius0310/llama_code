@@ -14,7 +14,7 @@ use crate::agent::{self, AgentEvent, AgentRun, PermissionReply};
 use crate::config::Config;
 use crate::llama::build;
 use crate::llama::client::ChatMessage;
-use crate::llama::server::{ServerHandle, ServerSpec, model_alias};
+use crate::llama::server::{ServerHandle, ServerSpec};
 use crate::models::{download, hf};
 use crate::tools::{self, ToolContext};
 
@@ -51,6 +51,10 @@ pub enum Command {
         /// Reasoning effort (if the model supports it), e.g. low / high.
         #[arg(long)]
         effort: Option<String>,
+        /// Use this OpenRouter model (e.g. `qwen/qwen3-coder`) instead of a local
+        /// one. The key comes from OPENROUTER_API_KEY or the app's settings.
+        #[arg(long, conflicts_with = "model")]
+        openrouter: Option<String>,
     },
     /// Fetch and build the latest llama.cpp commit.
     Build,
@@ -147,6 +151,11 @@ pub enum Command {
         #[command(subcommand)]
         action: ComfyCmd,
     },
+    /// OpenRouter as the model source: the API key and the model list.
+    Openrouter {
+        #[command(subcommand)]
+        action: OpenRouterCmd,
+    },
     /// Make an image with MOSS-Image the way the GenerateImage tool does (the app's
     /// ComfyUI must be installed; the GPU must have room: stop llama-server first).
     Image {
@@ -182,6 +191,25 @@ pub enum ComfyCmd {
     Status,
 }
 
+#[derive(Subcommand, Debug)]
+pub enum OpenRouterCmd {
+    /// Save the API key (typed or pasted, not shown); `--remove` forgets it.
+    Key {
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Show where the key comes from and the configured model.
+    Status,
+    /// List the models that can use tools, with context and price per million
+    /// tokens; only those whose id or name contains FILTER, if given.
+    Models {
+        filter: Option<String>,
+        /// Fetch the list again instead of using the one saved today.
+        #[arg(long)]
+        refresh: bool,
+    },
+}
+
 pub async fn main(cmd: Command) -> Result<()> {
     match cmd {
         Command::Install => crate::install::install(),
@@ -193,7 +221,8 @@ pub async fn main(cmd: Command) -> Result<()> {
             mode,
             image,
             effort,
-        } => run_headless(prompt, cwd, model, &mode, image, effort).await,
+            openrouter,
+        } => run_headless(prompt, cwd, model, &mode, image, effort, openrouter).await,
         Command::Build => {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let printer = tokio::spawn(async move {
@@ -349,6 +378,7 @@ pub async fn main(cmd: Command) -> Result<()> {
             Ok(())
         }
         Command::Comfy { action } => comfy_command(action).await,
+        Command::Openrouter { action } => openrouter_command(action).await,
         Command::Image {
             prompt,
             output,
@@ -529,21 +559,34 @@ async fn run_headless(
     mode: &str,
     images: Vec<PathBuf>,
     effort: Option<String>,
+    openrouter: Option<String>,
 ) -> Result<()> {
     let mut cfg = Config::load();
     if let Some(m) = model {
         cfg.model_path = Some(m);
+        cfg.model_source = crate::config::ModelSource::Local;
     }
+    if let Some(id) = openrouter {
+        cfg.openrouter.model = Some(id);
+        cfg.model_source = crate::config::ModelSource::OpenRouter;
+    }
+    let local = cfg.model_source == crate::config::ModelSource::Local;
     let project = match cwd {
         Some(p) => p,
         None => std::env::current_dir()?,
     }
     .canonicalize()
     .context("project directory")?;
-    let binary = build::server_binary()
-        .ok_or_else(|| anyhow!("llama.cpp not built; run `llama_code build`"))?;
-    let spec = ServerSpec::from_config(binary, &cfg)
-        .ok_or_else(|| anyhow!("no model configured; pass --model"))?;
+    let spec = if local {
+        let binary = build::server_binary()
+            .ok_or_else(|| anyhow!("llama.cpp not built; run `llama_code build`"))?;
+        Some(
+            ServerSpec::from_config(binary, &cfg)
+                .ok_or_else(|| anyhow!("no model configured; pass --model"))?,
+        )
+    } else {
+        None
+    };
     let handle = Arc::new(ServerHandle::default());
     let mut ctx = ToolContext::new(project.clone());
     ctx.owner = "cli".into();
@@ -565,15 +608,33 @@ async fn run_headless(
         let _ = tokio::signal::ctrl_c().await;
         std::process::exit(130);
     });
-    let info = handle
-        .ensure(&spec, &ctx.cancel, |s| eprintln!("[server] {s}"))
-        .await?;
+    let info = match &spec {
+        Some(spec) => handle
+            .ensure(spec, &ctx.cancel, |s| eprintln!("[server] {s}"))
+            .await?
+            .target(),
+        None => {
+            eprintln!("[openrouter] connecting");
+            let t = crate::openrouter::connect(&cfg).await?;
+            eprintln!(
+                "[openrouter] {}: context {}, images {}",
+                t.name,
+                t.n_ctx.map_or("?".into(), |n| n.to_string()),
+                if t.vision { "yes" } else { "no" }
+            );
+            t
+        }
+    };
     // Built once: a prompt that changes between turns makes llama-server reprocess
     // the whole conversation.
-    let system_prompt = agent::system_prompt(&project, &model_alias(&spec.model), Some(&scratch), cfg.images.enabled);
+    let system_prompt = agent::system_prompt(&project, &info.name, Some(&scratch), cfg.images.enabled);
     let mode = PermissionMode::from_key(mode);
     if !images.is_empty() && !info.vision {
-        bail!("this model has no vision projector loaded (download an mmproj file next to it)");
+        bail!(if local {
+            "this model has no vision projector loaded (download an mmproj file next to it)"
+        } else {
+            "this model doesn't take images"
+        });
     }
     let mut first = ChatMessage::user(prompt);
     for img in &images {
@@ -608,14 +669,14 @@ async fn run_headless(
             token_ratio,
             vision: info.vision,
             role: Default::default(),
-            base_url: info.base_url.clone(),
+            endpoint: info.endpoint.clone(),
             system_prompt: system_prompt.clone(),
             messages: std::mem::take(&mut messages),
             tool_results: std::mem::take(&mut tool_results),
             always_allow: std::mem::take(&mut always_allow),
             mode: mode.clone(),
             ctx: ctx.clone(),
-            server: Some(handle.clone()),
+            server: local.then(|| handle.clone()),
             images: cfg.images.enabled,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -741,8 +802,14 @@ async fn run_headless(
                     println!("  {mark} {preview}");
                 }
                 AgentEvent::Usage(u) => eprintln!(
-                    "[usage] prompt={} completion={}",
-                    u.prompt_tokens, u.completion_tokens
+                    "[usage] prompt={} completion={}{}",
+                    u.prompt_tokens,
+                    u.completion_tokens,
+                    match (u.cost, u.cached_tokens) {
+                        (Some(c), Some(k)) => format!(" cached={k} cost=${c:.4}"),
+                        (Some(c), None) => format!(" cost=${c:.4}"),
+                        _ => String::new(),
+                    }
                 ),
                 // A subagent's steps, one line each (its report is the Agent
                 // call's result, printed like any other).
@@ -842,6 +909,87 @@ async fn wait_for_background(ctx: &ToolContext) -> bool {
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
+}
+
+/// Read a line from the terminal without showing it (a secret).
+fn read_hidden(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal as _;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let stdin = std::io::stdin();
+    let fd = libc::STDIN_FILENO;
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: tcgetattr/tcsetattr on stdin with a termios it filled in.
+    let hidden = stdin.is_terminal() && unsafe { libc::tcgetattr(fd, &mut old) } == 0;
+    if hidden {
+        let mut quiet = old;
+        quiet.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
+    }
+    let mut line = String::new();
+    let read = stdin.read_line(&mut line);
+    if hidden {
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
+        eprintln!();
+    }
+    read?;
+    Ok(line.trim().to_string())
+}
+
+async fn openrouter_command(action: OpenRouterCmd) -> Result<()> {
+    use crate::openrouter;
+    match action {
+        OpenRouterCmd::Key { remove: true } => {
+            openrouter::remove_key()?;
+            println!("Removed the saved key.");
+        }
+        OpenRouterCmd::Key { remove: false } => {
+            let key = read_hidden("OpenRouter API key: ")?;
+            openrouter::save_key(&key)?;
+            println!("Saved to {} (readable only by you).", openrouter::key_path().display());
+        }
+        OpenRouterCmd::Status => {
+            let cfg = Config::load();
+            let key = if openrouter::key_from_env() {
+                format!("from {}", openrouter::KEY_ENV)
+            } else if openrouter::api_key().is_some() {
+                format!("saved in {}", openrouter::key_path().display())
+            } else {
+                "none".into()
+            };
+            println!("Key: {key}");
+            println!(
+                "Model source: {}",
+                match cfg.model_source {
+                    crate::config::ModelSource::Local => "local (llama.cpp)",
+                    crate::config::ModelSource::OpenRouter => "OpenRouter",
+                }
+            );
+            println!("OpenRouter model: {}", cfg.openrouter.model.as_deref().unwrap_or("none"));
+        }
+        OpenRouterCmd::Models { filter, refresh } => {
+            let list = openrouter::models(refresh).await?;
+            let f = filter.map(|f| f.to_lowercase());
+            let per_m = |p: Option<f64>| p.map_or("?".into(), |p| format!("${:.2}", p * 1e6));
+            for m in list.iter().filter(|m| m.tools).filter(|m| {
+                f.as_ref().is_none_or(|f| m.id.to_lowercase().contains(f) || m.name.to_lowercase().contains(f))
+            }) {
+                println!(
+                    "{:<48} {:>8} ctx  in {:>7}  out {:>7}{}{}",
+                    m.id,
+                    m.context_length,
+                    per_m(m.prompt_price),
+                    per_m(m.completion_price),
+                    if m.vision { "  images" } else { "" },
+                    match m.effort_levels() {
+                        l if l.is_empty() => String::new(),
+                        l => format!("  effort: {}", l.join("/")),
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn comfy_command(action: ComfyCmd) -> Result<()> {

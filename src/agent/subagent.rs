@@ -42,7 +42,7 @@ pub async fn run(
     ctx.cwd = Arc::new(Mutex::new(cwd));
     ctx.todos = Arc::new(Mutex::new(Vec::new()));
     let child = AgentRun {
-        base_url: parent.base_url.clone(),
+        endpoint: parent.endpoint.clone(),
         system_prompt: parent.system_prompt.clone(),
         messages: vec![ChatMessage::user(subagent::brief(&call))],
         tool_results: HashMap::new(),

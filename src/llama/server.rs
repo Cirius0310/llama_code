@@ -516,6 +516,18 @@ pub struct ServerInfo {
     pub vision: bool,
 }
 
+impl ServerInfo {
+    /// Where a run on this server sends its requests.
+    pub fn target(&self) -> crate::llama::client::Target {
+        crate::llama::client::Target {
+            endpoint: crate::llama::client::Endpoint::llama(&self.base_url),
+            n_ctx: self.n_ctx,
+            vision: self.vision,
+            name: model_alias(&self.model),
+        }
+    }
+}
+
 impl ServerHandle {
     /// Return the running server for `spec`, starting it (and stopping any other)
     /// if needed. Cancelling `cancel` abandons the wait and kills a server that is

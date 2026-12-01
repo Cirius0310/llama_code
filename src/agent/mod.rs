@@ -126,7 +126,8 @@ pub struct RunResult {
 }
 
 pub struct AgentRun {
-    pub base_url: String,
+    /// Where requests go: the app's llama-server or OpenRouter.
+    pub endpoint: client::Endpoint,
     pub system_prompt: String,
     pub messages: Vec<ChatMessage>,
     pub tool_results: HashMap<String, ToolOutput>,
@@ -174,6 +175,22 @@ pub struct RunSettings {
 /// Sampling and effort settings for the configured model.
 /// Effort values the model's chat template doesn't know are dropped.
 pub fn model_run_settings(cfg: &crate::config::Config) -> RunSettings {
+    if cfg.model_source == crate::config::ModelSource::OpenRouter {
+        // Levels from OpenRouter's model list (fetched when the run connected).
+        let s = cfg.openrouter.model_settings();
+        let info = cfg
+            .openrouter
+            .model
+            .as_deref()
+            .and_then(crate::openrouter::cached_model);
+        let levels = info.as_ref().map(|i| i.effort_levels()).unwrap_or_default();
+        return RunSettings {
+            effort: s.effort.filter(|e| levels.contains(e)),
+            summary_effort: summary_effort(&levels),
+            default_effort: info.and_then(|i| i.default_effort),
+            sampling: s.sampling,
+        };
+    }
     let ms = cfg.model_settings();
     let info = cfg
         .model_path
@@ -203,19 +220,9 @@ fn summary_effort(levels: &[String]) -> Option<String> {
 
 pub use crate::tools::fs::image_data_url;
 
-/// Chat-template arguments for an effort level: `on`/`off` drive Qwen-style
-/// `enable_thinking`, anything else is passed as `reasoning_effort`.
-pub fn effort_kwargs(effort: Option<&str>) -> Option<Value> {
-    effort.map(|e| match e {
-        "on" => serde_json::json!({ "enable_thinking": true }),
-        "off" => serde_json::json!({ "enable_thinking": false }),
-        e => serde_json::json!({ "reasoning_effort": e }),
-    })
-}
-
 /// Everything a compaction needs.
 pub struct CompactJob<'a> {
-    pub base_url: &'a str,
+    pub endpoint: &'a client::Endpoint,
     pub system_prompt: &'a str,
     pub messages: &'a [ChatMessage],
     pub tool_results: &'a HashMap<String, ToolOutput>,
@@ -352,13 +359,13 @@ pub async fn compact_messages(
         (room / job.ratio) as usize,
     );
     c.summary = compact::summarize(
-        job.base_url,
+        job.endpoint,
         &job.messages[start..c.at],
         job.previous.map(|p| p.summary.as_str()),
         job.n_ctx,
         job.ratio,
         job.focus,
-        effort_kwargs(job.summary_effort),
+        client::Thinking::of(job.summary_effort),
         cancel,
     )
     .await?;
@@ -629,12 +636,12 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
 
         let ev = events.clone();
         let result = client::stream_chat(
-            &run.base_url,
+            &run.endpoint,
             ChatRequest {
                 messages: &all,
                 tools: &tool_defs,
                 sampling: &run.sampling,
-                template_kwargs: effort_kwargs(run.effort.as_deref()),
+                thinking: client::Thinking::of(run.effort.as_deref()),
                 reasoning_budget: reasoning_budget(
                     n_ctx,
                     tokens_at(sent_chars, ratio),
@@ -1017,8 +1024,8 @@ async fn execute(
         };
         let (out, moved) = tools::image::run(args, &run.ctx, run.server.as_deref(), run.vision, &report).await;
         // llama-server came back on another port (its own was taken meanwhile).
-        if let Some(info) = moved {
-            run.base_url = info.base_url;
+        if let Some(info) = moved.filter(|_| run.endpoint.api == client::Api::Llama) {
+            run.endpoint.base_url = info.base_url;
             if let Some(n) = info.n_ctx {
                 run.n_ctx = n;
             }
@@ -1027,7 +1034,7 @@ async fn execute(
     } else {
         tools::execute_uncut(name, raw_args, &run.ctx).await
     };
-    fit_output(out, &run.base_url, run.n_ctx).await
+    fit_output(out, &run.endpoint, run.n_ctx).await
 }
 
 /// Cut a tool result to [`tools::MAX_OUTPUT_CHARS`] and to
@@ -1036,14 +1043,14 @@ async fn execute(
 /// dump or of Japanese 20–30k, half of a 60k window in one result (two
 /// compactions in a row followed each such result). llama-server counts the
 /// tokens; [`compact::rough_tokens`] guesses when it can't.
-async fn fit_output(mut out: ToolOutput, base_url: &str, n_ctx: u64) -> ToolOutput {
+async fn fit_output(mut out: ToolOutput, endpoint: &client::Endpoint, n_ctx: u64) -> ToolOutput {
     let budget = compact::output_budget(n_ctx);
     let cut = tools::truncate(&out.content, tools::MAX_OUTPUT_CHARS);
     // No text is more tokens than bytes.
     let keep = if cut.len() <= budget {
         tools::MAX_OUTPUT_CHARS
     } else {
-        let tokens = match client::count_tokens(base_url, &cut).await {
+        let tokens = match client::count_tokens(endpoint, &cut).await {
             Ok(n) => n,
             Err(_) => compact::rough_tokens(&cut),
         };
@@ -1081,7 +1088,7 @@ async fn shrink(
     let todos = run.ctx.todos.lock().unwrap().clone();
     let res = compact_messages(
         CompactJob {
-            base_url: &run.base_url,
+            endpoint: &run.endpoint,
             system_prompt: &run.system_prompt,
             messages: &run.messages,
             tool_results: &run.tool_results,
@@ -1264,7 +1271,7 @@ mod tests {
     ) -> (AgentRun, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let run = AgentRun {
-            base_url,
+            endpoint: client::Endpoint::llama(base_url),
             system_prompt: "SYSTEM".into(),
             messages,
             tool_results: HashMap::new(),
@@ -2198,7 +2205,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_token_count_the_output_is_cut_by_a_guess() {
         // Nothing listens on port 1: llama-server can't count, the guess is used.
-        let url = "http://127.0.0.1:1";
+        let url = &client::Endpoint::llama("http://127.0.0.1:1");
         let english = "The parser reads one line at a time and keeps going. ".repeat(110);
         let out = fit_output(ToolOutput::ok(english.clone()), url, 16384).await;
         assert_eq!(out.content, english, "about 1.5k tokens fit in 2.7k");

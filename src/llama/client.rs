@@ -1,10 +1,127 @@
-//! Streaming client for llama-server's OpenAI-compatible chat completions endpoint.
+//! Streaming client for OpenAI-style chat completions: the app's own llama-server,
+//! or OpenRouter ([`Api`]). The two differ in the request's extra fields and in how
+//! thinking comes and goes back; the agent loop doesn't see the difference.
 
 use anyhow::{Result, anyhow, bail};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+
+/// Which kind of server a request goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Api {
+    /// llama-server, started by the app (or `LLAMA_CODE_SERVER_URL`).
+    #[default]
+    Llama,
+    /// OpenRouter's chat completions API (`crate::openrouter`).
+    OpenRouter,
+}
+
+/// Where requests go, and as which model.
+#[derive(Clone, PartialEq, Default)]
+pub struct Endpoint {
+    pub api: Api,
+    /// llama-server: `http://127.0.0.1:<port>`; OpenRouter: `https://openrouter.ai/api/v1`.
+    pub base_url: String,
+    /// Model id sent with each request (llama-server serves one model: "local").
+    pub model: String,
+    /// Bearer token (OpenRouter's API key).
+    pub key: Option<String>,
+    /// The effort that thinks least ([`Thinking::Least`]) where efforts are sent
+    /// as such (OpenRouter); `None`: the model doesn't think, send none.
+    pub least_effort: Option<String>,
+}
+
+impl std::fmt::Debug for Endpoint {
+    // Without the key, which must not end up in logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("api", &self.api)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("key", &self.key.as_ref().map(|_| "…"))
+            .field("least_effort", &self.least_effort)
+            .finish()
+    }
+}
+
+impl Endpoint {
+    /// The app's llama-server at `base_url`.
+    pub fn llama(base_url: impl Into<String>) -> Self {
+        Self {
+            api: Api::Llama,
+            base_url: base_url.into(),
+            model: "local".into(),
+            ..Default::default()
+        }
+    }
+
+    fn chat_url(&self) -> String {
+        match self.api {
+            Api::Llama => format!("{}/v1/chat/completions", self.base_url),
+            Api::OpenRouter => format!("{}/chat/completions", self.base_url),
+        }
+    }
+
+    /// The server's name in error messages.
+    pub fn server_name(&self) -> &'static str {
+        match self.api {
+            Api::Llama => "llama-server",
+            Api::OpenRouter => "OpenRouter",
+        }
+    }
+
+    fn post(&self, client: &reqwest::Client, url: String) -> reqwest::RequestBuilder {
+        let req = client.post(url);
+        match &self.key {
+            Some(k) => req.bearer_auth(k),
+            None => req,
+        }
+    }
+}
+
+/// Where a run sends its requests, and what is known about the model there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub endpoint: Endpoint,
+    /// Context window in tokens (`None`: llama-server didn't say).
+    pub n_ctx: Option<u64>,
+    /// The model accepts images.
+    pub vision: bool,
+    /// The model's name for the UI and the system prompt.
+    pub name: String,
+}
+
+/// How much the model should think in a request.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Thinking {
+    /// The model's own default.
+    #[default]
+    Default,
+    /// An effort level offered for the model (e.g. "low", "high"; "on"/"off" for
+    /// templates that only switch thinking).
+    Effort(String),
+    /// As little as the model allows (session titles).
+    Least,
+}
+
+impl Thinking {
+    /// The chosen level, or the model's default when none was chosen.
+    pub fn of(effort: Option<&str>) -> Self {
+        effort.map_or(Thinking::Default, |e| Thinking::Effort(e.to_string()))
+    }
+}
+
+/// Chat-template arguments for an effort level: `on`/`off` drive Qwen-style
+/// `enable_thinking`, anything else is passed as `reasoning_effort`.
+pub fn effort_kwargs(effort: Option<&str>) -> Option<Value> {
+    effort.map(|e| match e {
+        "on" => json!({ "enable_thinking": true }),
+        "off" => json!({ "enable_thinking": false }),
+        e => json!({ "reasoning_effort": e }),
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FunctionCall {
@@ -31,6 +148,12 @@ pub struct ChatMessage {
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// OpenRouter's structured thinking (text, summaries, encrypted blocks with
+    /// signatures), sent back unchanged so the model keeps its thinking across
+    /// tool calls. Only OpenRouter replies have it; `reasoning_content` holds the
+    /// readable part for the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_details: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,13 +182,28 @@ pub const PLAN_OFF: &str = "note:plan-off";
 pub const CUT_OFF: &str = "cut-off";
 
 impl ChatMessage {
-    /// OpenAI wire format; messages with images use content parts.
-    pub fn to_api(&self) -> Value {
+    /// OpenAI wire format for `api`; messages with images use content parts.
+    /// Thinking goes back only to the kind of server that wrote it: llama-server
+    /// gets `reasoning_content` of its own replies, OpenRouter the
+    /// `reasoning_details` of its own.
+    pub fn to_api(&self, api: Api) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(obj) = v.as_object_mut() {
             obj.remove("images");
             obj.remove("time");
             obj.remove("kind");
+            let from_openrouter = self.reasoning_details.is_some();
+            match api {
+                Api::Llama => {
+                    obj.remove("reasoning_details");
+                    if from_openrouter {
+                        obj.remove("reasoning_content");
+                    }
+                }
+                Api::OpenRouter => {
+                    obj.remove("reasoning_content");
+                }
+            }
             if !self.images.is_empty() {
                 let mut parts: Vec<Value> = self
                     .images
@@ -132,6 +270,18 @@ impl ChatMessage {
     pub fn is_cut_off(&self) -> bool {
         self.kind.as_deref() == Some(CUT_OFF)
     }
+    /// Leave the thinking out (old turns, see `compact::request_messages`).
+    pub fn drop_thinking(&mut self) {
+        self.reasoning_content = None;
+        self.reasoning_details = None;
+    }
+    /// Characters of thinking sent with this message (see [`to_api`](Self::to_api)).
+    pub fn thinking_chars(&self) -> usize {
+        match &self.reasoning_details {
+            Some(d) => d.iter().map(|d| d.to_string().len()).sum(),
+            None => self.reasoning_content.as_ref().map_or(0, |r| r.len()),
+        }
+    }
     pub fn tool(id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             role: "tool".into(),
@@ -153,6 +303,12 @@ pub struct Usage {
     /// Speculative decoding: tokens drafted and how many of them the model accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<(u64, u64)>,
+    /// What the request cost in OpenRouter credits (US dollars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    /// Prompt tokens the provider read from its cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
 }
 
 impl Usage {
@@ -190,9 +346,55 @@ pub enum StreamEvent {
 pub struct Accumulator {
     pub content: String,
     pub reasoning: String,
+    /// OpenRouter's `reasoning_details`, put back together from their pieces.
+    pub reasoning_details: Vec<Value>,
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: Option<String>,
     pub usage: Option<Usage>,
+}
+
+/// The readable text of one `reasoning_details` entry (or piece of one).
+fn detail_text(d: &Value) -> Option<String> {
+    let field = match d.get("type").and_then(Value::as_str)? {
+        "reasoning.text" => "text",
+        "reasoning.summary" => "summary",
+        _ => return None,
+    };
+    d.get(field).and_then(Value::as_str).map(String::from)
+}
+
+/// Add a streamed piece of a `reasoning_details` entry: pieces of one entry share
+/// its `index` (and type); their text, summary or encrypted data is joined, and
+/// other fields (signature, id, format) are taken as they come.
+fn merge_detail(list: &mut Vec<Value>, piece: &Value) {
+    let Some(p) = piece.as_object() else { return };
+    let kind = p.get("type").and_then(Value::as_str);
+    let same = |e: &Value| {
+        e.get("index") == p.get("index")
+            && kind.is_none_or(|k| e.get("type").and_then(Value::as_str) == Some(k))
+    };
+    let at = match p.get("index") {
+        Some(_) => list.iter().position(same),
+        // No index: a piece of the last entry if it is of the same kind.
+        None => list.last().filter(|e| same(e)).map(|_| list.len() - 1),
+    };
+    let Some(entry) = at.and_then(|i| list[i].as_object_mut()) else {
+        list.push(piece.clone());
+        return;
+    };
+    for (k, v) in p {
+        match (entry.get_mut(k), v) {
+            (Some(Value::String(old)), Value::String(more))
+                if matches!(k.as_str(), "text" | "summary" | "data") =>
+            {
+                old.push_str(more)
+            }
+            (_, Value::Null) => {}
+            _ => {
+                entry.insert(k.clone(), v.clone());
+            }
+        }
+    }
 }
 
 impl Accumulator {
@@ -212,6 +414,11 @@ impl Accumulator {
             let usage = self.usage.get_or_insert_default();
             usage.prompt_tokens = n("prompt_tokens");
             usage.completion_tokens = n("completion_tokens");
+            // OpenRouter's accounting.
+            usage.cost = u.get("cost").and_then(Value::as_f64);
+            usage.cached_tokens = u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64);
         }
         // llama-server's own measurements (sent with the last chunk).
         if let Some(t) = chunk.get("timings").filter(|t| t.is_object()) {
@@ -239,11 +446,24 @@ impl Accumulator {
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
-            if let Some(t) = delta.get("reasoning_content").and_then(|t| t.as_str())
-                && !t.is_empty()
-            {
-                self.reasoning.push_str(t);
-                events.push(StreamEvent::Reasoning(t.to_string()));
+            // llama-server: `reasoning_content`; OpenRouter: `reasoning`, and the
+            // structured `reasoning_details` (the readable part shown from them
+            // when no plain text came with it).
+            let plain = ["reasoning_content", "reasoning"]
+                .into_iter()
+                .find_map(|k| delta.get(k).and_then(Value::as_str));
+            let details = delta.get("reasoning_details").and_then(Value::as_array);
+            let shown = match (plain, details) {
+                (Some(t), _) => t.to_string(),
+                (None, Some(d)) => d.iter().filter_map(detail_text).collect(),
+                (None, None) => String::new(),
+            };
+            for d in details.into_iter().flatten() {
+                merge_detail(&mut self.reasoning_details, d);
+            }
+            if !shown.is_empty() {
+                self.reasoning.push_str(&shown);
+                events.push(StreamEvent::Reasoning(shown));
             }
             if let Some(t) = delta.get("content").and_then(|t| t.as_str())
                 && !t.is_empty()
@@ -333,6 +553,7 @@ impl Accumulator {
             role: "assistant".into(),
             content: (!self.content.is_empty()).then_some(self.content),
             reasoning_content: (!self.reasoning.is_empty()).then_some(self.reasoning),
+            reasoning_details: (!self.reasoning_details.is_empty()).then_some(self.reasoning_details),
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
             tool_call_id: None,
             images: Vec::new(),
@@ -380,10 +601,10 @@ pub struct ChatRequest<'a> {
     pub messages: &'a [ChatMessage],
     pub tools: &'a [Value],
     pub sampling: &'a crate::config::Sampling,
-    /// Extra variables for the chat template (e.g. `reasoning_effort`).
-    pub template_kwargs: Option<Value>,
+    pub thinking: Thinking,
     /// Most tokens the model may think before llama-server ends its thinking
-    /// (with [`BUDGET_MESSAGE`]); `None` leaves thinking unlimited.
+    /// (with [`BUDGET_MESSAGE`]); `None` leaves thinking unlimited. llama-server
+    /// only: OpenRouter's models have their own limits per effort.
     pub reasoning_budget: Option<u32>,
 }
 
@@ -391,11 +612,11 @@ pub struct ChatRequest<'a> {
 /// the answer that follows starts from a decision to act.
 pub const BUDGET_MESSAGE: &str = "\n\nI have thought about this long enough. Now I act: I take the next concrete step with a tool call, and write each file as soon as I know its content instead of drafting it here.\n";
 
-/// Request body for llama-server's /v1/chat/completions.
-pub fn request_body(req: &ChatRequest<'_>) -> Value {
+/// Request body for the chat completions endpoint of `to`.
+pub fn request_body(to: &Endpoint, req: &ChatRequest<'_>) -> Value {
     let mut body = json!({
-        "model": "local",
-        "messages": req.messages.iter().map(ChatMessage::to_api).collect::<Vec<_>>(),
+        "model": to.model,
+        "messages": req.messages.iter().map(|m| m.to_api(to.api)).collect::<Vec<_>>(),
         "stream": true,
         "stream_options": { "include_usage": true },
     });
@@ -414,22 +635,62 @@ pub fn request_body(req: &ChatRequest<'_>) -> Value {
     set("top_p", s.top_p.map(|x| json!(x)));
     set("top_k", s.top_k.map(|x| json!(x)));
     set("min_p", s.min_p.map(|x| json!(x)));
-    set("repeat_penalty", s.repeat_penalty.map(|x| json!(x)));
     set("presence_penalty", s.presence_penalty.map(|x| json!(x)));
     set("max_tokens", s.max_tokens.map(|x| json!(x)));
-    set("chat_template_kwargs", req.template_kwargs.clone());
-    if let Some(b) = req.reasoning_budget {
-        body["reasoning_budget_tokens"] = json!(b);
-        body["reasoning_budget_message"] = json!(BUDGET_MESSAGE);
+    match to.api {
+        Api::Llama => {
+            set("repeat_penalty", s.repeat_penalty.map(|x| json!(x)));
+            set(
+                "chat_template_kwargs",
+                match &req.thinking {
+                    Thinking::Default => None,
+                    Thinking::Effort(e) => effort_kwargs(Some(e)),
+                    // Qwen-style templates read `enable_thinking`, gpt-oss-style
+                    // ones `reasoning_effort`; each ignores the other.
+                    Thinking::Least => Some(json!({
+                        "enable_thinking": false,
+                        "reasoning_effort": "low",
+                    })),
+                },
+            );
+            if let Some(b) = req.reasoning_budget {
+                body["reasoning_budget_tokens"] = json!(b);
+                body["reasoning_budget_message"] = json!(BUDGET_MESSAGE);
+            }
+        }
+        Api::OpenRouter => {
+            set("repetition_penalty", s.repeat_penalty.map(|x| json!(x)));
+            set(
+                "reasoning",
+                match &req.thinking {
+                    Thinking::Default => None,
+                    Thinking::Effort(e) => Some(match e.as_str() {
+                        "on" => json!({ "enabled": true }),
+                        "off" => json!({ "effort": "none" }),
+                        e => json!({ "effort": e }),
+                    }),
+                    Thinking::Least => to.least_effort.as_ref().map(|e| json!({ "effort": e })),
+                },
+            );
+            // Anthropic's models cache only when asked: the conversation so far is
+            // read again at a tenth of the price on the next step.
+            if to.model.starts_with("anthropic/") {
+                body["cache_control"] = json!({ "type": "ephemeral" });
+            }
+        }
     }
     body
 }
 
 /// How many tokens `text` is for the loaded model, counted by llama-server
 /// (`/tokenize`, which doesn't need the slot, so it answers while idle or busy).
-pub async fn count_tokens(base_url: &str, text: &str) -> Result<usize> {
+/// Other servers don't count: the caller guesses instead.
+pub async fn count_tokens(to: &Endpoint, text: &str) -> Result<usize> {
+    if to.api != Api::Llama {
+        bail!("{} doesn't count tokens", to.server_name());
+    }
     let resp = reqwest::Client::new()
-        .post(format!("{base_url}/tokenize"))
+        .post(format!("{}/tokenize", to.base_url))
         .json(&json!({ "content": text }))
         .timeout(std::time::Duration::from_secs(15))
         .send()
@@ -444,16 +705,16 @@ pub async fn count_tokens(base_url: &str, text: &str) -> Result<usize> {
 
 /// Stream one completion. `on_event` receives deltas; returns the full assistant message.
 pub async fn stream_chat(
-    base_url: &str,
+    to: &Endpoint,
     req: ChatRequest<'_>,
     cancel: &CancellationToken,
     on_event: impl FnMut(StreamEvent),
 ) -> Result<(ChatMessage, Option<Usage>, Option<String>)> {
-    let body = request_body(&req);
+    let body = request_body(to, &req);
 
     let client = reqwest::Client::new();
     let resp = tokio::select! {
-        r = client.post(format!("{base_url}/v1/chat/completions")).json(&body).send() => r?,
+        r = to.post(&client, to.chat_url()).json(&body).send() => r?,
         _ = cancel.cancelled() => bail!("cancelled"),
     };
     if !resp.status().is_success() {
@@ -467,11 +728,28 @@ pub async fn stream_chat(
                     .map(String::from)
             })
             .unwrap_or(text);
-        bail!("llama-server returned {status}: {msg}");
+        bail!("{} returned {status}: {msg}", to.server_name());
     }
 
-    read_sse(resp.bytes_stream(), cancel, on_event).await
+    read_sse(resp.bytes_stream(), cancel, on_event)
+        .await
+        .map_err(|e| match e.downcast_ref::<EndedEarly>() {
+            Some(_) => anyhow!("{} closed the stream before the reply finished", to.server_name()),
+            None => e,
+        })
 }
+
+/// The body ended without `[DONE]` or a `finish_reason`.
+#[derive(Debug)]
+struct EndedEarly;
+
+impl std::fmt::Display for EndedEarly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server closed the stream before the reply finished")
+    }
+}
+
+impl std::error::Error for EndedEarly {}
 
 /// Read an SSE body into the assistant message. A body that ends without `[DONE]` or a
 /// `finish_reason` is an error: the reply (and any tool-call arguments) may be cut off.
@@ -516,7 +794,7 @@ where
         }
     }
     if !done && acc.finish_reason.is_none() {
-        bail!("llama-server closed the stream before the reply finished");
+        return Err(anyhow::Error::new(EndedEarly));
     }
     Ok(acc.into_message())
 }
@@ -613,13 +891,14 @@ mod tests {
         let mut user = ChatMessage::user("what is this?");
         user.images.push("data:image/png;base64,AAAA".into());
         let msgs = [ChatMessage::system("s"), user];
-        let body = request_body(&ChatRequest {
+        let body = request_body(&Endpoint::llama("http://x"), &ChatRequest {
             messages: &msgs,
             tools: &[],
             sampling: &sampling,
-            template_kwargs: Some(json!({"reasoning_effort": "low"})),
+            thinking: Thinking::Effort("low".into()),
             reasoning_budget: None,
         });
+        assert_eq!(body["model"], "local");
         assert_eq!(body["temperature"], 1.0);
         assert_eq!(body["top_k"], 0);
         assert!(
@@ -640,11 +919,11 @@ mod tests {
     #[test]
     fn reasoning_budget_goes_with_its_message() {
         let msgs = [ChatMessage::user("hi")];
-        let body = request_body(&ChatRequest {
+        let body = request_body(&Endpoint::llama("http://x"), &ChatRequest {
             messages: &msgs,
             tools: &[],
             sampling: &Default::default(),
-            template_kwargs: None,
+            thinking: Thinking::Default,
             reasoning_budget: Some(4096),
         });
         assert_eq!(body["reasoning_budget_tokens"], 4096);
@@ -657,7 +936,7 @@ mod tests {
         assert!(n.is_note() && n.role == "user" && n.notice_task().is_none());
         let c = n.content.as_deref().unwrap();
         assert!(c.contains("<summary>Short line</summary>") && c.contains("Long text for the model."));
-        assert!(n.to_api().get("kind").is_none(), "the kind stays local");
+        assert!(n.to_api(Api::Llama).get("kind").is_none(), "the kind stays local");
         let p = ChatMessage::note_of(PLAN_ON, "Plan mode on", "Plan first.");
         assert!(p.is_note() && p.kind.as_deref() == Some(PLAN_ON));
         assert!(!ChatMessage::task_notice("t1", "done").is_note());
@@ -689,6 +968,219 @@ mod tests {
         assert_eq!(calls[0].function.arguments, "{\"file_path\":\"x\"}");
         assert_eq!(calls[1].function.name, "Read");
         assert_eq!(calls[1].id, "b");
+    }
+
+    fn openrouter(model: &str) -> Endpoint {
+        Endpoint {
+            api: Api::OpenRouter,
+            base_url: "http://x/api/v1".into(),
+            model: model.into(),
+            key: Some("sk-or-secret".into()),
+            least_effort: Some("minimal".into()),
+        }
+    }
+
+    #[test]
+    fn openrouter_requests_carry_its_own_fields() {
+        let sampling = crate::config::Sampling {
+            temperature: Some(0.6),
+            top_k: Some(20),
+            repeat_penalty: Some(1.5),
+            ..Default::default()
+        };
+        let msgs = [ChatMessage::user("hi")];
+        let req = |thinking| ChatRequest {
+            messages: &msgs,
+            tools: &[],
+            sampling: &sampling,
+            thinking,
+            reasoning_budget: Some(4096),
+        };
+        let to = openrouter("qwen/qwen3-coder");
+        let body = request_body(&to, &req(Thinking::Effort("high".into())));
+        assert_eq!(body["model"], "qwen/qwen3-coder");
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+        assert_eq!(body["repetition_penalty"], 1.5, "OpenRouter's name for it");
+        assert_eq!(body["top_k"], 20);
+        for k in ["repeat_penalty", "chat_template_kwargs", "reasoning_budget_tokens", "reasoning_budget_message", "cache_control"] {
+            assert!(body.get(k).is_none(), "{k} is llama-server's (or Anthropic's)");
+        }
+        assert!(request_body(&to, &req(Thinking::Default)).get("reasoning").is_none());
+        assert_eq!(request_body(&to, &req(Thinking::Least))["reasoning"], json!({"effort": "minimal"}));
+        assert_eq!(request_body(&to, &req(Thinking::Effort("off".into())))["reasoning"], json!({"effort": "none"}));
+        let plain = Endpoint { least_effort: None, ..to.clone() };
+        assert!(request_body(&plain, &req(Thinking::Least)).get("reasoning").is_none(), "a model that doesn't think");
+        // Anthropic caches only when asked.
+        let claude = request_body(&openrouter("anthropic/claude-sonnet-4.5"), &req(Thinking::Default));
+        assert_eq!(claude["cache_control"], json!({"type": "ephemeral"}));
+
+        // The same request to llama-server.
+        let body = request_body(&Endpoint::llama("http://x"), &req(Thinking::Least));
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false, "reasoning_effort": "low"}));
+        assert_eq!(body["repeat_penalty"], 1.5);
+        assert!(body.get("reasoning").is_none() && body.get("repetition_penalty").is_none());
+    }
+
+    #[test]
+    fn the_key_goes_in_the_header_and_never_in_debug_output() {
+        let to = openrouter("m");
+        let req = to.post(&reqwest::Client::new(), to.chat_url()).build().unwrap();
+        assert_eq!(req.url().as_str(), "http://x/api/v1/chat/completions");
+        assert_eq!(req.headers()["authorization"], "Bearer sk-or-secret");
+        assert!(!format!("{to:?}").contains("secret"));
+        let local = Endpoint::llama("http://127.0.0.1:8080");
+        let req = local.post(&reqwest::Client::new(), local.chat_url()).build().unwrap();
+        assert_eq!(req.url().as_str(), "http://127.0.0.1:8080/v1/chat/completions");
+        assert!(req.headers().get("authorization").is_none());
+    }
+
+    #[test]
+    fn openrouter_thinking_is_put_back_together_and_sent_back() {
+        let chunks = [
+            json!({"choices":[{"delta":{"role":"assistant","reasoning":"Let me ","reasoning_details":[{"type":"reasoning.text","text":"Let me ","format":"anthropic-claude-v1","index":0}]}}]}),
+            json!({"choices":[{"delta":{"reasoning":"look.","reasoning_details":[{"type":"reasoning.text","text":"look.","format":"anthropic-claude-v1","index":0}]}}]}),
+            json!({"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","signature":"SIG","format":"anthropic-claude-v1","index":0}]}}]}),
+            // Only structured: the readable part is shown from it.
+            json!({"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"Summed up.","format":"openai-responses-v1","index":1}]}}]}),
+            json!({"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"AAA","id":"rs_1","index":2}]}}]}),
+            json!({"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"BBB","index":2}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"LS","arguments":"{}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":900,"completion_tokens":40,"cost":0.0123,"prompt_tokens_details":{"cached_tokens":800}}}),
+        ];
+        let mut acc = Accumulator::default();
+        let mut shown = String::new();
+        for c in &chunks {
+            for e in acc.apply(c).unwrap() {
+                if let StreamEvent::Reasoning(t) = e {
+                    shown.push_str(&t);
+                }
+            }
+        }
+        assert_eq!(shown, "Let me look.Summed up.");
+        let (msg, usage, _) = acc.into_message();
+        assert_eq!(msg.reasoning_content.as_deref(), Some("Let me look.Summed up."));
+        let details = msg.reasoning_details.clone().unwrap();
+        assert_eq!(details.len(), 3);
+        assert_eq!(details[0]["text"], "Let me look.");
+        assert_eq!(details[0]["signature"], "SIG");
+        assert_eq!(details[1]["summary"], "Summed up.");
+        assert_eq!(details[2]["data"], "AAABBB");
+        assert_eq!(details[2]["id"], "rs_1");
+        let usage = usage.unwrap();
+        assert_eq!(usage.cost, Some(0.0123));
+        assert_eq!(usage.cached_tokens, Some(800));
+
+        // Back to OpenRouter: the details, unchanged; the readable copy stays home.
+        let sent = msg.to_api(Api::OpenRouter);
+        assert_eq!(sent["reasoning_details"], json!(details));
+        assert!(sent.get("reasoning_content").is_none());
+        // To llama-server: none of another model's thinking.
+        let sent = msg.to_api(Api::Llama);
+        assert!(sent.get("reasoning_details").is_none() && sent.get("reasoning_content").is_none());
+        // llama-server's own thinking goes back to it, and not to OpenRouter.
+        let mut own = ChatMessage { role: "assistant".into(), ..Default::default() };
+        own.reasoning_content = Some("local".into());
+        assert_eq!(own.to_api(Api::Llama)["reasoning_content"], "local");
+        assert!(own.to_api(Api::OpenRouter).get("reasoning_content").is_none());
+
+        let mut m = msg;
+        assert!(m.thinking_chars() > "AAABBB".len());
+        m.drop_thinking();
+        assert!(m.reasoning_content.is_none() && m.reasoning_details.is_none());
+        assert_eq!(m.thinking_chars(), 0);
+    }
+
+    /// A one-request stand-in for OpenRouter: returns the request's head and body,
+    /// answers with `sse`.
+    async fn one_request(sse: String) -> (String, tokio::task::JoinHandle<(String, Value)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1", l.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 65536];
+            let start = loop {
+                let n = s.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..start]).to_string();
+            let len: usize = head
+                .to_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                .unwrap();
+            while buf.len() < start + len {
+                let n = s.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = serde_json::from_slice(&buf[start..start + len]).unwrap();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}");
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.shutdown().await.unwrap();
+            (head, body)
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn streams_from_openrouter() {
+        let sse = [
+            ": OPENROUTER PROCESSING\n\n".to_string(),
+            format!("data: {}\n\n", json!({"choices":[{"delta":{"content":"Hi"}}]})),
+            ": OPENROUTER PROCESSING\n\n".to_string(),
+            format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"cost":0.00001}})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let (url, server) = one_request(sse).await;
+        let to = Endpoint { base_url: url, ..openrouter("qwen/qwen3-coder") };
+        let msgs = [ChatMessage::user("hello")];
+        let (msg, usage, finish) = stream_chat(
+            &to,
+            ChatRequest {
+                messages: &msgs,
+                tools: &[],
+                sampling: &Default::default(),
+                thinking: Thinking::Default,
+                reasoning_budget: None,
+            },
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(msg.content.as_deref(), Some("Hi"));
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert_eq!(usage.unwrap().cost, Some(0.00001));
+        let (head, body) = server.await.unwrap();
+        assert!(head.starts_with("POST /api/v1/chat/completions "), "{head}");
+        assert!(head.to_lowercase().contains("authorization: bearer sk-or-secret"), "{head}");
+        assert_eq!(body["model"], "qwen/qwen3-coder");
+    }
+
+    #[tokio::test]
+    async fn errors_name_the_server() {
+        let (url, _server) = one_request(format!("data: {}\n\n", json!({"choices":[{"delta":{"content":"Hal"}}]}))).await;
+        let to = Endpoint { base_url: url, ..openrouter("m") };
+        let msgs = [ChatMessage::user("hello")];
+        let err = stream_chat(
+            &to,
+            ChatRequest { messages: &msgs, tools: &[], sampling: &Default::default(), thinking: Thinking::Default, reasoning_budget: None },
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "OpenRouter closed the stream before the reply finished");
+        // A mid-stream error (HTTP 200, then an error chunk).
+        let mut acc = Accumulator::default();
+        let chunk = json!({"error":{"code":502,"message":"Provider returned error"},"choices":[{"delta":{},"finish_reason":"error"}]});
+        assert!(acc.apply(&chunk).unwrap_err().to_string().contains("Provider returned error"));
     }
 
     #[tokio::test]

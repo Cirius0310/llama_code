@@ -14,7 +14,7 @@ use super::state::{
 use crate::agent::permissions::{self, PermissionMode};
 use crate::agent::{self, AgentEvent, AgentRun, PermissionReply, SubUpdate};
 use crate::llama::build;
-use crate::llama::client::ChatMessage;
+use crate::llama::client::{Api, ChatMessage, Target};
 use crate::llama::server::{ServerSpec, model_alias};
 use crate::models::download;
 use crate::models::hf::Variant;
@@ -356,8 +356,8 @@ fn start_run(live: Live, core: Arc<Core>) {
             Err(_) if cancel.is_cancelled() => return run_failed(&live, core, None),
             Err(e) => return run_failed(&live, core, Some(e)),
         };
-        let model_name = model_alias(&info.model);
-        server_ready(app, model_name.clone(), info.n_ctx);
+        let model_name = info.name.clone();
+        target_ready(app, &info);
         if cancel.is_cancelled() {
             return run_failed(&live, core, None);
         }
@@ -388,7 +388,9 @@ fn start_run(live: Live, core: Arc<Core>) {
             token_ratio: snapshot.token_ratio,
             vision: info.vision,
             role: Default::default(),
-            base_url: info.base_url,
+            // GenerateImage pauses the app's llama-server; OpenRouter isn't the app's to pause.
+            server: (info.endpoint.api == Api::Llama).then(|| core.server.clone()),
+            endpoint: info.endpoint,
             system_prompt: core.system_prompt(&snapshot.id, &snapshot.project, &model_name, cfg.images.enabled),
             messages: snapshot.messages,
             tool_results: snapshot.tool_results,
@@ -399,11 +401,10 @@ fn start_run(live: Live, core: Arc<Core>) {
                 .collect(),
             mode: core.mode.clone(),
             ctx,
-            server: Some(core.server.clone()),
             images: cfg.images.enabled,
         };
         live.session(|s| s.model = Some(model_name.clone()));
-        let base_url = agent_run.base_url.clone();
+        let endpoint = agent_run.endpoint.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let agent_task = tokio::spawn(agent::run(agent_run, tx));
 
@@ -605,7 +606,7 @@ fn start_run(live: Live, core: Arc<Core>) {
                         w.phase = None;
                     });
                     app.refresh_sessions();
-                    generate_title(app, session_id.clone(), base_url.clone());
+                    generate_title(app, session_id.clone(), endpoint.clone());
                     // Send the next queued message, unless the user pressed Stop.
                     run_ended(&live, core.clone(), !cancelled);
                     break;
@@ -648,7 +649,7 @@ static TITLES_IN_FLIGHT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 /// Ask the model to name the session, in the background (Settings → General →
 /// Generate session titles). Leaves the first-message title on failure, and never
 /// replaces a title the user set.
-fn generate_title(app: AppState, session_id: String, base_url: String) {
+fn generate_title(app: AppState, session_id: String, endpoint: crate::llama::client::Endpoint) {
     if !app.config.peek().auto_titles {
         return;
     }
@@ -671,7 +672,7 @@ fn generate_title(app: AppState, session_id: String, base_url: String) {
     spawn_forever(async move {
         let messages = snapshot.messages;
         let res = tokio::spawn(async move {
-            agent::title::generate(&base_url, &messages, &CancellationToken::new()).await
+            agent::title::generate(&endpoint, &messages, &CancellationToken::new()).await
         })
         .await;
         TITLES_IN_FLIGHT.lock().unwrap().retain(|i| i != &session_id);
@@ -1528,6 +1529,20 @@ fn server_changed(app: AppState, model: &str, change: crate::llama::server::Serv
     }
 }
 
+/// Show the run's model as ready; for llama-server, also remember the context
+/// size if llama.cpp picked it.
+fn target_ready(app: AppState, target: &Target) {
+    if target.endpoint.api == Api::Llama {
+        server_ready(app, target.name.clone(), target.n_ctx);
+    } else {
+        let mut server = app.server;
+        server.set(ServerStatus::Ready {
+            model: target.name.clone(),
+            n_ctx: target.n_ctx,
+        });
+    }
+}
+
 /// Show the server as ready, and remember the context size if llama.cpp picked it.
 fn server_ready(app: AppState, model: String, n_ctx: Option<u64>) {
     let mut server = app.server;
@@ -1541,15 +1556,31 @@ fn server_ready(app: AppState, model: String, n_ctx: Option<u64>) {
     }
 }
 
-/// Start (or reuse) llama-server for the configured model, streaming status lines
-/// into the UI.
+/// Where the run's requests go: OpenRouter, or llama-server for the configured
+/// model (started or reused, with its status lines streamed into the UI).
 async fn start_server(
     live: &Live,
     core: Arc<Core>,
     cfg: &crate::config::Config,
     cancel: &CancellationToken,
-) -> Result<crate::llama::server::ServerInfo, String> {
+) -> Result<Target, String> {
     let mut server = live.app.server;
+    if cfg.model_source == crate::config::ModelSource::OpenRouter {
+        let status = "Connecting to OpenRouter".to_string();
+        server.set(ServerStatus::Starting(status.clone()));
+        live.run(|run| run.status = Some(status));
+        let connected = tokio::select! {
+            r = crate::openrouter::connect(cfg) => r,
+            _ = cancel.cancelled() => {
+                server.set(ServerStatus::Stopped);
+                return Err("Stopped before connecting to OpenRouter.".into());
+            }
+        };
+        return connected.map_err(|e| {
+            server.set(ServerStatus::Error(format!("{e:#}")));
+            format!("{e:#}")
+        });
+    }
     if live.app.tune.peek().running() {
         return Err("Auto-tune is measuring the model. Wait for it to finish, or stop it in Settings → Model.".into());
     }
@@ -1578,7 +1609,7 @@ async fn start_server(
         });
     }
     match ensure.await {
-        Ok(Ok(i)) => Ok(i),
+        Ok(Ok(i)) => Ok(i.target()),
         Ok(Err(e)) if crate::llama::server::is_cancelled(&e) => {
             server.set(ServerStatus::Stopped);
             Err("llama-server was stopped before the model finished loading.".into())
@@ -1621,8 +1652,8 @@ fn compact(live: Live, core: Arc<Core>, focus: Option<String>) {
     spawn_forever(async move {
         let result: Result<Option<crate::agent::compact::Compaction>, String> = async {
             let info = start_server(&live, core.clone(), &cfg, &cancel).await?;
-            let model_name = model_alias(&info.model);
-            server_ready(app, model_name.clone(), info.n_ctx);
+            let model_name = info.name.clone();
+            target_ready(app, &info);
             live.run(|r| r.status = Some("Compacting conversation".into()));
             let snap = live.peek_session(|s| s.clone());
             let n_ctx = info.n_ctx.unwrap_or(cfg.ctx_estimate());
@@ -1643,7 +1674,7 @@ fn compact(live: Live, core: Arc<Core>, focus: Option<String>) {
             tokio::spawn(async move {
                 agent::compact_messages(
                     agent::CompactJob {
-                        base_url: &info.base_url,
+                        endpoint: &info.endpoint,
                         system_prompt: &system,
                         messages: &snap.messages,
                         tool_results: &snap.tool_results,

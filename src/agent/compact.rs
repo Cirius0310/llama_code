@@ -197,7 +197,7 @@ const IMAGE_CHARS: usize = 3840;
 fn message_chars(m: &ChatMessage) -> usize {
     m.images.len() * IMAGE_CHARS
         + m.content.as_ref().map_or(0, |c| c.len())
-        + m.reasoning_content.as_ref().map_or(0, |c| c.len())
+        + m.thinking_chars()
         + m.tool_calls
             .iter()
             .flatten()
@@ -511,7 +511,7 @@ pub fn build_context(messages: &[ChatMessage], view: &View) -> Vec<ChatMessage> 
         .max(view.compaction.map_or(0, |c| c.thinking_before));
     for (i, m) in out.iter_mut().enumerate() {
         if start + i < thinking_before {
-            m.reasoning_content = None;
+            m.drop_thinking();
         }
     }
     // A reply cut off at the end of the window is shown in the transcript but
@@ -521,7 +521,7 @@ pub fn build_context(messages: &[ChatMessage], view: &View) -> Vec<ChatMessage> 
         // Reasoning from older turns is not needed to continue.
         let last_user = out.iter().rposition(|m| m.role == "user").unwrap_or(0);
         for m in out.iter_mut().take(last_user) {
-            m.reasoning_content = None;
+            m.drop_thinking();
         }
     }
     match (view.compaction, out.first_mut()) {
@@ -606,7 +606,7 @@ pub fn split_point(messages: &[ChatMessage], start: usize, keep_chars: usize) ->
     let suffix = |i: usize| {
         messages[i..]
             .iter()
-            .map(|m| message_chars(m) - m.reasoning_content.as_ref().map_or(0, |r| r.len()))
+            .map(|m| message_chars(m) - m.thinking_chars())
             .sum::<usize>()
     };
     let users: Vec<usize> = (start + 1..n)
@@ -788,13 +788,13 @@ pub fn summary_limits(n_ctx: u64, ratio: f64) -> SummaryLimits {
 /// one). A summary that is malformed or too long is asked for once more.
 #[allow(clippy::too_many_arguments)]
 pub async fn summarize(
-    base_url: &str,
+    endpoint: &crate::llama::client::Endpoint,
     messages: &[ChatMessage],
     previous: Option<&str>,
     n_ctx: u64,
     ratio: f64,
     focus: Option<&str>,
-    template_kwargs: Option<serde_json::Value>,
+    thinking: crate::llama::client::Thinking,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let limits = summary_limits(n_ctx, ratio);
@@ -819,7 +819,7 @@ pub async fn summarize(
             ChatMessage::user(format!("<conversation>\n{text}\n</conversation>\n\n{ins}")),
         ];
         let (msg, _, _) = client::stream_chat(
-            base_url,
+            endpoint,
             ChatRequest {
                 messages: &req,
                 tools: &[],
@@ -828,7 +828,7 @@ pub async fn summarize(
                     max_tokens: Some(limits.max_tokens),
                     ..Default::default()
                 },
-                template_kwargs: template_kwargs.clone(),
+                thinking: thinking.clone(),
                 // Thinking may use half of the cap; the rest is for the summary.
                 reasoning_budget: Some(limits.max_tokens / 2),
             },

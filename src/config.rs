@@ -78,6 +78,56 @@ pub struct Config {
     pub allowed: BTreeMap<String, BTreeSet<String>>,
     /// Image generation (the GenerateImage tool, through the app's own ComfyUI).
     pub images: ImageSettings,
+    /// Where the model runs: the app's own llama-server, or OpenRouter.
+    pub model_source: ModelSource,
+    pub openrouter: OpenRouterSettings,
+}
+
+/// Settings → Model → Model source.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ModelSource {
+    /// A GGUF model on llama-server, which the app builds and starts.
+    #[default]
+    #[serde(rename = "local")]
+    Local,
+    /// A model on OpenRouter's API (`crate::openrouter`), paid per token.
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+}
+
+/// The model used through OpenRouter. The API key isn't here: it has a file of
+/// its own (`openrouter::api_key`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct OpenRouterSettings {
+    /// OpenRouter's model id, e.g. `qwen/qwen3-coder`.
+    pub model: Option<String>,
+    /// Per-model settings, keyed by model id.
+    pub models: BTreeMap<String, ApiModelSettings>,
+}
+
+impl OpenRouterSettings {
+    /// Settings of the selected model (defaults if it has none yet).
+    pub fn model_settings(&self) -> ApiModelSettings {
+        self.model
+            .as_ref()
+            .and_then(|m| self.models.get(m).cloned())
+            .unwrap_or_default()
+    }
+}
+
+/// Settings of one OpenRouter model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ApiModelSettings {
+    /// `None` = the model's defaults (OpenRouter passes on the provider's).
+    pub sampling: Sampling,
+    /// Reasoning effort (`None` = the model's default).
+    pub effort: Option<String>,
+    /// Most of the model's context window to use: every step sends the whole
+    /// conversation and is paid per token, so a smaller window compacts sooner and
+    /// costs less per step. `None` = the model's whole window.
+    pub max_context: Option<u64>,
 }
 
 /// Settings → Images: the GenerateImage tool and the ComfyUI behind it (`crate::comfy`).
@@ -367,6 +417,8 @@ impl Default for Config {
             web_browser: BrowserMode::Yours,
             allowed: BTreeMap::new(),
             images: ImageSettings::default(),
+            model_source: ModelSource::Local,
+            openrouter: OpenRouterSettings::default(),
         }
     }
 }

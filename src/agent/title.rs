@@ -133,7 +133,7 @@ pub fn clean_title(reply: &str) -> Option<String> {
 
 /// Ask the model for a title. `Ok(None)` = not enough to go on yet (try again later).
 pub async fn generate(
-    base_url: &str,
+    endpoint: &client::Endpoint,
     messages: &[ChatMessage],
     cancel: &CancellationToken,
 ) -> Result<Option<String>> {
@@ -146,23 +146,21 @@ pub async fn generate(
             "<conversation>\n{text}\n</conversation>\n\n{INSTRUCTIONS}"
         )),
     ];
+    // An OpenRouter model that always thinks (its least effort isn't "none")
+    // spends part of the cap on that.
+    let thinks_anyway = endpoint.least_effort.as_deref().is_some_and(|e| e != "none");
     let sampling = crate::config::Sampling {
         temperature: Some(0.3),
-        max_tokens: Some(256),
+        max_tokens: Some(if thinks_anyway { 2048 } else { 256 }),
         ..Default::default()
     };
     let call = client::stream_chat(
-        base_url,
+        endpoint,
         ChatRequest {
             messages: &req,
             tools: &[],
             sampling: &sampling,
-            // No thinking: Qwen-style templates read `enable_thinking`, gpt-oss-style
-            // ones `reasoning_effort`; each ignores the other.
-            template_kwargs: Some(serde_json::json!({
-                "enable_thinking": false,
-                "reasoning_effort": "low",
-            })),
+            thinking: client::Thinking::Least,
             // A template that thinks anyway stops in time to leave room for the
             // title in the token cap.
             reasoning_budget: Some(128),
