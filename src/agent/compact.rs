@@ -95,6 +95,13 @@ pub struct Compaction {
     /// verbatim lose theirs when compacting (`0` in sessions from before this).
     #[serde(default)]
     pub thinking_before: usize,
+    /// What writing the summary cost on OpenRouter (US dollars; 0 locally).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cost: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -785,7 +792,8 @@ pub fn summary_limits(n_ctx: u64, ratio: f64) -> SummaryLimits {
 }
 
 /// Ask the model for a summary of `messages` (optionally building on a previous
-/// one). A summary that is malformed or too long is asked for once more.
+/// one). A summary that is malformed or too long is asked for once more. Also
+/// returns what the requests cost (OpenRouter).
 #[allow(clippy::too_many_arguments)]
 pub async fn summarize(
     endpoint: &crate::llama::client::Endpoint,
@@ -796,8 +804,9 @@ pub async fn summarize(
     focus: Option<&str>,
     thinking: crate::llama::client::Thinking,
     cancel: &CancellationToken,
-) -> Result<String> {
+) -> Result<(String, f64)> {
     let limits = summary_limits(n_ctx, ratio);
+    let mut cost = 0.0;
     let text = transcript(messages, previous, limits.transcript_chars);
     let max_summary = limits.summary_chars;
     let mut instructions = SUMMARY_INSTRUCTIONS.to_string();
@@ -818,7 +827,7 @@ pub async fn summarize(
             ChatMessage::system(SUMMARY_SYSTEM),
             ChatMessage::user(format!("<conversation>\n{text}\n</conversation>\n\n{ins}")),
         ];
-        let (msg, _, _) = client::stream_chat(
+        let (msg, usage, _) = client::stream_chat(
             endpoint,
             ChatRequest {
                 messages: &req,
@@ -836,11 +845,12 @@ pub async fn summarize(
             |_| {},
         )
         .await?;
+        cost += usage.and_then(|u| u.cost).unwrap_or(0.0);
         let summary = strip_thinking(msg.content.as_deref().unwrap_or(""))
             .trim()
             .to_string();
         match valid_summary(&summary, max_summary) {
-            Ok(()) => return Ok(summary),
+            Ok(()) => return Ok((summary, cost)),
             Err(e) => last_err = e,
         }
     }
@@ -909,6 +919,7 @@ mod tests {
             restored: Vec::new(),
             focus: None,
             thinking_before: 0,
+            cost: 0.0,
         }
     }
 

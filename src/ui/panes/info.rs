@@ -32,7 +32,15 @@ pub fn InfoPane() -> Element {
         }
     }));
     let server = app.server.read().clone();
+    let (on_api, api_model) = {
+        let c = app.config.read();
+        (c.model_source == crate::config::ModelSource::OpenRouter, c.openrouter.model.clone())
+    };
     let (dot, server_text) = match &server {
+        ServerStatus::Starting(s) if on_api => ("dot-busy", s.clone()),
+        ServerStatus::Error(e) if on_api => ("dot-err", e.clone()),
+        ServerStatus::Ready { model, .. } if on_api => ("dot-ok", model.clone()),
+        _ if on_api => ("dot-idle", api_model.clone().unwrap_or_else(|| "No OpenRouter model chosen".into())),
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
         ServerStatus::Starting(s) => ("dot-busy", s.clone()),
         ServerStatus::Ready { model, .. } => ("dot-ok", model.clone()),
@@ -84,6 +92,7 @@ pub fn InfoPane() -> Element {
         }
     }
     let todos = session.todos.clone();
+    let cost = session.cost;
     let installed = app.build.read().installed.clone();
     // Working-tree changes (git), refreshed as the conversation moves on.
     let n_msgs = session.messages.len();
@@ -131,8 +140,12 @@ pub fn InfoPane() -> Element {
                     span { class: "ellipsis", "{server_text}" }
                     span { class: "dot {dot}" }
                 }
-                div { class: "info-row muted small", Icon { name: "llama", size: 17 }
-                    span { "llama.cpp " span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" } }
+                if on_api {
+                    div { class: "info-row muted small", Icon { name: "globe", size: 17 } span { "OpenRouter" } }
+                } else {
+                    div { class: "info-row muted small", Icon { name: "llama", size: 17 }
+                        span { "llama.cpp " span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" } }
+                    }
                 }
             }
             section { class: "info-sec",
@@ -146,6 +159,12 @@ pub fn InfoPane() -> Element {
                 div { class: "muted small", id: "ctx-size", title: "{ctx_tip}", "{ctx_text}" }
                 if let Some((text, tip)) = speed {
                     div { class: "muted small", id: "gen-speed", title: "{tip}", "{text}" }
+                }
+                if on_api || cost > 0.0 {
+                    div { class: "muted small", id: "session-cost",
+                        title: "What this session's requests cost on OpenRouter: the agent's steps, subagents, summaries and the title. Free models cost nothing.",
+                        "{money(cost)} spent on OpenRouter"
+                    }
                 }
             }
             if !todos.is_empty() {
@@ -211,4 +230,9 @@ pub fn InfoPane() -> Element {
             }
         }
     }
+}
+
+/// $0.0041, $1.23.
+fn money(c: f64) -> String {
+    if c > 0.0 && c < 0.01 { format!("${c:.4}") } else { format!("${c:.2}") }
 }

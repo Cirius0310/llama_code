@@ -131,14 +131,15 @@ pub fn clean_title(reply: &str) -> Option<String> {
     Some(first.to_uppercase().chain(chars).collect())
 }
 
-/// Ask the model for a title. `Ok(None)` = not enough to go on yet (try again later).
+/// Ask the model for a title, and what that cost (OpenRouter). No title = not
+/// enough to go on yet (try again later).
 pub async fn generate(
     endpoint: &client::Endpoint,
     messages: &[ChatMessage],
     cancel: &CancellationToken,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, f64)> {
     let Some(text) = title_input(messages) else {
-        return Ok(None);
+        return Ok((None, 0.0));
     };
     let req = vec![
         ChatMessage::system(SYSTEM),
@@ -168,11 +169,12 @@ pub async fn generate(
         cancel,
         |_| {},
     );
-    let (msg, _, _) = match tokio::time::timeout(Duration::from_secs(90), call).await {
+    let (msg, usage, _) = match tokio::time::timeout(Duration::from_secs(90), call).await {
         Ok(r) => r?,
         Err(_) => bail!("timed out"),
     };
-    Ok(clean_title(msg.content.as_deref().unwrap_or("")))
+    let cost = usage.and_then(|u| u.cost).unwrap_or(0.0);
+    Ok((clean_title(msg.content.as_deref().unwrap_or("")), cost))
 }
 
 #[cfg(test)]

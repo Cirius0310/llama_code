@@ -149,6 +149,18 @@ pub enum ServerStatus {
 /// picked the last time; `None` for an automatic size never seen yet.
 pub fn ctx_window(server: &ServerStatus, cfg: &Config) -> Option<(u64, bool)> {
     use crate::config::CtxGuess;
+    if cfg.model_source == crate::config::ModelSource::OpenRouter {
+        // The model's window (or the user's limit), from OpenRouter's list.
+        return match server {
+            ServerStatus::Ready { n_ctx: Some(n), .. } => Some((*n, true)),
+            _ => {
+                let m = crate::openrouter::cached_model(cfg.openrouter.model.as_deref()?)?;
+                let limit = cfg.openrouter.model_settings().max_context;
+                let n = limit.map_or(m.context_length, |l| l.min(m.context_length));
+                (n > 0).then_some((n, true))
+            }
+        };
+    }
     match (server, cfg.ctx_guess()) {
         (ServerStatus::Ready { n_ctx: Some(n), .. } | ServerStatus::Paused { n_ctx: Some(n), .. }, _) => {
             Some((*n, true))

@@ -29,6 +29,7 @@ pub fn TitleBar() -> Element {
     // Unloading is for a loaded model that no run is using.
     let running = *app.running.read();
     let loaded = matches!(*app.server.read(), ServerStatus::Ready { .. });
+    let local = app.config.read().model_source == crate::config::ModelSource::Local;
     let (can_unload, unload_tip) = match (running, loaded) {
         (true, _) => (false, "A run is using the model: stop it first"),
         (false, false) => (false, "No model is loaded"),
@@ -161,9 +162,12 @@ pub fn TitleBar() -> Element {
                     MenuItem { label: "Background tasks", checked: tasks_open, onclick: move |_| { let o = *app.tasks_open.peek(); if o { app.tasks_open.set(false) } else { app.open_tasks(None) } } }
                     MenuSeparator {}
                     MenuItem { label: "Close pane", onclick: move |_| { app.pane.set(None); app.tasks_open.set(false); } }
-                    MenuSeparator {}
-                    MenuItem { label: "Unload model", disabled: !can_unload, title: unload_tip,
-                        onclick: move |_| actions::unload_model(app, core.clone()) }
+                    // OpenRouter's models aren't loaded here: nothing to unload.
+                    if local {
+                        MenuSeparator {}
+                        MenuItem { label: "Unload model", disabled: !can_unload, title: unload_tip,
+                            onclick: move |_| actions::unload_model(app, core.clone()) }
+                    }
                 }
                 div { class: "win-controls",
                     button { class: "win-btn", title: "Minimize", onclick: move |_| w_min.window.set_minimized(true), Icon { name: "minimize", size: 17 } }

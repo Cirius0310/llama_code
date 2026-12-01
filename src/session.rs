@@ -29,6 +29,10 @@ pub struct Session {
     pub always_allow: HashSet<String>,
     #[serde(default)]
     pub last_usage: Option<Usage>,
+    /// What this session's requests cost on OpenRouter so far, in US dollars (the
+    /// agent's steps, subagents, summaries, the title).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cost: f64,
     /// Context compactions, oldest first (the last one is in effect).
     #[serde(default)]
     pub compactions: Vec<crate::agent::compact::Compaction>,
@@ -90,6 +94,7 @@ impl Session {
             todos: Vec::new(),
             always_allow: HashSet::new(),
             last_usage: None,
+            cost: 0.0,
             compactions: Vec::new(),
             model: None,
             pinned: false,
@@ -238,6 +243,10 @@ pub fn make_title(text: &str) -> String {
         t.push('…');
     }
     if t.is_empty() { "Untitled".into() } else { t }
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 #[cfg(test)]

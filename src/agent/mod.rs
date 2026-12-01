@@ -317,6 +317,7 @@ pub async fn compact_messages(
             focus: job.focus.map(str::to_string),
             // The messages kept verbatim go without their thinking.
             thinking_before: job.messages.len(),
+            cost: 0.0,
         };
         let fits = size(&c) as f64 <= compact::after_target() * n;
         plan = Some(c);
@@ -358,7 +359,7 @@ pub async fn compact_messages(
         (n * 0.06 / job.ratio) as usize,
         (room / job.ratio) as usize,
     );
-    c.summary = compact::summarize(
+    (c.summary, c.cost) = compact::summarize(
         job.endpoint,
         &job.messages[start..c.at],
         job.previous.map(|p| p.summary.as_str()),
@@ -1983,6 +1984,7 @@ mod tests {
             restored: Vec::new(),
             focus: None,
             thinking_before: 0,
+            cost: 0.0,
         });
         assert_eq!(kind(plan_note(&run, true)).as_deref(), Some(client::PLAN_ON));
         // An approved plan ends plan mode: nothing to say once it's off.

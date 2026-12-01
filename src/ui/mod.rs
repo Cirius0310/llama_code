@@ -340,6 +340,8 @@ fn Banner() -> Element {
         let v = !b.read().show_log;
         b.write().show_log = v;
     };
+    // OpenRouter runs without llama.cpp: no reminders to build or update it.
+    let local = app.config.read().model_source == crate::config::ModelSource::Local;
     let content = if s.building {
         rsx! {
             div { class: "strip",
@@ -357,7 +359,7 @@ fn Banner() -> Element {
                 button { class: "btn small ghost", onclick: move |_| b.write().error = None, "Dismiss" }
             }
         }
-    } else if s.installed.is_none() {
+    } else if s.installed.is_none() && local {
         rsx! {
             div { class: "strip",
                 span { class: "strip-text", "llama.cpp isn't built yet. Build the latest commit to run models." }
@@ -367,6 +369,7 @@ fn Banner() -> Element {
     } else if let (Some(r), Some(i)) = (&s.remote, &s.installed)
         && r != i
         && !s.dismissed
+        && local
     {
         rsx! {
             div { class: "strip",

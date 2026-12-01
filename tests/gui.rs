@@ -3486,6 +3486,27 @@ fn openrouter_run() {
         "sent back whole and unchanged"
     );
     assert!(asst.get("reasoning_content").is_none());
+
+    // OpenRouter, not llama-server, in the sidebar and the session details, with
+    // what the run cost (the title's request reported none).
+    assert!(h.js_bool("document.querySelector('.side-footer-text').textContent === 'Model'"), "short name");
+    assert!(h.js_bool("!!document.querySelector('.side-footer .dot-ok')"));
+    assert!(h.js_bool("document.querySelector('.side-footer-sub').textContent === 'OpenRouter'"));
+    if !h.js_bool("!!document.querySelector('.info-pane')") {
+        h.click(".tb-btn[title='Session details']");
+    }
+    h.wait_js("details", "!!document.querySelector('#session-cost')", 5);
+    assert!(h.js_bool("document.querySelector('#session-cost').textContent === '$0.0035 spent on OpenRouter'"));
+    assert!(h.js_bool("document.querySelector('#ctx-size').textContent === '3112 of 40960 tokens'"), "the model's window");
+    assert!(h.js_bool("[...document.querySelectorAll('.info-pane .info-row')].some(r => r.textContent === 'OpenRouter')"));
+    assert!(!h.js_bool("document.querySelector('.info-pane').textContent.includes('llama')"));
+    h.screenshot("details");
+    // Nothing of OpenRouter's is loaded here: no "Unload model".
+    h.click(".tb-btn[title=More]");
+    h.wait_js("more menu", "!!document.querySelector('[data-menu=more-menu] .menu-item')", 5);
+    assert!(!h.js_bool("[...document.querySelectorAll('[data-menu=more-menu] .menu-item')].some(e => e.textContent === 'Unload model')"));
+    h.click(".tb-btn[title=More]");
+
     // The session keeps the readable thinking for the transcript and the details
     // for the next request.
     let file = std::fs::read_dir(&h.sessions)
@@ -3499,6 +3520,7 @@ fn openrouter_run() {
     let stored = session["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
     assert_eq!(stored["reasoning_content"], "Let me read calc.py first.");
     assert_eq!(stored["reasoning_details"][0]["signature"], "SIG");
+    assert!((session["cost"].as_f64().unwrap() - 0.0035).abs() < 1e-9, "{}", session["cost"]);
 }
 
 #[test]

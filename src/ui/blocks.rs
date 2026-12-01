@@ -731,6 +731,7 @@ mod tests {
             restored: Vec::new(),
             focus: None,
             thinking_before: 0,
+            cost: 0.0,
         };
         let with_divider = build(
             &msgs,

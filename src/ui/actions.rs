@@ -523,7 +523,14 @@ fn start_run(live: Live, core: Arc<Core>) {
                         let _ = s.save();
                     });
                 }
-                AgentEvent::Subagent { call, update } => live.run(|w| {
+                AgentEvent::Subagent { call, update } => {
+                    // Its requests are paid like the main agent's.
+                    if let SubUpdate::Usage(u) = &update
+                        && let Some(c) = u.cost
+                    {
+                        live.session(|s| s.cost += c);
+                    }
+                    live.run(|w| {
                     let s = w.subagents.entry(call).or_default();
                     match update {
                         SubUpdate::Message(m) => s.messages.push(m),
@@ -541,12 +548,16 @@ fn start_run(live: Live, core: Arc<Core>) {
                         SubUpdate::Usage(u) => s.tokens = u.prompt_tokens + u.completion_tokens,
                         SubUpdate::Status(st) => s.status = st,
                     }
-                }),
+                    })
+                }
                 AgentEvent::Todos(t) => live.session(|s| s.todos = t),
                 AgentEvent::TaskNotice(m) | AgentEvent::Note(m) => {
                     live.session(|s| s.messages.push(m))
                 }
-                AgentEvent::Usage(u) => live.session(|s| s.last_usage = Some(u.keep_speed(s.last_usage))),
+                AgentEvent::Usage(u) => live.session(|s| {
+                    s.cost += u.cost.unwrap_or(0.0);
+                    s.last_usage = Some(u.keep_speed(s.last_usage));
+                }),
                 AgentEvent::Compacting => live.run(|w| {
                     w.new_phase();
                     w.status = Some("Compacting conversation".into());
@@ -557,6 +568,7 @@ fn start_run(live: Live, core: Arc<Core>) {
                         s.last_usage = Some(
                             crate::llama::client::Usage::new(c.tokens_after, 0).keep_speed(s.last_usage),
                         );
+                        s.cost += c.cost;
                         s.compactions.push(c);
                     });
                 }
@@ -676,21 +688,22 @@ fn generate_title(app: AppState, session_id: String, endpoint: crate::llama::cli
         })
         .await;
         TITLES_IN_FLIGHT.lock().unwrap().retain(|i| i != &session_id);
-        let title = match res {
+        let (title, cost) = match res {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
                 eprintln!("session title: {e}");
-                None
+                (None, 0.0)
             }
             Err(e) => {
                 eprintln!("session title: {e}");
-                None
+                (None, 0.0)
             }
         };
         let mut app = app;
         update_session(app, &session_id, |s| {
+            s.cost += cost;
             if s.title_kind != TitleKind::FirstMessage || s.is_empty() {
-                return false;
+                return cost > 0.0;
             }
             s.title_attempts = s.title_attempts.saturating_add(1);
             if let Some(t) = &title {
@@ -1749,6 +1762,7 @@ fn compact(live: Live, core: Arc<Core>, focus: Option<String>) {
             Ok(Some(c)) => {
                 live.session(|s| {
                     s.last_usage = Some(crate::llama::client::Usage::new(c.tokens_after, 0).keep_speed(s.last_usage));
+                    s.cost += c.cost;
                     s.compactions.push(c);
                     let _ = s.save();
                 });

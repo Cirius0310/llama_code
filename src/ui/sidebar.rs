@@ -50,7 +50,22 @@ pub fn Sidebar() -> Element {
     let server = app.server.read().clone();
     let installed = app.build.read().installed.clone();
     let tuning = app.tune.read().running();
+    let (source, api_model) = {
+        let c = app.config.read();
+        (c.model_source, c.openrouter.model.clone())
+    };
+    let on_api = source == crate::config::ModelSource::OpenRouter;
+    let api_name = api_model.as_deref().map(|id| {
+        crate::openrouter::cached_model(id)
+            .map(|m| m.short_name().to_string())
+            .unwrap_or_else(|| id.to_string())
+    });
     let (dot, server_label) = match &server {
+        // OpenRouter: the model, and whether the last request got through.
+        ServerStatus::Starting(_) if on_api => ("dot-busy", "Connecting to OpenRouter…".to_string()),
+        ServerStatus::Error(_) if on_api => ("dot-err", "OpenRouter error".to_string()),
+        ServerStatus::Ready { .. } if on_api => ("dot-ok", api_name.clone().unwrap_or_default()),
+        _ if on_api => ("dot-idle", api_name.clone().unwrap_or_else(|| "No model chosen".into())),
         _ if tuning => ("dot-busy", "Auto-tuning…".to_string()),
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
         ServerStatus::Starting(_) => ("dot-busy", "Starting llama-server…".to_string()),
@@ -125,8 +140,12 @@ pub fn Sidebar() -> Element {
                     span { class: "side-footer-text", "{server_label}" }
                 }
                 div { class: "side-footer-sub",
-                    "llama.cpp "
-                    span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" }
+                    if on_api {
+                        "OpenRouter"
+                    } else {
+                        "llama.cpp "
+                        span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" }
+                    }
                 }
             }
         }
