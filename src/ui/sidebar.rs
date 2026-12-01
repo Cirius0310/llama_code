@@ -15,8 +15,13 @@ use crate::session::SessionSummary;
 const PER_GROUP: usize = 5;
 
 /// Sessions matching `filter`: the pinned ones, then the rest grouped by project
-/// (both keep the list's order, newest first).
-fn group_sessions(list: &[SessionSummary], filter: &str) -> (Vec<SessionSummary>, Vec<(PathBuf, Vec<SessionSummary>)>) {
+/// (both keep the list's order, newest first). Sessions without a folder work in
+/// their scratchpads, under `no_folder`: they share one group, keyed by it.
+fn group_sessions(
+    list: &[SessionSummary],
+    filter: &str,
+    no_folder: &std::path::Path,
+) -> (Vec<SessionSummary>, Vec<(PathBuf, Vec<SessionSummary>)>) {
     let filter = filter.trim().to_lowercase();
     let mut pinned = Vec::new();
     let mut groups: Vec<(PathBuf, Vec<SessionSummary>)> = Vec::new();
@@ -28,9 +33,10 @@ fn group_sessions(list: &[SessionSummary], filter: &str) -> (Vec<SessionSummary>
             pinned.push(s.clone());
             continue;
         }
-        match groups.iter_mut().find(|(p, _)| p == &s.project) {
+        let key = if s.project.starts_with(no_folder) { no_folder } else { s.project.as_path() };
+        match groups.iter_mut().find(|(p, _)| p == key) {
             Some((_, v)) => v.push(s.clone()),
-            None => groups.push((s.project.clone(), vec![s.clone()])),
+            None => groups.push((key.to_path_buf(), vec![s.clone()])),
         }
     }
     (pinned, groups)
@@ -46,7 +52,7 @@ pub fn Sidebar() -> Element {
     let mut collapsed = use_signal(HashSet::<PathBuf>::new);
     let mut expanded = use_signal(HashSet::<PathBuf>::new);
     let renaming = use_signal(|| None::<(String, String)>);
-    let (pinned, groups) = group_sessions(&app.sessions.read(), &query.read());
+    let (pinned, groups) = group_sessions(&app.sessions.read(), &query.read(), &crate::scratch::root());
     let server = app.server.read().clone();
     let installed = app.build.read().installed.clone();
     let tuning = app.tune.read().running();
@@ -108,18 +114,28 @@ pub fn Sidebar() -> Element {
                 }
                 for (project, items) in groups.into_iter() {
                     {
-                        let name = project.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| project.display().to_string());
+                        let name = actions::folder_name(&project);
+                        let path = if crate::scratch::is_no_folder(&project) { "Sessions without a project folder".to_string() } else { project.display().to_string() };
                         let is_collapsed = collapsed.read().contains(&project);
                         let show_all = expanded.read().contains(&project) || !query.read().is_empty();
                         let total = items.len();
                         let p1 = project.clone();
                         let p2 = project.clone();
+                        let p3 = project.clone();
                         rsx! {
                             div { key: "{project.display()}", class: "side-group",
-                                button { class: "group-label", title: "{project.display()}",
-                                    onclick: move |_| { let mut c = collapsed.write(); if !c.remove(&p1) { c.insert(p1.clone()); } },
-                                    span { "{name}" }
-                                    Icon { name: if is_collapsed { "chevron-right" } else { "chevron-down" }, size: 14 }
+                                // Like Claude's: the folder's name folds the group, and a
+                                // + at the right starts a new session in that folder.
+                                div { class: "group-head",
+                                    button { class: "group-label", title: "{path}",
+                                        onclick: move |_| { let mut c = collapsed.write(); if !c.remove(&p1) { c.insert(p1.clone()); } },
+                                        span { class: "group-name", "{name}" }
+                                        Icon { name: if is_collapsed { "chevron-right" } else { "chevron-down" }, size: 14 }
+                                    }
+                                    button { class: "group-add", title: "New session in {name}", "aria-label": "New session in {name}",
+                                        onclick: move |_| actions::new_session(app, Some(p3.clone())),
+                                        Icon { name: "plus", size: 16 }
+                                    }
                                 }
                                 if !is_collapsed {
                                     for s in items.into_iter().take(if show_all { usize::MAX } else { PER_GROUP }) {
@@ -300,13 +316,29 @@ mod tests {
             summary("c", "Parser tests", "/p1", false),
             summary("d", "Parser pinned", "/p2", true),
         ];
-        let (pinned, groups) = group_sessions(&list, "");
+        let none = std::path::Path::new("/s/scratch");
+        let (pinned, groups) = group_sessions(&list, "", none);
         assert_eq!(pinned.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "d"]);
         assert_eq!(groups.len(), 1, "/p2 has only pinned sessions");
         assert_eq!(groups[0].1.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
 
-        let (pinned, groups) = group_sessions(&list, "parser");
+        let (pinned, groups) = group_sessions(&list, "parser", none);
         assert_eq!(pinned.len(), 1);
         assert_eq!(groups[0].1.len(), 2);
+    }
+
+    #[test]
+    fn sessions_without_a_folder_share_a_group() {
+        let none = std::path::Path::new("/s/scratch");
+        let list = vec![
+            summary("a", "Chat", "/s/scratch/a", false),
+            summary("b", "Parser", "/p1", false),
+            summary("c", "Other chat", "/s/scratch/c", false),
+        ];
+        let (_, groups) = group_sessions(&list, "", none);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0, none);
+        assert_eq!(groups[0].1.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(groups[1].0, std::path::Path::new("/p1"));
     }
 }

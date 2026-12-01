@@ -41,6 +41,56 @@ pub async fn git_branch(project: &Path) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// The branch checked out in `project` and its local branches, or None outside
+/// a git repository. A scratchpad ("No folder") is never treated as one, even
+/// when the sessions folder sits inside a repository.
+pub async fn git_branches(project: &Path) -> Option<(String, Vec<String>)> {
+    if crate::scratch::is_no_folder(project) {
+        return None;
+    }
+    // Works before the first commit too; empty while HEAD is detached.
+    let current = match git(project, &["branch", "--show-current"]).await?.trim() {
+        "" => git(project, &["rev-parse", "--short", "HEAD"]).await?.trim().to_string(),
+        b => b.to_string(),
+    };
+    let list = git(project, &["branch", "--format=%(refname:short)"]).await?;
+    let mut branches: Vec<String> = list
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('('))
+        .map(String::from)
+        .collect();
+    if branches.is_empty() {
+        // A repository with no commits yet still has its branch name.
+        branches.push(current.clone());
+    }
+    Some((current, branches))
+}
+
+/// Check out `branch` in `project`; git's own message when it refuses (changes
+/// that would be overwritten, for one).
+pub async fn git_switch(project: &Path, branch: &str) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(project)
+        .args(["switch", "--", branch])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let msg = err
+        .lines()
+        .map(|l| l.trim().trim_start_matches("error:").trim_start_matches("fatal:").trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("hint:"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Err(if msg.is_empty() { "git switch failed".into() } else { msg })
+}
+
 /// Split a multi-file `git diff` into per-file diffs.
 pub fn split_git_diff(text: &str) -> Vec<FileDiff> {
     let mut out = Vec::new();

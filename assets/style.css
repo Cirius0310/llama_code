@@ -123,6 +123,14 @@ a.link { color: var(--clay); cursor: pointer; }
 .side-group { margin-bottom: 18px; display: flex; flex-direction: column; gap: 2px; }
 .group-label { display: flex; align-items: center; gap: 5px; color: var(--side-label); font-size: 13px; padding: 4px 10px 7px; }
 .group-label:hover { color: var(--text-2); }
+/* A project's header: its name folds the group, + starts a session there (Claude's: 31px, the + shown while the sidebar is hovered). */
+.group-head { display: flex; align-items: center; height: 31px; padding-right: 4px; border-radius: 8px; }
+.group-head:hover { background: var(--side-hover); }
+.group-head .group-label { flex: 1; min-width: 0; align-self: stretch; padding: 0 10px; }
+.group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.group-add { width: 24px; height: 24px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; color: var(--side-label); opacity: 0; }
+.sidebar:hover .group-add, .group-add:focus-visible { opacity: 1; }
+.group-add:hover { background: var(--side-active); color: var(--text); }
 .side-session { position: relative; display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 6px 0 10px; border-radius: 8px; cursor: pointer; color: var(--text); font-size: 14px; }
 .side-session:hover { background: var(--side-hover); }
 .side-session.active { background: var(--side-active); }
@@ -526,7 +534,8 @@ a.link { color: var(--clay); cursor: pointer; }
 .cmp-meta { display: flex; min-width: 0; height: 25px; justify-content: flex-end; align-items: center; gap: 4px; padding: 0 10px; font-size: 14px; }
 .meta-btn { display: inline-flex; align-items: center; gap: 8px; color: var(--text); padding: 2px 6px; border-radius: 6px; white-space: nowrap; min-width: 0; max-width: 340px; }
 .meta-btn > span:first-child { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.meta-folder { margin-right: auto; gap: 7px; }
+.meta-folder-wrap { margin-right: auto; min-width: 0; display: flex; }
+.meta-folder { gap: 7px; }
 .meta-folder > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .meta-folder .icon { color: var(--text-2); }
 .cmp-meta .popover-anchor, .cmp-meta .popover-trigger { min-width: 0; }
@@ -827,6 +836,21 @@ select.input { appearance: none; -webkit-appearance: none; }
 .menu-sub .submenu { display: none; position: absolute; right: calc(100% + 6px); bottom: -6px; background: var(--menu); border: 1px solid var(--menu-line); border-radius: 14px; padding: 6px; box-shadow: var(--shadow); min-width: 210px; flex-direction: column; z-index: 41; }
 .menu-sub:hover .submenu, .menu-sub:focus-within .submenu { display: flex; }
 .menu-sub:hover > .sub-trigger { background: var(--menu-hover); }
+/* Opening to the right, with a bridge over the gap so the pointer keeps it open. */
+.menu-sub .submenu.right { right: auto; left: calc(100% + 10px); max-height: 320px; overflow-y: auto; }
+.menu-sub .sub-trigger.bridge { position: relative; }
+.menu-sub .sub-trigger.bridge::after { content: ""; position: absolute; left: 100%; top: 0; bottom: 0; width: 18px; }
+
+/* Folder menu under a new session's composer (Claude's: 236px, the search field over a full-width line). */
+.menu[data-menu="folder-menu"] { width: 236px; min-width: 236px; padding: 0 6px 6px; }
+.folder-menu { display: flex; flex-direction: column; }
+.folder-search-row { display: flex; align-items: center; height: 40px; margin: 0 -6px 4px; padding: 0 16px; border-bottom: 1px solid var(--menu-sep); }
+.folder-search { flex: 1; min-width: 0; background: none; border: none; outline: none; padding: 0; color: var(--text); font-size: 15px; }
+.folder-search::placeholder { color: var(--menu-muted); }
+.folder-menu .menu-sep { margin: 4px 10px; }
+.folder-none { padding: 6px 10px; }
+.folder-branch-name { color: var(--menu-muted); overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
+.folder-branch .sub-trigger > .icon { color: var(--menu-muted); margin-right: -4px; }
 
 /* ---------- Image attachments ---------- */
 .composer { flex-direction: column; align-items: stretch; }

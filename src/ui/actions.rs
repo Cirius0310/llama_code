@@ -990,12 +990,11 @@ pub fn set_mode(app: AppState, core: &Core, m: PermissionMode) {
 pub fn new_session(app: AppState, project: Option<PathBuf>) {
     let mut app = app;
     let project = project.unwrap_or_else(|| app.default_project());
-    {
-        let mut cfg = app.config.write();
-        cfg.add_recent_project(project.clone());
+    if !crate::scratch::is_no_folder(&project) {
+        app.config.write().add_recent_project(project.clone());
+        app.save_config();
     }
-    app.save_config();
-    let s = Session::new(project);
+    let s = empty_session(project);
     let id = s.id.clone();
     let _ = show_session(app, &id, move || Ok(s));
     app.view.set(View::Chat);
@@ -1033,9 +1032,15 @@ pub fn delete_session(app: AppState, id: &str) {
     if app.parked.peek().as_ref().is_some_and(|p| p.session.id == id) {
         app.parked.set(None);
     }
+    // Rules allowed for a session without a folder were kept for its scratchpad.
+    let key = crate::scratch::dir(id).to_string_lossy().to_string();
+    if app.config.peek().allowed.contains_key(&key) {
+        app.config.write().allowed.remove(&key);
+        app.save_config();
+    }
     if app.session.peek().id == id {
         let project = app.session.peek().project.clone();
-        app.session.set(Session::new(project));
+        app.session.set(empty_session(project));
         app.run.set(RunState::default());
         app.queue.set(Vec::new());
     }
@@ -1057,15 +1062,44 @@ pub fn pick_project(app: AppState) {
 }
 
 /// Work in `path`: the empty session shown takes it as its folder, else a new
-/// session starts there.
+/// session starts there. A scratchpad's path stands for "No folder".
 pub fn set_project(mut app: AppState, path: PathBuf) {
-    if app.session.read().is_empty() && !*app.running.peek() {
+    if !app.session.read().is_empty() || *app.running.peek() {
+        new_session(app, Some(path));
+    } else if crate::scratch::is_no_folder(&path) {
+        let id = app.session.peek().id.clone();
+        app.session.write().project = crate::scratch::ensure(&id);
+    } else {
         app.session.write().project = path.clone();
         app.config.write().add_recent_project(path);
         app.save_config();
-    } else {
-        new_session(app, Some(path));
     }
+}
+
+/// Work without a project folder (the folder menu's "No folder").
+pub fn set_no_folder(app: AppState) {
+    set_project(app, crate::scratch::root());
+}
+
+/// A new, empty session in `project`. One without a folder works in its own
+/// scratchpad, made at once so the Terminal and Files panes can open it.
+fn empty_session(project: PathBuf) -> Session {
+    if !crate::scratch::is_no_folder(&project) {
+        return Session::new(project);
+    }
+    let mut s = Session::new(PathBuf::new());
+    s.project = crate::scratch::ensure(&s.id);
+    s
+}
+
+/// How a session's folder is named: its last part, or "No folder".
+pub fn folder_name(path: &std::path::Path) -> String {
+    if crate::scratch::is_no_folder(path) {
+        return "No folder".into();
+    }
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 pub fn check_updates(app: AppState) {
@@ -1588,6 +1622,12 @@ pub fn fork_session(app: AppState, id: &str) {
         Ok(s) => {
             let mut f = s.fork();
             file_history::copy_all(&s.id, &f.id);
+            // Without a project folder the work is in the scratchpad: the fork
+            // gets a copy of it as its own folder.
+            if crate::scratch::is_no_folder(&s.project) {
+                crate::scratch::copy(&s.id, &f.id);
+                f.project = crate::scratch::dir(&f.id);
+            }
             if let Err(e) = f.save() {
                 app.run.write().error = Some(format!("Could not fork session: {e}"));
                 return;

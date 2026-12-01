@@ -331,7 +331,7 @@ pub fn Composer() -> Element {
                 }
             }
             div { class: "cmp-meta",
-                FolderButton {}
+                FolderMenu {}
                 ModelMenu {}
                 ModeMenu {}
                 ContextRing {}
@@ -340,26 +340,203 @@ pub fn Composer() -> Element {
     }
 }
 
-/// A new session's folder at the left of the row under the composer (Claude
-/// shows it there too); it opens the folder dialog.
+/// One row of the folder menu.
+#[derive(Clone, Debug, PartialEq)]
+enum FolderChoice {
+    NoFolder,
+    Folder(PathBuf),
+}
+
+/// The rows the folder menu lists for `query`: "No folder" and the recent
+/// folders (the current one first if it fell off the list) whose name or path
+/// contains it, and a typed path to an existing folder.
+fn folder_choices(current: &std::path::Path, recent: &[PathBuf], query: &str, home: Option<&std::path::Path>) -> Vec<FolderChoice> {
+    let q = query.trim().to_lowercase();
+    let mut folders: Vec<PathBuf> = Vec::new();
+    if !crate::scratch::is_no_folder(current) && !recent.iter().any(|p| p == current) {
+        folders.push(current.to_path_buf());
+    }
+    folders.extend(recent.iter().filter(|p| p.is_dir()).cloned());
+    let mut out: Vec<FolderChoice> = Vec::new();
+    if q.is_empty() || "no folder".contains(&q) {
+        out.push(FolderChoice::NoFolder);
+    }
+    out.extend(
+        folders
+            .into_iter()
+            .filter(|p| q.is_empty() || p.to_string_lossy().to_lowercase().contains(&q))
+            .map(FolderChoice::Folder),
+    );
+    // "/some/path" or "~/code/x" typed out.
+    let typed = query.trim();
+    let typed = match (typed.strip_prefix('~'), home) {
+        (Some(rest), Some(h)) => Some(h.join(rest.trim_start_matches('/'))),
+        _ if typed.starts_with('/') => Some(PathBuf::from(typed)),
+        _ => None,
+    };
+    if let Some(p) = typed.filter(|p| p.is_dir()) {
+        // Without a trailing slash or "/./".
+        let p: PathBuf = p.components().collect();
+        if !out.contains(&FolderChoice::Folder(p.clone())) {
+            out.push(FolderChoice::Folder(p));
+        }
+    }
+    out
+}
+
+/// A new session's folder at the left of the row under the composer, with
+/// Claude's menu: a search field, "No folder", the recent folders, "Open
+/// folder…" and, in a git repository, the branch to work on.
 #[component]
-fn FolderButton() -> Element {
+fn FolderMenu() -> Element {
     let app = use_app();
-    let session = app.session.read();
-    if !session.is_empty() || (app.running)() {
+    let mut menu = app.menu;
+    let mut query = use_signal(String::new);
+    let mut branch_rev = use_signal(|| 0u32);
+    let mut switching = use_signal(|| false);
+    let (empty, project) = {
+        let s = app.session.read();
+        (s.is_empty(), s.project.clone())
+    };
+    let p2 = project.clone();
+    let git = use_resource(use_reactive!(|p2| {
+        let _ = branch_rev();
+        let p = p2.clone();
+        async move { super::panes::diff::git_branches(&p).await }
+    }));
+    if !empty || (app.running)() {
         return rsx! {};
     }
-    let path = session.project.display().to_string();
-    let name = session
-        .project
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.clone());
+    let open = menu.read().as_deref() == Some("folder-menu");
+    let path = project.display().to_string();
+    let name = actions::folder_name(&project);
+    let no_folder = crate::scratch::is_no_folder(&project);
+    // Only read the disk while the menu is open.
+    let choices = if open {
+        let recent = app.config.read().recent_projects.clone();
+        folder_choices(&project, &recent, &query.read(), dirs::home_dir().as_deref())
+    } else {
+        Vec::new()
+    };
+    let searching = !query.read().trim().is_empty();
+    // Enter picks the first match of a search.
+    let first = choices.first().cloned().filter(|_| searching);
+    let show_no_folder = choices.contains(&FolderChoice::NoFolder);
+    let folders: Vec<PathBuf> = choices
+        .iter()
+        .filter_map(|c| match c {
+            FolderChoice::Folder(p) => Some(p.clone()),
+            FolderChoice::NoFolder => None,
+        })
+        .collect();
+    let pick = move |c: FolderChoice| match c {
+        FolderChoice::NoFolder => actions::set_no_folder(app),
+        FolderChoice::Folder(p) => actions::set_project(app, p),
+    };
+    let git = git.read().clone().flatten();
+    // Another session's run working in this folder: its checkout stays put.
+    let busy = switching()
+        || (app.live.read().is_some()
+            && app.parked.read().as_ref().is_some_and(|p| p.session.project == project));
+    let tip = if busy {
+        "A session is running in this folder"
+    } else {
+        "Switch the folder's checkout to this branch"
+    };
     rsx! {
-        button { class: "meta-btn meta-folder", title: "{path}", onclick: move |_| actions::pick_project(app),
-            Icon { name: "folder", size: 16 }
-            span { "{name}" }
-            Icon { name: "chevron-down", size: 14 }
+        div { class: "meta-folder-wrap",
+            Popover { id: "folder-menu", placement: "above-left",
+                trigger: rsx! {
+                    button { class: "meta-btn meta-folder", id: "folder-btn", title: "{path}",
+                        onclick: move |_| {
+                            query.set(String::new());
+                            document::eval("setTimeout(() => document.getElementById('folder-search')?.focus(), 30)");
+                        },
+                        Icon { name: "folder", size: 16 }
+                        span { "{name}" }
+                        Icon { name: "chevron-down", size: 14 }
+                    }
+                },
+                div { class: "folder-menu",
+                    div { class: "folder-search-row", onclick: move |e: MouseEvent| e.stop_propagation(),
+                        input { class: "folder-search", id: "folder-search", placeholder: "Search folders…",
+                            autocomplete: "off", spellcheck: "false",
+                            oninput: move |e| query.set(e.value()),
+                            onkeydown: move |e: KeyboardEvent| {
+                                if e.key() == Key::Enter {
+                                    e.prevent_default();
+                                    if let Some(c) = first.clone() {
+                                        menu.set(None);
+                                        pick(c);
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    if choices.is_empty() {
+                        div { class: "menu-note muted folder-none", "No matching folders" }
+                    }
+                    if show_no_folder {
+                        MenuItem { label: "No folder", checked: no_folder,
+                            title: "Work in this session's own folder, deleted with it",
+                            onclick: move |_| pick(FolderChoice::NoFolder) }
+                    }
+                    if !searching && !folders.is_empty() {
+                        MenuSeparator {}
+                        MenuHeading { label: "Recent" }
+                    }
+                    for p in folders.into_iter() {
+                        {
+                            let label = actions::folder_name(&p);
+                            let title = p.display().to_string();
+                            let checked = p == project;
+                            rsx! {
+                                MenuItem { key: "{title}", label, title, checked,
+                                    onclick: move |_| pick(FolderChoice::Folder(p.clone())) }
+                            }
+                        }
+                    }
+                    MenuSeparator {}
+                    MenuItem { label: "Open folder…", onclick: move |_| actions::pick_project(app) }
+                    if let Some((current, branches)) = git {
+                        MenuSeparator {}
+                        div { class: "menu-sub folder-branch",
+                            div { class: "menu-item sub-trigger bridge", onclick: move |e: MouseEvent| e.stop_propagation(),
+                                span { class: "menu-label", "Branch" }
+                                span { class: "folder-branch-name", "{current}" }
+                                Icon { name: "chevron-right", size: 16 }
+                            }
+                            div { class: "submenu right",
+                                for b in branches.into_iter() {
+                                    {
+                                        let checked = b == current;
+                                        let project = project.clone();
+                                        let branch = b.clone();
+                                        rsx! {
+                                            MenuItem { key: "{b}", label: "{b}", checked, disabled: busy && !checked,
+                                                title: if checked { "" } else { tip },
+                                                onclick: move |_| {
+                                                    if checked || busy { return; }
+                                                    let (project, branch) = (project.clone(), branch.clone());
+                                                    switching.set(true);
+                                                    spawn(async move {
+                                                        if let Err(e) = super::panes::diff::git_switch(&project, &branch).await {
+                                                            let mut run = app.run;
+                                                            run.write().error = Some(format!("Could not switch to {branch}: {e}"));
+                                                        }
+                                                        switching.set(false);
+                                                        branch_rev += 1;
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -743,7 +920,47 @@ fn ContextRing() -> Element {
 
 #[cfg(test)]
 mod tests {
-    use super::split_quant;
+    use super::{FolderChoice, folder_choices, split_quant};
+
+    #[test]
+    fn folder_menu_lists_and_searches_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b, gone] = ["alpha", "beta", "gone"].map(|n| tmp.path().join(n));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let names = |v: Vec<FolderChoice>| -> Vec<String> {
+            v.into_iter()
+                .map(|c| match c {
+                    FolderChoice::NoFolder => "-".into(),
+                    FolderChoice::Folder(p) => p.file_name().unwrap().to_string_lossy().to_string(),
+                })
+                .collect()
+        };
+        let recent = vec![a.clone(), gone.clone(), b.clone()];
+        // Folders that are gone are left out; the current one is listed even
+        // when it isn't among the recent ones.
+        assert_eq!(names(folder_choices(&a, &recent, "", None)), ["-", "alpha", "beta"]);
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(names(folder_choices(&other, &recent, "", None)), ["-", "other", "alpha", "beta"]);
+        // Search by name or path, any case; "No folder" matches its own name.
+        assert_eq!(names(folder_choices(&a, &recent, "BET", None)), ["beta"]);
+        assert_eq!(names(folder_choices(&a, &recent, "no f", None)), ["-"]);
+        assert!(folder_choices(&a, &recent, "zzz", None).is_empty());
+        // A typed path to a folder, also from the home folder.
+        std::fs::create_dir_all(tmp.path().join("deep/er")).unwrap();
+        let typed = format!("{}/deep/er/", tmp.path().display());
+        assert_eq!(
+            folder_choices(&a, &recent, &typed, None),
+            [FolderChoice::Folder(tmp.path().join("deep/er"))]
+        );
+        assert_eq!(
+            folder_choices(&a, &recent, "~/deep", Some(tmp.path())),
+            [FolderChoice::Folder(tmp.path().join("deep"))]
+        );
+        // Already listed: not twice.
+        assert_eq!(folder_choices(&a, &recent, &b.display().to_string(), None).len(), 1);
+    }
 
     #[test]
     fn splits_quant_suffix() {

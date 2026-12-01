@@ -412,7 +412,12 @@ This app displays images inside the conversation, so you CAN show the user image
         std::env::consts::OS,
         chrono::Local::now().format("%Y-%m-%d"),
     );
-    if let Some(dir) = scratch {
+    if scratch == Some(project) {
+        s.push_str(
+            "\n# No project folder\n\
+This session has no project folder: the working directory is the session's own folder, which is deleted with the session. Put the files you make there, not in /tmp; Write and Edit never ask the user for permission in it. When you mention a file in it to the user, write its full absolute path.\n",
+        );
+    } else if let Some(dir) = scratch {
         s.push_str(&format!(
             "- Scratchpad directory: {}\n\n\
 # Temporary files\n\
@@ -1550,6 +1555,18 @@ mod tests {
         assert_eq!(res.messages.last().unwrap().content.as_deref(), Some("Done."));
         let summary_req = reqs.iter().find(|r| is_summary_request(r)).unwrap();
         assert!(summary_req["max_tokens"].as_u64().is_some_and(|t| t <= 8_192));
+    }
+
+    #[test]
+    fn system_prompt_without_a_project_folder() {
+        let (project, scratch) = (Path::new("/p"), Path::new("/s/scratch/id"));
+        let with = system_prompt(project, "m", Some(scratch), false);
+        assert!(with.contains("- Scratchpad directory: /s/scratch/id"));
+        assert!(!with.contains("# No project folder"));
+        let without = system_prompt(scratch, "m", Some(scratch), false);
+        assert!(without.contains("- Working directory: /s/scratch/id"));
+        assert!(without.contains("# No project folder"));
+        assert!(!without.contains("# Temporary files"), "no project to keep files out of");
     }
 
     #[test]

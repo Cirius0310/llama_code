@@ -8093,3 +8093,162 @@ fn session_details_in_sessions() {
     assert!(h.js_bool(&format!("!{details_open} && {details_button}")));
 }
 
+
+/// Like Claude's: a + on each project's header in the sidebar starts a new
+/// session in that folder, and the folder under a new session's composer opens a
+/// menu: a search field, "No folder", the recent folders, "Open folder…" and the
+/// git branch, which switches the folder's checkout.
+#[test]
+#[ignore]
+fn folder_menu_and_new_session_from_sidebar() {
+    let Some(mut h) = Harness::start("folder-menu", Opts::default()) else {
+        return;
+    };
+    let other = h.project.parent().unwrap().join("other-folder");
+    std::fs::create_dir_all(&other).unwrap();
+    let repo = h.project.clone();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let start_branch = git(&["branch", "--show-current"]);
+    git(&["branch", "feature"]);
+    h.stop_app();
+    let cfg = std::fs::read_to_string(&h.cfg_file).unwrap();
+    let one = format!("recent_projects = [{:?}]", h.project.display().to_string());
+    let two = format!(
+        "recent_projects = [{:?}, {:?}]",
+        h.project.display().to_string(),
+        other.display().to_string()
+    );
+    std::fs::write(&h.cfg_file, cfg.replacen(&one, &two, 1)).unwrap();
+    // A session in each folder, and one without a folder (in its scratchpad).
+    let none_dir = h.sessions.join("scratch").join("fm-none");
+    std::fs::create_dir_all(&none_dir).unwrap();
+    for (id, title, project, at) in [
+        ("fm-proj", "Chat in project", h.project.clone(), "10:00"),
+        ("fm-other", "Chat in other", other.clone(), "11:00"),
+        ("fm-none", "Chat without folder", none_dir.clone(), "12:00"),
+    ] {
+        let session = serde_json::json!({
+            "id": id, "title": title, "project": project,
+            "created": format!("2026-11-24T{at}:00+00:00"), "updated": format!("2026-11-24T{at}:00+00:00"),
+            "messages": [{"role": "user", "content": format!("hello {id}")}, {"role": "assistant", "content": "Hi."}]
+        });
+        std::fs::write(h.sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+    }
+    h.launch_app();
+    h.wait_js("sessions listed", "document.querySelectorAll('.side-session').length == 3", 10);
+    assert_eq!(
+        h.js("return [...document.querySelectorAll('.group-name')].map(e => e.textContent).join('|');"),
+        "No folder|other-folder|project"
+    );
+    let folder = "document.querySelector('#folder-btn')?.textContent.trim()";
+    let folder_path = "document.querySelector('#folder-btn')?.title";
+
+    // The + shows while the pointer is over the sidebar, and starts a session in
+    // that group's folder.
+    h.move_to(h.point(".group-head", Some("other-folder"), 0.3, 0.5));
+    h.wait_js("+ shown on hover", "getComputedStyle(document.querySelector('.group-add')).opacity === '1'", 5);
+    h.click_text(".side-session", "Chat in project");
+    h.wait_js("session open", "document.querySelector('.tb-title-text')?.textContent === 'Chat in project'", 5);
+    h.move_to(h.point(".group-head", Some("other-folder"), 0.3, 0.5));
+    h.screenshot("sidebar-plus");
+    h.click_at(h.point_in(".group-head", "other-folder", ".group-add"));
+    h.wait_js("new session in other-folder", &format!("{folder} === 'other-folder'"), 5);
+    assert!(h.js_bool("document.querySelector('.side-item.active')?.textContent.trim() === 'New'"));
+    assert!(h.js_bool("!!document.querySelector('.empty-card')"));
+    // The No folder group's + gives a new session its own folder.
+    h.click_at(h.point_in(".group-head", "No folder", ".group-add"));
+    h.wait_js("new session without folder", &format!("{folder} === 'No folder'"), 5);
+    let path = h.js(&format!("return {folder_path};")).as_str().unwrap_or_default().to_string();
+    let scratch = h.sessions.join("scratch");
+    assert!(path.starts_with(&scratch.display().to_string()) && !path.ends_with("fm-none"), "{path}");
+    assert!(Path::new(&path).is_dir(), "the session's folder is made at once");
+
+    // The menu, without a folder: "No folder" checked, no branch.
+    let menu = "[data-menu='folder-menu']";
+    let rows = format!("[...document.querySelectorAll(\"{menu} .folder-menu > .menu-item\")].map(e => e.textContent.trim()).join('|')");
+    let checked = format!("[...document.querySelectorAll(\"{menu} .menu-item\")].filter(e => e.querySelector('.menu-check')).map(e => e.textContent.trim()).join('|')");
+    h.click("#folder-btn");
+    h.wait_js("folder menu", &format!("!!document.querySelector(\"{menu}\")"), 5);
+    h.wait_js("search focused", "document.activeElement?.id === 'folder-search'", 5);
+    // other-folder came first in the recent ones when its + was used.
+    assert_eq!(h.js(&format!("return {rows};")), "No folder|other-folder|project|Open folder…");
+    assert_eq!(h.js(&format!("return {checked};")), "No folder");
+    assert!(h.js_bool(&format!("!document.querySelector(\"{menu} .folder-branch\")")));
+    assert!(h.js_bool(&format!("document.querySelector(\"{menu} .menu-heading\")?.textContent === 'Recent'")));
+
+    // Search, and Enter picks the first match.
+    h.type_text("oth");
+    h.wait_js("filtered", &format!("{rows} === 'other-folder|Open folder…'"), 5);
+    h.screenshot("search");
+    h.key("Return");
+    h.wait_js("picked by Enter", &format!("{folder} === 'other-folder'"), 5);
+    assert!(h.js_bool(&format!("!document.querySelector(\"{menu}\")")));
+    // Nothing matches.
+    h.click("#folder-btn");
+    h.wait_js("search focused again", "document.activeElement?.id === 'folder-search' && document.activeElement.value === ''", 5);
+    h.type_text("zzz");
+    h.wait_js("no match", &format!("document.querySelector(\"{menu} .folder-none\")?.textContent === 'No matching folders'"), 5);
+    h.key("Escape");
+    h.wait_js("closed by Escape", &format!("!document.querySelector(\"{menu}\")"), 5);
+
+    // A git folder: the branch at the bottom, the menu above the button at its left.
+    h.click("#folder-btn");
+    h.wait_js("folder menu again", &format!("!!document.querySelector(\"{menu}\")"), 5);
+    assert_eq!(h.js(&format!("return {checked};")), "other-folder");
+    h.click_text(&format!("{menu} .folder-menu > .menu-item"), "project");
+    h.wait_js("project picked", &format!("{folder} === 'project'"), 5);
+    h.click("#folder-btn");
+    h.wait_js(
+        "branch row",
+        &format!("document.querySelector(\"{menu} .folder-branch-name\")?.textContent === {start_branch:?}"),
+        5,
+    );
+    assert!(h.js_bool(&format!(
+        "(() => {{ const m = document.querySelector(\"{menu}\").getBoundingClientRect();
+                  const b = document.querySelector('#folder-btn').getBoundingClientRect();
+                  return Math.abs(m.left - b.left) < 2 && m.bottom <= b.top && m.bottom > b.top - 14 && Math.round(m.width) === 236; }})()"
+    )));
+    h.move_to(h.point(&format!("{menu} .folder-branch .sub-trigger"), None, 0.5, 0.5));
+    h.wait_js(
+        "branches shown",
+        &format!("getComputedStyle(document.querySelector(\"{menu} .submenu\")).display === 'flex'"),
+        5,
+    );
+    let branches = h.js(&format!(
+        "return [...document.querySelectorAll(\"{menu} .submenu .menu-item\")].map(e => e.textContent.trim() + (e.querySelector('.menu-check') ? '*' : '')).sort().join('|');"
+    ));
+    let mut want = [format!("{start_branch}*"), "feature".to_string()];
+    want.sort();
+    assert_eq!(branches, want.join("|"));
+    h.screenshot("branches");
+    h.click_text(&format!("{menu} .submenu .menu-item"), "feature");
+    h.wait_js("menu closed", &format!("!document.querySelector(\"{menu}\")"), 5);
+    let t = Instant::now();
+    while git(&["branch", "--show-current"]) != "feature" && t.elapsed() < Duration::from_secs(5) {
+        sleep(Duration::from_millis(50));
+    }
+    assert_eq!(git(&["branch", "--show-current"]), "feature");
+    h.click("#folder-btn");
+    h.wait_js(
+        "branch row follows",
+        &format!("document.querySelector(\"{menu} .folder-branch-name\")?.textContent === 'feature'"),
+        5,
+    );
+    // git's refusal is shown, and the checkout stays.
+    std::fs::write(h.project.join("calc.py"), "changed\n").unwrap();
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "on feature"]);
+    std::fs::write(h.project.join("calc.py"), "uncommitted\n").unwrap();
+    h.move_to(h.point(&format!("{menu} .folder-branch .sub-trigger"), None, 0.5, 0.5));
+    h.wait_js("branches shown again", &format!("getComputedStyle(document.querySelector(\"{menu} .submenu\")).display === 'flex'"), 5);
+    h.click_text(&format!("{menu} .submenu .menu-item"), &start_branch);
+    h.wait_js(
+        "switch refused",
+        &format!("document.querySelector('.transcript .error-line')?.textContent.includes('Could not switch to {start_branch}')"),
+        5,
+    );
+    assert_eq!(git(&["branch", "--show-current"]), "feature");
+    h.screenshot("refused");
+}

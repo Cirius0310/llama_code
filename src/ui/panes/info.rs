@@ -15,10 +15,7 @@ pub fn InfoPane() -> Element {
     let mut app = use_app();
     let session = app.session.read();
     let project = session.project.clone();
-    let name = project
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "/".into());
+    let name = crate::ui::actions::folder_name(&project);
     let path = project.display().to_string();
     let p2 = project.clone();
     // Re-read when the session's project changes.

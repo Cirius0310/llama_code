@@ -27,6 +27,41 @@ pub fn ensure(id: &str) -> PathBuf {
     d
 }
 
+/// Whether `path` is a scratchpad (or the folder of them all). A session with
+/// "No folder" works in its own scratchpad, so this tells it apart.
+pub fn is_no_folder(path: &Path) -> bool {
+    path.starts_with(root())
+}
+
+/// Copy session `from`'s scratchpad into `to`'s: a fork of a session without a
+/// project folder, whose work lives there. Links are copied as links.
+pub fn copy(from: &str, to: &str) {
+    let valid = |id: &str| !id.is_empty() && !id.contains(['/', '\\']) && !id.starts_with('.');
+    if !valid(from) || !valid(to) {
+        return;
+    }
+    if let Err(e) = copy_tree(&dir(from), &ensure(to)) {
+        eprintln!("scratchpad copy {from} -> {to}: {e}");
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (src, dest) = (e.path(), to.join(e.file_name()));
+        let kind = e.file_type()?;
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dest)?;
+        } else if kind.is_dir() {
+            std::fs::create_dir_all(&dest)?;
+            copy_tree(&src, &dest)?;
+        } else {
+            std::fs::copy(&src, &dest)?;
+        }
+    }
+    Ok(())
+}
+
 /// Delete session `id`'s scratchpad and everything in it.
 pub fn remove(id: &str) {
     if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
@@ -92,6 +127,21 @@ pub fn contains(dir: &Path, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_tree_keeps_folders_and_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("x.txt"), "x").unwrap();
+        std::fs::write(a.join("sub/y.txt"), "y").unwrap();
+        std::os::unix::fs::symlink("x.txt", a.join("link")).unwrap();
+        copy_tree(&a, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("x.txt")).unwrap(), "x");
+        assert_eq!(std::fs::read_to_string(b.join("sub/y.txt")).unwrap(), "y");
+        assert_eq!(std::fs::read_link(b.join("link")).unwrap(), Path::new("x.txt"));
+    }
 
     #[test]
     fn contains_resolves_links_and_refuses_dot_dot() {

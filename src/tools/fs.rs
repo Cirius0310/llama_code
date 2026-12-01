@@ -275,11 +275,12 @@ pub async fn write(args: &Value, ctx: &ToolContext) -> ToolOutput {
 }
 
 /// Where a Write or Edit to `path` keeps a copy of the file first: the
-/// session's file history, unless the file is in the scratchpad.
+/// session's file history, unless the file is in the scratchpad (of a session
+/// with a project folder: without one, the scratchpad holds its work).
 pub(crate) fn history_dir<'a>(ctx: &'a ToolContext, path: &std::path::Path) -> Option<&'a std::path::Path> {
     let dir = ctx.history.as_deref()?;
     match ctx.scratch.as_deref() {
-        Some(scratch) if crate::scratch::contains(scratch, path) => None,
+        Some(scratch) if scratch != ctx.project && crate::scratch::contains(scratch, path) => None,
         _ => Some(dir),
     }
 }

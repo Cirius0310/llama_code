@@ -157,7 +157,13 @@ with an NVIDIA GPU.
   quantizations with fit and download; `openrouter.rs` the key, the menu's models
   (`OpenRouterSettings::remember`/`forget`), the list in columns, 50 rows at a time), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
   unit-tested), `transcript.rs`, `composer.rs`, `panes/` (info, diff, terminal, files, tasks),
-  `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`). Styles: `assets/style.css` (palette in CSS variables at the top).
+  `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`).
+  Folders like Claude's: each sidebar project header has a + (`.group-add`, shown while the
+  sidebar is hovered) for a new session there; a new session's folder under the composer is
+  `composer::FolderMenu` (search over the recent folders or a typed path (`folder_choices`),
+  "No folder", "Open folder…", and in a git repository the branch: `diff::git_branches`, picking
+  one runs `git switch` (`diff::git_switch`; git's refusal goes to the error line), not while a
+  run works in that folder). Styles: `assets/style.css` (palette in CSS variables at the top).
   Icons: `ui/icons.rs` (Lucide paths; `Spinner` is the clay working indicator, a 3×3 dot grid
   whose `kind` picks its motion in `style.css`: work, think, build; `.shimmer` sweeps the status
   text beside it; keep the dots' sizes whole pixels, WebKit cuts off composited layers at
@@ -186,7 +192,10 @@ with an NVIDIA GPU.
   model's temporary files. The system prompt names it; Write/Edit inside it run without asking
   in every mode (`permissions::decide_call`; `contains` refuses `..` and resolves symlinks);
   created at run start, deleted with the session (not on a rewind to empty), scratchpads of
-  missing sessions pruned at launch; `llama_code run` uses a temp folder instead.
+  missing sessions pruned at launch; `llama_code run` uses a temp folder instead. A session with
+  "No folder" works in its own scratchpad (`scratch::is_no_folder`, `actions::empty_session`,
+  made at once): the sidebar groups them under "No folder", the system prompt says so, its files
+  get file history, a fork copies it (`scratch::copy`), and it never enters the recent folders.
 - Subagents: the Agent tool (`tools/subagent.rs`: kinds `explore` (read-only, 4k thinking budget per
   step) and `general`, refusals, brief, report) runs a child `AgentRun` (`agent/subagent.rs`, role
   `Role::Sub`) in the same server slot, with the main run's system prompt, tools and effort unchanged

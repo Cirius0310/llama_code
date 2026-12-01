@@ -255,10 +255,7 @@ fn EmptyState(project: String) -> Element {
                     {
                         let checked = f == current;
                         let title = f.display().to_string();
-                        let name = f
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| title.clone());
+                        let name = super::actions::folder_name(&f);
                         rsx! {
                             button { key: "{title}", class: "empty-folder", title: "{title}",
                                 onclick: move |_| super::actions::set_project(app, f.clone()),
