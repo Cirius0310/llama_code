@@ -120,6 +120,19 @@ impl OpenRouterSettings {
         self.recent.truncate(RECENT_API_MODELS);
     }
 
+    /// List `id` in the model menu without using it yet (at the top).
+    pub fn remember(&mut self, id: &str) {
+        if !self.recent.iter().any(|r| r == id) {
+            self.recent.insert(0, id.to_string());
+            self.recent.truncate(RECENT_API_MODELS);
+        }
+    }
+
+    /// Take `id` out of the model menu (the model in use stays listed there).
+    pub fn forget(&mut self, id: &str) {
+        self.recent.retain(|r| r != id);
+    }
+
     /// Settings of the selected model (defaults if it has none yet).
     pub fn model_settings(&self) -> ApiModelSettings {
         self.model
@@ -767,6 +780,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openrouter_menu_list() {
+        let mut o = OpenRouterSettings::default();
+        o.choose("a/one");
+        o.remember("b/two");
+        o.remember("a/one");
+        assert_eq!(o.recent, ["b/two", "a/one"], "listed once, the new one first");
+        assert_eq!(o.model.as_deref(), Some("a/one"), "remembering doesn't switch models");
+        o.forget("b/two");
+        assert_eq!(o.recent, ["a/one"]);
+        for i in 0..20 {
+            o.remember(&format!("m/{i}"));
+        }
+        assert_eq!(o.recent.len(), RECENT_API_MODELS);
+    }
 
     #[test]
     fn always_allow_rules_are_kept_per_project() {

@@ -1364,7 +1364,7 @@ fn navigation_pages_panes_and_menus() {
         let stem = m.file_stem().unwrap().to_string_lossy().to_string();
         h.wait_js(
             "model listed",
-            &format!("document.body.textContent.includes({:?})", stem),
+            &format!("[...document.querySelectorAll('#local-models .row')].some(r => r.dataset.name === {:?})", stem),
             15,
         );
     }
@@ -3354,7 +3354,8 @@ fn openrouter_model_picker() {
     assert!(h.js_bool("document.querySelector('#models-tab button.on').textContent === 'On this computer'"), "opens on the source in use");
     h.click_text("#models-tab button", "OpenRouter");
     wait_ids("newest first, tools only", &["free/coder:free", "vision/seer", "test/model"]);
-    assert!(h.js_bool("document.querySelector('#or-count').textContent === '3 of 3 models'"));
+    assert!(h.js_bool("document.querySelector('#or-count').textContent === '3 models'"));
+    assert!(h.js_bool("document.querySelector('#or-menu .mp-empty')?.textContent.includes('model menu')"), "nothing in the menu yet");
     assert!(h.js_bool("document.querySelector('.row-note')?.textContent.includes('API key')"), "no key yet");
     h.screenshot("list");
 
@@ -3375,6 +3376,30 @@ fn openrouter_model_picker() {
     h.click_text("#or-sort button", "Most context");
     wait_ids("most context", &["vision/seer", "free/coder:free", "test/model"]);
     assert_eq!(ids().len(), 3);
+    // One maker's models.
+    h.click("#or-maker");
+    h.wait_js("makers", "[...document.querySelectorAll('.mp-maker-list .menu-item')].length === 4", 5);
+    h.screenshot("makers");
+    h.js("[...document.querySelectorAll('.mp-maker-list .menu-item')].find(e => e.textContent.startsWith('Vision')).click(); return true;");
+    wait_ids("one maker", &["vision/seer"]);
+    assert!(h.js_bool("document.querySelector('#or-count').textContent === '1 of 3 models' && document.querySelector('#or-maker').textContent === 'Vision'"));
+    // Its details: the description, and a place in the model menu without using it.
+    h.js("document.querySelector('#or-models .row[data-id=\"vision/seer\"] .row-title').click(); return true;");
+    h.wait_js("details", "document.querySelector('.or-details')?.textContent.includes('Sees images and thinks hard')", 5);
+    assert!(h.js_bool("document.querySelector('.or-details').textContent.includes('Effort: Low, High')"));
+    h.screenshot("details");
+    h.js("[...document.querySelectorAll('.or-details .btn')].find(b => b.textContent === 'Add to menu').click(); return true;");
+    h.wait_js("in the menu", "!!document.querySelector('#or-menu .row[data-id=\"vision/seer\"]')", 5);
+    assert_eq!(h.config()["openrouter"]["recent"].as_array().unwrap().len(), 1);
+    assert!(h.config()["openrouter"].get("model").is_none(), "added, not used");
+    // And out again.
+    h.js("document.querySelector('#or-menu .row[data-id=\"vision/seer\"] .mp-x').click(); return true;");
+    h.wait_js("out of the menu", "!document.querySelector('#or-menu .row')", 5);
+    assert!(h.config()["openrouter"]["recent"].as_array().is_none_or(|r| r.is_empty()));
+    h.click("#or-maker");
+    h.wait_js("makers", "!!document.querySelector('.mp-maker-list .menu-item')", 5);
+    h.js("document.querySelector('.mp-maker-list .menu-item').click(); return true;");
+    wait_ids("all makers", &["vision/seer", "free/coder:free", "test/model"]);
 
     // The main buttons like Settings' (white), not clay.
     assert_eq!(
@@ -3388,6 +3413,9 @@ fn openrouter_model_picker() {
     assert_eq!(c["model_source"].as_str(), Some("openrouter"));
     assert_eq!(c["openrouter"]["model"].as_str(), Some("vision/seer"));
     assert_eq!(c["openrouter"]["recent"].as_array().unwrap().len(), 1);
+    h.wait_js("active in the menu", "!!document.querySelector('#or-menu .row.active[data-id=\"vision/seer\"] .badge')", 5);
+    assert!(!h.js_bool("!!document.querySelector('#or-menu .row.active .mp-x')"), "the model in use stays");
+    sleep(Duration::from_millis(300));
     h.screenshot("used");
 
     // The composer: its name and effort levels; then a local model and back.
@@ -3419,6 +3447,135 @@ fn openrouter_model_picker() {
     } else {
         eprintln!("no local model downloaded: skipping the switch back and forth");
     }
+}
+
+/// The Models page on this computer: the models here with their details, deleting
+/// one (its folder goes with it), unused files (an unfinished download, a projector
+/// whose model is gone) cleared, Hugging Face's trending repos, a search, a repo's
+/// quantizations with what is downloaded, and a download from a stand-in Hub.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn models_page_on_this_computer() {
+    use serde_json::json;
+    use sha2::Digest;
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("data/models");
+    let coder = models.join("test__Coder-8B-GGUF");
+    fake_gguf(&coder.join("Coder-8B-Q4_K_M.gguf"), "qwen3", 36, 5_000_000);
+    std::fs::write(coder.join("mmproj-F16.gguf"), vec![0u8; 3000]).unwrap();
+    std::fs::write(coder.join("Coder-8B-Q8_0.gguf.part"), vec![1u8; 70_000]).unwrap();
+    std::fs::write(coder.join("Coder-8B-Q8_0.gguf.part.chunks"), "1\n").unwrap();
+    fake_gguf(&models.join("test__Tiny-1B-GGUF/Tiny-1B-Q8_0.gguf"), "llama", 16, 2_000_000);
+    std::fs::create_dir_all(models.join("test__Gone-GGUF")).unwrap();
+    std::fs::write(models.join("test__Gone-GGUF/mmproj-F16.gguf"), vec![0u8; 9000]).unwrap();
+
+    // A stand-in Hub: two repos, the coder's files, and one file to download.
+    let q2: Vec<u8> = vec![7u8; 40_000];
+    let q2_sha: String = sha2::Sha256::digest(&q2).iter().map(|x| format!("{x:02x}")).collect();
+    let tree = json!([
+        {"type": "file", "path": "Coder-8B-Q2_K.gguf", "size": q2.len(), "lfs": {"size": q2.len(), "oid": q2_sha}},
+        {"type": "file", "path": "Coder-8B-Q4_K_M.gguf", "size": 5_000_000, "lfs": {"size": 5_000_000}},
+        {"type": "file", "path": "Q8_0/Coder-8B-Q8_0-00001-of-00002.gguf", "size": 4_000_000, "lfs": {"size": 4_000_000}},
+        {"type": "file", "path": "Q8_0/Coder-8B-Q8_0-00002-of-00002.gguf", "size": 4_000_000, "lfs": {"size": 4_000_000}},
+        {"type": "file", "path": "mmproj-F16.gguf", "size": 3000, "lfs": {"size": 3000}},
+        {"type": "file", "path": "README.md", "size": 10}
+    ])
+    .to_string();
+    let coder_repo = json!({"id": "test/Coder-8B-GGUF", "downloads": 1_234_567, "likes": 4321,
+        "lastModified": "2026-11-20T10:00:00.000Z", "pipeline_tag": "image-text-to-text",
+        "gguf": {"total": 8_190_000_000u64, "context_length": 262_144}, "tags": ["gguf"]});
+    let other_repo = json!({"id": "maker/Writer-30B-A3B-GGUF", "downloads": 900, "likes": 12,
+        "lastModified": "2026-10-01T10:00:00.000Z", "pipeline_tag": "text-generation",
+        "gguf": {"total": 30_500_000_000u64, "context_length": 131_072}, "tags": ["gguf"]});
+    let body = String::from_utf8(q2.clone()).unwrap();
+    let (hub, hub_seen) = serve_http(move |path, _| {
+        let js = |v: String| ("200 OK", vec![("Content-Type", "application/json".to_string())], v);
+        if path.starts_with("/api/models?") {
+            let list = if path.contains("search=coder") { json!([coder_repo]) } else { json!([coder_repo, other_repo]) };
+            return js(list.to_string());
+        }
+        if path.starts_with("/api/models/test/Coder-8B-GGUF/tree/main") {
+            return js(tree.clone());
+        }
+        if path == "/test/Coder-8B-GGUF/resolve/main/Coder-8B-Q2_K.gguf" {
+            return ("200 OK", vec![("Content-Type", "application/octet-stream".into())], body.clone());
+        }
+        ("404 Not Found", vec![], String::new())
+    });
+    let data: &'static str = Box::leak(dir.path().join("data").display().to_string().into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_DATA_DIR", data),
+        ("LLAMA_CODE_HF_URL", &*Box::leak(format!("http://127.0.0.1:{hub}").into_boxed_str())),
+    ]));
+    let Some(h) = Harness::start("models-local", Opts { env, ..Default::default() }) else {
+        return;
+    };
+    h.click_text(".side-item", "Models");
+    h.wait_js("models listed", "document.querySelectorAll('#local-models .row').length >= 2", 10);
+    let ours = "[...document.querySelectorAll('#local-models .row')].filter(r => r.title.includes('/data/models/')).map(r => r.dataset.name).join('|')";
+    assert_eq!(h.js(&format!("return {ours};")), "Coder-8B-Q4_K_M|Tiny-1B-Q8_0");
+    let coder_row = "#local-models .row[data-name='Coder-8B-Q4_K_M']";
+    assert!(h.js_bool(&format!("document.querySelector(\"{coder_row} .mp-quant\").textContent === 'Q4_K_M'")));
+    assert!(h.js_bool(&format!("document.querySelector(\"{coder_row}\").textContent.includes('Vision')")));
+    // Unused files: the unfinished download and the lone projector, not the coder's projector.
+    h.wait_js("leftovers", "document.querySelectorAll('#leftovers .row').length === 2", 10);
+    let files = h.js("return [...document.querySelectorAll('#leftovers .row')].map(r => r.dataset.file + ': ' + r.querySelector('.row-sub').textContent);");
+    let files: Vec<String> = serde_json::from_value(files).unwrap();
+    assert!(files[0].starts_with("Coder-8B-Q8_0.gguf: Unfinished download · test/Coder-8B-GGUF"), "{files:?}");
+    assert!(files[1].starts_with("mmproj-F16.gguf: Vision projector, no model left to use it · test/Gone-GGUF"), "{files:?}");
+    // Trending repos from the Hub without a search.
+    h.wait_js("trending", "document.querySelectorAll('#hf-results .row').length === 2", 10);
+    assert!(hub_seen.lock().unwrap().iter().any(|r| r.contains("sort=trendingScore") && !r.contains("search=")));
+    assert!(h.js_bool("document.querySelector('#hf-results .row[data-id=\"test/Coder-8B-GGUF\"]').textContent.includes('8.2B parameters · 262K context')"));
+    assert!(h.js_bool("document.querySelector('#hf-results .row[data-id=\"test/Coder-8B-GGUF\"]').textContent.includes('Downloaded')"));
+    sleep(Duration::from_millis(400));
+    h.screenshot("page");
+
+    // Delete the tiny model: the dialog names the file, and its folder goes too.
+    h.js("document.querySelector(\"#local-models .row[data-name='Tiny-1B-Q8_0'] .mp-more-btn\").click(); return true;");
+    h.wait_js("model menu", "[...document.querySelectorAll('.menu.float .menu-item')].some(e => e.textContent === 'Delete…')", 5);
+    h.js("[...document.querySelectorAll('.menu.float .menu-item')].find(e => e.textContent === 'Delete…').click(); return true;");
+    h.wait_js("dialog", "!!document.querySelector('#delete-files')", 5);
+    assert!(h.js_bool("document.querySelector('#delete-files .confirm-title').textContent === 'Delete Tiny-1B Q8_0?'"));
+    assert!(h.js_bool("document.querySelector('#delete-files .mp-files').textContent.includes('Tiny-1B-Q8_0.gguf')"));
+    sleep(Duration::from_millis(400));
+    h.screenshot("delete-model");
+    h.click("#delete-files .btn.danger-fill");
+    h.wait_js("deleted", "!document.querySelector('#delete-files') && !document.querySelector(\"#local-models .row[data-name='Tiny-1B-Q8_0']\")", 10);
+    assert!(!models.join("test__Tiny-1B-GGUF").exists(), "the empty folder goes too");
+
+    // Delete all unused files: the model and its projector stay.
+    h.click("#leftovers-delete-all");
+    h.wait_js("dialog", "document.querySelector('#delete-files .confirm-title')?.textContent === 'Delete 2 unused files?'", 5);
+    h.click("#delete-files .btn.danger-fill");
+    h.wait_js("cleared", "!document.querySelector('#leftovers')", 10);
+    assert!(!coder.join("Coder-8B-Q8_0.gguf.part").exists() && !coder.join("Coder-8B-Q8_0.gguf.part.chunks").exists());
+    assert!(!models.join("test__Gone-GGUF").exists());
+    assert!(coder.join("Coder-8B-Q4_K_M.gguf").exists() && coder.join("mmproj-F16.gguf").exists());
+
+    // Search as you type.
+    h.click("#hf-search");
+    h.wait_js("search focused", "document.activeElement?.id === 'hf-search'", 5);
+    h.type_text("coder");
+    h.wait_js("searched", "document.querySelectorAll('#hf-results .row').length === 1", 10);
+    assert!(hub_seen.lock().unwrap().iter().any(|r| r.contains("search=coder")));
+    // A repo: its quantizations, what is here already, the projector downloaded.
+    h.js("document.querySelector('#hf-results .row').click(); return true;");
+    h.wait_js("variants", "document.querySelectorAll('#hf-variants .hf-variant').length === 3", 10);
+    let labels = h.js("return [...document.querySelectorAll('#hf-variants .hf-quant-name')].map(e => e.textContent);");
+    assert_eq!(labels, json!(["Q2_K", "Q4_K_M", "Q8_0"]));
+    assert!(h.js_bool("document.querySelector('.hf-variant[data-label=\"Coder-8B-Q4_K_M\"] .hf-act').textContent.includes('Downloaded')"));
+    assert!(h.js_bool("document.querySelector('.hf-variant[data-label=\"Coder-8B-Q8_0\"]').textContent.includes('2 parts')"));
+    assert!(h.js_bool("document.querySelector('.hf-vision').textContent.includes('Vision projector downloaded')"), "no second copy offered");
+    sleep(Duration::from_millis(400));
+    h.screenshot("repo");
+    h.js("document.querySelector('.hf-variant[data-label=\"Coder-8B-Q2_K\"] .hf-download').click(); return true;");
+    h.wait_js("downloaded", "document.querySelector('.hf-variant[data-label=\"Coder-8B-Q2_K\"] .hf-act')?.textContent.includes('Downloaded')", 20);
+    assert_eq!(std::fs::read(coder.join("Coder-8B-Q2_K.gguf")).unwrap(), q2);
+    h.wait_js("listed", "!!document.querySelector(\"#local-models .row[data-name='Coder-8B-Q2_K']\")", 10);
+    // Back to the results, with the search kept.
+    h.click("#hf-back");
+    h.wait_js("results again", "document.querySelectorAll('#hf-results .row').length === 1 && document.getElementById('hf-search').value === 'coder'", 10);
 }
 
 /// A run on OpenRouter: no llama-server, requests with the key and the model id
@@ -3521,6 +3678,94 @@ fn openrouter_run() {
     assert_eq!(stored["reasoning_content"], "Let me read calc.py first.");
     assert_eq!(stored["reasoning_details"][0]["signature"], "SIG");
     assert!((session["cost"].as_f64().unwrap() - 0.0035).abs() < 1e-9, "{}", session["cost"]);
+}
+
+/// A provider's error stays with its session: opening another session and coming
+/// back, or restarting the app, keeps it. Retry sends the conversation again.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn provider_error_stays_with_the_session_and_retries() {
+    use serde_json::json;
+    let (url, seen) = serve_openrouter(|req, idx| {
+        if req.get("tools").is_none() {
+            return sse(&[
+                json!({"choices":[{"delta":{"content":"Greeting"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]);
+        }
+        match idx {
+            0 => sse(&[json!({"error":{"code":429,"message":"Provider returned error: rate limited upstream"},"choices":[{"delta":{},"finish_reason":"error"}]})]),
+            _ => sse(&[
+                json!({"choices":[{"delta":{"content":"Hello there!"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]),
+        }
+    });
+    let Some(mut h) = Harness::start(
+        "provider-error",
+        Opts {
+            mode: "bypass",
+            env: openrouter_env(url),
+            top: "model_source = \"openrouter\"",
+            config: "[openrouter]\nmodel = \"test/model\"\n",
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    std::fs::write(h.cfg_file.with_file_name("openrouter-key"), "sk-or-test").unwrap();
+    h.send_prompt("Hello");
+    h.wait_idle(60);
+    let retry = ".error-block .error-actions .msg-btn[aria-label='Retry']";
+    let error_shown = format!("document.querySelector('.transcript .error-line')?.textContent.includes('rate limited upstream') && !!document.querySelector(\"{retry}\")");
+    let error_shown = error_shown.as_str();
+    h.wait_js("error with Retry", error_shown, 10);
+    h.screenshot("error");
+    let sessions = h.sessions.clone();
+    let saved = || -> Value {
+        let file = std::fs::read_dir(&sessions)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+            .expect("a saved session");
+        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+    };
+    assert!(saved()["error"].as_str().unwrap().contains("rate limited upstream"), "saved with the session");
+
+    // Another session and back.
+    h.click_text(".side-item", "New");
+    h.wait_js("new session", "!document.querySelector('.transcript .error-line') && !document.querySelector('.user-bubble')", 5);
+    h.click(".side-session");
+    h.wait_js("back, error still there", error_shown, 5);
+    // After a restart.
+    let id = saved()["id"].as_str().unwrap().to_string();
+    h.reopen_session(&id);
+    h.wait_js("reopened, error still there", error_shown, 30);
+    // Retry shows on hover, like a reply's Copy.
+    assert!(h.js_bool("getComputedStyle(document.querySelector('.error-actions')).opacity === '0'"));
+    h.move_to(h.point(".error-line", None, 0.3, 0.5));
+    // (wait_js stops at the error line the app shows.)
+    let t = Instant::now();
+    while !h.js_bool("getComputedStyle(document.querySelector('.error-actions')).opacity === '1'") {
+        assert!(t.elapsed() < Duration::from_secs(5), "Retry not shown on hover");
+        sleep(Duration::from_millis(50));
+    }
+    h.settle();
+    h.screenshot("reopened");
+
+    h.click(retry);
+    h.wait_js("reply", "document.querySelector('.transcript').textContent.includes('Hello there!')", 30);
+    h.wait_idle(30);
+    assert!(!h.js_bool("!!document.querySelector('.transcript .error-line')"), "gone after the retry");
+    assert!(saved().get("error").is_none());
+    assert!(h.js_bool("document.querySelectorAll('.user-bubble').length === 1"), "the message isn't sent twice");
+    let reqs: Vec<Value> = seen.lock().unwrap().iter().filter(|(_, r)| r.get("tools").is_some()).map(|(_, r)| r.clone()).collect();
+    assert_eq!(reqs.len(), 2);
+    let users = |r: &Value| r["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").count();
+    assert_eq!(users(&reqs[1]), users(&reqs[0]), "the same conversation again");
+    // Answered: nothing left to retry.
+    h.screenshot("retried");
 }
 
 #[test]
@@ -4337,8 +4582,11 @@ fn agent_reads_images_with_preview_and_viewer() {
     // Clicking opens the viewer; arrows page through the conversation's images.
     h.click_at(row);
     h.wait_js("viewer open", "!!document.querySelector('.viewer .viewer-img')", 5);
-    assert!(h.js_bool("document.querySelector('.viewer-name').textContent === 'first.png'"));
-    assert!(h.js_bool("document.querySelector('.viewer-count').textContent === '1 of 2'"));
+    h.wait_js(
+        "viewer on the first image",
+        "document.querySelector('.viewer-name')?.textContent === 'first.png' && document.querySelector('.viewer-count')?.textContent === '1 of 2'",
+        5,
+    );
     h.screenshot("viewer");
     h.key("Right");
     h.wait_js(
@@ -5448,16 +5696,16 @@ fn new_model_takes_settings_of_its_base_model() {
         h.click_text(".side-item", "Models");
         h.wait_js(
             "models listed",
-            &format!("[...document.querySelectorAll('.row-title')].some(e => e.textContent === '{name}')"),
+            &format!("!!document.querySelector(\"#local-models .row[data-name='{name}']\")"),
             10,
         );
         h.js(&format!(
-            "[...document.querySelectorAll('.row')].find(r => r.querySelector('.row-title')?.textContent === '{name}').querySelector('.btn.primary').id = 'use-model'; return true;"
+            "document.querySelector(\"#local-models .row[data-name='{name}'] .btn.primary\").id = 'use-model'; return true;"
         ));
         h.click("#use-model");
         h.wait_js(
             "model active",
-            &format!("[...document.querySelectorAll('.row.active .row-title')].some(e => e.textContent === '{name}')"),
+            &format!("!!document.querySelector(\"#local-models .row.active[data-name='{name}']\")"),
             10,
         );
     };
@@ -5736,6 +5984,7 @@ fn serve_openrouter(answer: impl Fn(&Value, usize) -> String + Send + 'static) -
                 }, {
                     "id": "vision/seer",
                     "name": "Vision: Seer",
+                    "description": "Sees images and thinks hard about them.",
                     "created": 200,
                     "context_length": 1000000,
                     "architecture": {"input_modalities": ["text", "image"]},
@@ -7843,3 +8092,4 @@ fn session_details_in_sessions() {
     h.wait_js("first chat", "document.querySelector('.tb-title-text')?.textContent === 'First chat'", 5);
     assert!(h.js_bool(&format!("!{details_open} && {details_button}")));
 }
+

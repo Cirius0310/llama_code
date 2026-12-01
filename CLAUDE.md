@@ -140,13 +140,22 @@ with an NVIDIA GPU.
   the same base model (`download::same_base_model`: same `gguf::ModelShape` and size within 5%,
   e.g. an abliterated copy); `ModelSettings::settings_from` names it in Settings. Without them
   a fixed context that doesn't fit makes `--fit` move layers to the CPU (Qwen3.8 27B: 9 tok/s
-  instead of 100).
+  instead of 100). `hf::search` asks the Hub for the GGUF summary too (parameters, context);
+  `download::leftovers` (unfinished `.part` downloads, projectors with no model left),
+  `delete_plan`/`delete_files` (a model's shards and its unused projector, then the empty
+  folder; refused outside the app's models folder), `fit` (GPU / partly on CPU / too large).
 - `src/ui/`: `mod.rs` (launch, root `App`), `state.rs` (signals), `actions.rs` (sending, runs,
   wake-ups, rewind/edit; one run at a time in the whole app (`AppState::live`, the server has one
   slot), but any session can be opened meanwhile: the running session's state is parked
   (`AppState::parked`) and the run writes through `actions::Live` wherever it is; sessions shown
   meanwhile are read-only (`read_only`) and keep their own composer draft; `unload_model`, the
-  titlebar ⋯ menu's "Unload model": stops llama-server when it is loaded and no run uses it), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
+  titlebar ⋯ menu's "Unload model": stops llama-server when it is loaded and no run uses it;
+  the error a run ends with is kept in `Session::error` (saved, shown again after switching
+  sessions or restarting) and the error line's Retry (`actions::retry`) runs the agent again
+  when `Session::can_retry`), `models/` (Models page: `local.rs` disk use, models (⋯ menu:
+  delete), unused files; `huggingface.rs` trending/search with `hf::RepoSort`, a repo's
+  quantizations with fit and download; `openrouter.rs` the key, the menu's models
+  (`OpenRouterSettings::remember`/`forget`), the list in columns, 50 rows at a time), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
   unit-tested), `transcript.rs`, `composer.rs`, `panes/` (info, diff, terminal, files, tasks),
   `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`). Styles: `assets/style.css` (palette in CSS variables at the top).
   Icons: `ui/icons.rs` (Lucide paths; `Spinner` is the clay working indicator, a 3×3 dot grid

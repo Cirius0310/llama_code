@@ -320,7 +320,7 @@ pub async fn main(cmd: Command) -> Result<()> {
             Ok(())
         }
         Command::Search { query } => {
-            for r in hf::search(&query).await? {
+            for r in hf::search(&query, hf::RepoSort::Downloads).await? {
                 println!("{:<60} {:>10} downloads", r.id, r.downloads);
             }
             Ok(())

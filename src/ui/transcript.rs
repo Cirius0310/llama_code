@@ -135,6 +135,9 @@ pub fn ChatView() -> Element {
     let empty = session.messages.is_empty() && !run.running;
     let project = session.project.display().to_string();
     let project_path = session.project.clone();
+    // A run ended with an error and the model has something left to answer.
+    let can_retry = !run.running && !read_only && session.error.is_some() && session.can_retry();
+    let core = use_core();
 
     rsx! {
         div { class: "chat",
@@ -172,7 +175,18 @@ pub fn ChatView() -> Element {
                         Streaming { dark, project: project_path.clone() }
                     }
                     if let Some(err) = run.error.clone() {
-                        div { class: "error-line", Icon { name: "close", size: 15 } span { "{err}" } }
+                        div { class: "error-block",
+                            div { class: "error-line",
+                                Icon { name: "close", size: 15 }
+                                span { class: "error-text-body", "{err}" }
+                            }
+                            // Like a reply's Copy: shown on hover.
+                            if can_retry {
+                                div { class: "msg-actions error-actions",
+                                    TipButton { icon: "refresh", label: "Retry", onclick: move |_| super::actions::retry(app, core.clone()) }
+                                }
+                            }
+                        }
                     }
                     if show_todos { TaskList { todos } }
                 }

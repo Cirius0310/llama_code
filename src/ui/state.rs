@@ -255,10 +255,14 @@ pub struct Parked {
 }
 
 impl Parked {
+    /// A session opened from disk, with the error its last run ended with.
     pub fn new(session: Session) -> Self {
         Parked {
+            run: RunState {
+                error: session.error.clone(),
+                ..Default::default()
+            },
             session,
-            run: RunState::default(),
             stream: StreamState::default(),
             queue: Vec::new(),
         }

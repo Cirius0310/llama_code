@@ -177,6 +177,8 @@ pub struct ModelInfo {
     pub prompt_price: Option<f64>,
     pub completion_price: Option<f64>,
     pub cache_read_price: Option<f64>,
+    /// OpenRouter's description (Markdown).
+    pub description: String,
 }
 
 impl ModelInfo {
@@ -223,6 +225,7 @@ impl ModelInfo {
             prompt_price: price("prompt"),
             completion_price: price("completion"),
             cache_read_price: price("input_cache_read"),
+            description: v.get("description").and_then(Value::as_str).unwrap_or("").trim().to_string(),
             id,
         })
     }
@@ -230,6 +233,15 @@ impl ModelInfo {
     /// The name without its provider ("Qwen: Qwen3 Coder" -> "Qwen3 Coder").
     pub fn short_name(&self) -> &str {
         self.name.split_once(": ").map_or(&self.name, |(_, n)| n)
+    }
+
+    /// Who makes it: the name's prefix ("Qwen: Qwen3 Coder" -> "Qwen"), else the
+    /// id's ("qwen/qwen3-coder" -> "qwen").
+    pub fn maker(&self) -> &str {
+        match self.name.split_once(": ") {
+            Some((m, _)) => m,
+            None => self.id.split_once('/').map_or("", |(m, _)| m.trim_start_matches('~')),
+        }
     }
 
     /// Free to use (`:free` models): no price per token.
@@ -403,6 +415,11 @@ fn find(list: &[ModelInfo], id: &str) -> Option<ModelInfo> {
         .find(|m| m.id == id)
         .or_else(|| list.iter().find(|m| m.id == base))
         .cloned()
+}
+
+/// When the list in use was fetched.
+pub fn fetched_at() -> Option<SystemTime> {
+    Some(cached()?.0)
 }
 
 /// What the saved list says about `id`, without fetching.

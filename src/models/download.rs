@@ -673,6 +673,229 @@ pub fn local_models() -> Vec<LocalModel> {
     out
 }
 
+/// A file in the app's models folder that no model uses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leftover {
+    pub path: PathBuf,
+    /// Files that go with it (a `.part`'s `.part.chunks`).
+    pub extra: Vec<PathBuf>,
+    /// Space it takes on disk.
+    pub size: u64,
+    pub kind: LeftoverKind,
+    /// The Hugging Face repo it came from (its folder's name).
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftoverKind {
+    /// A download that never finished (`<file>.gguf.part`).
+    Unfinished,
+    /// A vision projector in a folder with no model left.
+    Projector,
+}
+
+impl Leftover {
+    /// The file it would be once finished ("Qwen3-8B-Q4_K_M.gguf"), or its own name.
+    pub fn file_name(&self) -> String {
+        let n = self.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        n.strip_suffix(".part").map(String::from).unwrap_or(n)
+    }
+
+    /// Every file to delete.
+    pub fn files(&self) -> Vec<PathBuf> {
+        std::iter::once(self.path.clone()).chain(self.extra.iter().cloned()).collect()
+    }
+}
+
+/// Space a file takes on disk: unfinished downloads are sparse (their length is
+/// the whole file's).
+fn disk_size(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.len().min(meta.blocks() * 512)
+}
+
+/// Unfinished downloads and vision projectors without a model in the app's
+/// models folder.
+pub fn leftovers() -> Vec<Leftover> {
+    leftovers_in(&models_dir())
+}
+
+pub fn leftovers_in(root: &Path) -> Vec<Leftover> {
+    let mut out = Vec::new();
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return out;
+    };
+    let mut dirs: Vec<PathBuf> = dirs.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let repo = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().replacen("__", "/", 1))
+            .filter(|r| r.contains('/'));
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut files: Vec<(PathBuf, std::fs::Metadata)> = entries
+            .flatten()
+            .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+            .filter(|(_, m)| m.is_file())
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let has_model = files.iter().any(|(p, _)| is_loadable_gguf(p));
+        for (path, meta) in &files {
+            let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
+            if name.ends_with(".gguf.part") {
+                let chunks = PathBuf::from(format!("{}.chunks", path.display()));
+                let extra: Vec<PathBuf> = files.iter().filter(|(p, _)| *p == chunks).map(|(p, _)| p.clone()).collect();
+                let size = disk_size(meta)
+                    + files.iter().filter(|(p, _)| extra.contains(p)).map(|(_, m)| disk_size(m)).sum::<u64>();
+                out.push(Leftover { path: path.clone(), extra, size, kind: LeftoverKind::Unfinished, repo: repo.clone() });
+            } else if !has_model && name.ends_with(".gguf") && name.contains("mmproj") {
+                out.push(Leftover {
+                    path: path.clone(),
+                    extra: Vec::new(),
+                    size: meta.len(),
+                    kind: LeftoverKind::Projector,
+                    repo: repo.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// What deleting the model at `path` removes, with sizes: every shard of it, and
+/// the vision projectors in its folder when no other model there is left to use
+/// them. Empty for a model outside the app's models folder.
+pub fn delete_plan(path: &Path) -> Vec<(PathBuf, u64)> {
+    delete_plan_in(&models_dir(), path)
+}
+
+fn delete_plan_in(root: &Path, path: &Path) -> Vec<(PathBuf, u64)> {
+    let Some(dir) = path.parent().filter(|d| d.starts_with(root) && *d != root) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    // The model's shards: `<prefix>-0000k-of-0000n.gguf`.
+    let shard_prefix = SHARD_COUNT
+        .captures(&name)
+        .map(|c| (name[..c.get(0).unwrap().start()].to_string(), c[1].to_string()));
+    let is_ours = |p: &PathBuf| {
+        let n = p.file_name().unwrap_or_default().to_string_lossy();
+        match &shard_prefix {
+            Some((prefix, count)) => n.starts_with(&format!("{prefix}-")) && n.ends_with(&format!("-of-{count}.gguf")),
+            None => *p == path,
+        }
+    };
+    let mut plan: Vec<PathBuf> = files.iter().filter(|p| is_ours(p)).cloned().collect();
+    if plan.is_empty() {
+        return Vec::new();
+    }
+    let others = files.iter().any(|p| !is_ours(p) && is_loadable_gguf(p));
+    if !others {
+        plan.extend(files.iter().filter(|p| {
+            let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            n.ends_with(".gguf") && n.contains("mmproj")
+        }).cloned());
+    }
+    plan.sort();
+    plan.into_iter()
+        .map(|p| {
+            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            (p, size)
+        })
+        .collect()
+}
+
+/// Delete these files of the app's models folder, then their folders if that
+/// left them empty. Files elsewhere are refused.
+pub fn delete_files(files: &[PathBuf]) -> Result<()> {
+    delete_files_in(&models_dir(), files)
+}
+
+fn delete_files_in(root: &Path, files: &[PathBuf]) -> Result<()> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut dirs = Vec::new();
+    for f in files {
+        let real = f.canonicalize().unwrap_or_else(|_| f.clone());
+        let Some(dir) = real.parent().filter(|d| d.starts_with(&root) && *d != root) else {
+            bail!("{} isn't in the app's models folder", f.display());
+        };
+        if !dirs.iter().any(|d: &PathBuf| d == dir) {
+            dirs.push(dir.to_path_buf());
+        }
+        match std::fs::remove_file(&real) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                bail!("couldn't delete {}: {e}", f.display())
+            }
+            _ => {}
+        }
+    }
+    for d in dirs {
+        // Only removes it when empty.
+        let _ = std::fs::remove_dir(d);
+    }
+    Ok(())
+}
+
+/// Free space on the disk holding `path`, in bytes.
+pub fn disk_free(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut p = path.to_path_buf();
+    while !p.exists() {
+        p = p.parent()?.to_path_buf();
+    }
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid C string and `st` a valid buffer for the call.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+/// This computer's memory, in bytes.
+pub fn ram_total() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: u64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib * 1024)
+}
+
+/// How a model file of `size` bytes would run here, with `vram` bytes of GPU
+/// memory and `ram` of memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// All on the GPU, with room left for the context.
+    Gpu,
+    /// Part of it in RAM: slower (MoE models less so).
+    Partial,
+    /// Bigger than GPU and RAM can hold together.
+    TooLarge,
+    /// No GPU memory known.
+    Unknown,
+}
+
+pub fn fit(size: u64, vram: Option<u64>, ram: Option<u64>) -> Fit {
+    let Some(vram) = vram.filter(|v| *v > 0) else {
+        return Fit::Unknown;
+    };
+    let size = size as f64;
+    // Leave room for the KV cache and compute buffers.
+    if size <= vram as f64 * 0.85 {
+        Fit::Gpu
+    } else if size <= vram as f64 + ram.map_or(0.0, |r| r as f64 * 0.6) {
+        Fit::Partial
+    } else {
+        Fit::TooLarge
+    }
+}
+
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = bytes as f64;
@@ -691,6 +914,76 @@ pub fn human_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_leftovers() {
+        let root = tempfile::tempdir().unwrap();
+        let mk = |rel: &str, len: usize| {
+            let p = root.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, vec![1u8; len]).unwrap();
+            p
+        };
+        // A model with its projector and a stray unfinished download beside it.
+        mk("a__Kept-GGUF/kept-Q4_K_M.gguf", 10);
+        mk("a__Kept-GGUF/mmproj-F16.gguf", 4);
+        let part = mk("a__Kept-GGUF/kept-IQ3_S.gguf.part", 8192);
+        let chunks = mk("a__Kept-GGUF/kept-IQ3_S.gguf.part.chunks", 3);
+        // A projector whose model was deleted.
+        let orphan = mk("b__Gone-GGUF/mmproj-F16.gguf", 6);
+        let l = leftovers_in(root.path());
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert_eq!(l[0].kind, LeftoverKind::Unfinished);
+        assert_eq!(l[0].files(), vec![part, chunks]);
+        assert_eq!(l[0].file_name(), "kept-IQ3_S.gguf");
+        assert_eq!(l[0].repo.as_deref(), Some("a/Kept-GGUF"));
+        assert!(l[0].size >= 8192);
+        assert_eq!(l[1].kind, LeftoverKind::Projector);
+        assert_eq!(l[1].path, orphan);
+        assert_eq!(l[1].repo.as_deref(), Some("b/Gone-GGUF"));
+    }
+
+    #[test]
+    fn deleting_a_model_takes_its_shards_and_unused_projector() {
+        let root = tempfile::tempdir().unwrap();
+        let mk = |rel: &str| {
+            let p = root.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let names = |plan: Vec<(PathBuf, u64)>| {
+            plan.into_iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>()
+        };
+        // Two models share a folder: the projector stays with the other one.
+        let q4 = mk("r__M-GGUF/m-Q4_K_M.gguf");
+        let q8 = mk("r__M-GGUF/m-Q8_0-00001-of-00002.gguf");
+        mk("r__M-GGUF/m-Q8_0-00002-of-00002.gguf");
+        mk("r__M-GGUF/mmproj-F16.gguf");
+        assert_eq!(names(delete_plan_in(root.path(), &q8)), ["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf"]);
+        let plan: Vec<PathBuf> = delete_plan_in(root.path(), &q8).into_iter().map(|(p, _)| p).collect();
+        delete_files_in(root.path(), &plan).unwrap();
+        // The last one takes the projector, and the folder goes too.
+        assert_eq!(names(delete_plan_in(root.path(), &q4)), ["m-Q4_K_M.gguf", "mmproj-F16.gguf"]);
+        let plan: Vec<PathBuf> = delete_plan_in(root.path(), &q4).into_iter().map(|(p, _)| p).collect();
+        delete_files_in(root.path(), &plan).unwrap();
+        assert!(!root.path().join("r__M-GGUF").exists());
+        // Nothing outside the models folder.
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        assert!(delete_plan_in(root.path(), outside.path()).is_empty());
+        assert!(delete_files_in(root.path(), &[outside.path().to_path_buf()]).is_err());
+        assert!(outside.path().exists());
+    }
+
+    #[test]
+    fn fit_on_this_computer() {
+        let gib = 1u64 << 30;
+        assert_eq!(fit(12 * gib, Some(16 * gib), Some(64 * gib)), Fit::Gpu);
+        assert_eq!(fit(26 * gib, Some(16 * gib), Some(64 * gib)), Fit::Partial);
+        assert_eq!(fit(80 * gib, Some(16 * gib), Some(64 * gib)), Fit::TooLarge);
+        assert_eq!(fit(1, None, Some(64 * gib)), Fit::Unknown);
+        assert!(disk_free(Path::new("/tmp/surely/not/here")).is_some());
+    }
 
     #[test]
     fn loadable_names() {

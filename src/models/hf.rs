@@ -97,29 +97,155 @@ fn authed(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+/// A repo in the Hub's search results.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct RepoInfo {
     pub id: String,
     #[serde(default)]
     pub downloads: u64,
     #[serde(default)]
     pub likes: u64,
+    /// When the repo last changed (ISO 8601).
+    #[serde(default)]
+    pub last_modified: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default, rename = "pipeline_tag")]
+    pub pipeline_tag: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// What the Hub read from the repo's GGUF files.
+    #[serde(default)]
+    pub gguf: Option<GgufSummary>,
 }
 
-pub async fn search(query: &str) -> Result<Vec<RepoInfo>> {
-    let resp = authed(client().get(format!("{}/api/models", hub())).query(&[
-        ("search", query),
+/// The Hub's summary of a repo's GGUF files.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct GgufSummary {
+    /// Parameters.
+    #[serde(default)]
+    pub total: Option<u64>,
+    /// Trained context, in tokens.
+    #[serde(default)]
+    pub context_length: Option<u64>,
+}
+
+impl RepoInfo {
+    /// "unsloth/Qwen3-8B-GGUF" -> "unsloth".
+    pub fn author(&self) -> &str {
+        self.id.split_once('/').map_or("", |(a, _)| a)
+    }
+
+    /// "unsloth/Qwen3-8B-GGUF" -> "Qwen3-8B".
+    pub fn name(&self) -> &str {
+        let n = self.id.split_once('/').map_or(self.id.as_str(), |(_, n)| n);
+        for suffix in ["-GGUF", "_GGUF", "-gguf", "_gguf", ".GGUF", "-Gguf"] {
+            if let Some(stripped) = n.strip_suffix(suffix) {
+                return stripped;
+            }
+        }
+        n
+    }
+
+    pub fn params(&self) -> Option<u64> {
+        self.gguf.as_ref()?.total.filter(|n| *n > 0)
+    }
+
+    pub fn context(&self) -> Option<u64> {
+        self.gguf.as_ref()?.context_length.filter(|n| *n > 0)
+    }
+
+    /// Reads images (its models take image input).
+    pub fn vision(&self) -> bool {
+        self.pipeline_tag.as_deref() == Some("image-text-to-text")
+            || self.tags.iter().any(|t| t == "image-text-to-text" || t == "vision")
+    }
+
+    /// When it last changed (or was made).
+    pub fn updated(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let t = self.last_modified.as_deref().or(self.created_at.as_deref())?;
+        chrono::DateTime::parse_from_rfc3339(t).ok().map(|t| t.to_utc())
+    }
+}
+
+/// How search results are ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepoSort {
+    /// What people are downloading and liking lately.
+    #[default]
+    Trending,
+    Downloads,
+    Likes,
+    Newest,
+}
+
+impl RepoSort {
+    fn key(self) -> &'static str {
+        match self {
+            RepoSort::Trending => "trendingScore",
+            RepoSort::Downloads => "downloads",
+            RepoSort::Likes => "likes",
+            RepoSort::Newest => "createdAt",
+        }
+    }
+}
+
+/// GGUF repos matching `query` (all of them when it is empty), in `sort` order.
+pub async fn search(query: &str, sort: RepoSort) -> Result<Vec<RepoInfo>> {
+    let mut params = vec![
         ("filter", "gguf"),
-        ("sort", "downloads"),
+        ("sort", sort.key()),
         ("direction", "-1"),
         ("limit", "40"),
-    ]))
-    .send()
-    .await?;
+    ];
+    let query = query.trim();
+    if !query.is_empty() {
+        params.push(("search", query));
+    }
+    // Only what the page shows (the GGUF summary has the chat template too).
+    for field in ["downloads", "likes", "lastModified", "createdAt", "pipeline_tag", "tags", "gguf"] {
+        params.push(("expand[]", field));
+    }
+    let resp = authed(client().get(format!("{}/api/models", hub())).query(&params))
+        .send()
+        .await?;
     if !resp.status().is_success() {
-        bail!("HF search failed: {}", resp.status());
+        bail!("Hugging Face search failed: {}", resp.status());
     }
     Ok(resp.json().await?)
+}
+
+/// The repo's page on the Hub.
+pub fn repo_url(repo: &str) -> String {
+    format!("{}/{repo}", hub())
+}
+
+/// 27_320_697_856 -> "27.3B", 600_000_000 -> "600M".
+pub fn params_label(n: u64) -> String {
+    let f = n as f64;
+    if f >= 1e9 {
+        let v = format!("{:.1}", f / 1e9);
+        format!("{}B", v.trim_end_matches(".0"))
+    } else {
+        format!("{:.0}M", f / 1e6)
+    }
+}
+
+/// 8_584_848 -> "8.6M", 7294 -> "7.3K", 512 -> "512".
+pub fn count_label(n: u64) -> String {
+    let f = n as f64;
+    let short = |v: f64, unit: &str| {
+        let s = if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") };
+        format!("{}{unit}", s.trim_end_matches(".0"))
+    };
+    if f >= 1e6 {
+        short(f / 1e6, "M")
+    } else if f >= 1e3 {
+        short(f / 1e3, "K")
+    } else {
+        n.to_string()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -162,19 +288,43 @@ pub async fn list_variants(repo: &str) -> Result<Vec<Variant>> {
     Ok(group_variants(repo, list_gguf_files(repo).await?))
 }
 
+/// A repo's downloadable models and its vision projectors (best first).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RepoFiles {
+    pub variants: Vec<Variant>,
+    pub mmproj: Vec<RemoteFile>,
+}
+
+pub async fn repo_files(repo: &str) -> Result<RepoFiles> {
+    let files = list_gguf_files(repo).await?;
+    let mut mmproj: Vec<RemoteFile> = files.iter().filter(|f| is_mmproj(&f.path)).cloned().collect();
+    mmproj.sort_by_key(|f| mmproj_rank(&f.path));
+    Ok(RepoFiles {
+        variants: group_variants(repo, files),
+        mmproj,
+    })
+}
+
+fn is_mmproj(path: &str) -> bool {
+    path.rsplit('/').next().unwrap_or("").to_lowercase().contains("mmproj")
+}
+
+/// A vision projector file as something to download like a model.
+pub fn mmproj_variant(repo: &str, f: &RemoteFile) -> Variant {
+    Variant {
+        repo: repo.to_string(),
+        label: f.path.trim_end_matches(".gguf").to_string(),
+        total_size: f.size,
+        files: vec![f.clone()],
+    }
+}
+
 /// Vision projector files in a repo, best first (F16, BF16, Q8, others).
 pub async fn list_mmproj(repo: &str) -> Result<Vec<RemoteFile>> {
     let mut v: Vec<RemoteFile> = list_gguf_files(repo)
         .await?
         .into_iter()
-        .filter(|f| {
-            f.path
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_lowercase()
-                .contains("mmproj")
-        })
+        .filter(|f| is_mmproj(&f.path))
         .collect();
     v.sort_by_key(|f| mmproj_rank(&f.path));
     Ok(v)
@@ -283,27 +433,6 @@ pub fn authed_get(url: &str) -> reqwest::RequestBuilder {
     authed(client().get(url))
 }
 
-/// Coder models that work well with tool calling in llama.cpp.
-pub const CURATED: &[(&str, &str)] = &[
-    (
-        "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
-        "MoE 30B/3B active, strong agentic coder",
-    ),
-    (
-        "unsloth/Qwen3-4B-Instruct-2507-GGUF",
-        "Small and fast, good for testing",
-    ),
-    (
-        "unsloth/Devstral-Small-2507-GGUF",
-        "24B dense, built for coding agents",
-    ),
-    (
-        "unsloth/gpt-oss-20b-GGUF",
-        "MoE 21B, native tool use + reasoning",
-    ),
-    ("Qwen/Qwen2.5-Coder-14B-Instruct-GGUF", "14B dense coder"),
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,6 +457,30 @@ mod tests {
         assert_eq!(repo_for_model(Path::new("/tmp/m.gguf")), None);
         assert!(mmproj_rank("mmproj-F16.gguf") < mmproj_rank("mmproj-BF16.gguf"));
         assert!(mmproj_rank("mmproj-BF16.gguf") < mmproj_rank("mmproj-Q8_0.gguf"));
+    }
+
+    #[test]
+    fn reads_search_results() {
+        let json = r#"[{"id":"unsloth/Qwen3.8-27B-GGUF","downloads":8584848,"likes":7294,
+            "lastModified":"2026-11-12T02:15:52.000Z","pipeline_tag":"image-text-to-text",
+            "gguf":{"total":27320697856,"architecture":"qwen35","context_length":262144,"chat_template":"..."},
+            "tags":["gguf"]},{"id":"someone/tiny_gguf"}]"#;
+        let r: Vec<RepoInfo> = serde_json::from_str(json).unwrap();
+        assert_eq!(r[0].author(), "unsloth");
+        assert_eq!(r[0].name(), "Qwen3.8-27B");
+        assert_eq!(r[0].params(), Some(27_320_697_856));
+        assert_eq!(r[0].context(), Some(262_144));
+        assert!(r[0].vision());
+        assert_eq!(r[0].updated().unwrap().to_rfc3339(), "2026-11-12T02:15:52+00:00");
+        assert_eq!(r[1].name(), "tiny");
+        assert_eq!((r[1].params(), r[1].updated(), r[1].vision()), (None, None, false));
+        assert_eq!(params_label(27_320_697_856), "27.3B");
+        assert_eq!(params_label(8_000_000_000), "8B");
+        assert_eq!(params_label(600_000_000), "600M");
+        assert_eq!(count_label(8_584_848), "8.6M");
+        assert_eq!(count_label(17_294), "17K");
+        assert_eq!(count_label(7_294), "7.3K");
+        assert_eq!(count_label(512), "512");
     }
 
     #[test]

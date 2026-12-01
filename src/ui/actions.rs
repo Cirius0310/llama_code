@@ -293,6 +293,10 @@ impl DeltaBuf {
 fn run_ended(live: &Live, core: Arc<Core>, send_next: bool) {
     let mut app = live.app;
     app.live.set(None);
+    // The error stays with the session: opening another one, or restarting the
+    // app, doesn't lose it.
+    let error = live.peek_run(|r| r.error.clone());
+    set_session_error(live, error);
     if send_next && !app.busy() {
         let next = live.queue(|q| (!q.is_empty()).then(|| q.remove(0)));
         if let Some(next) = next {
@@ -310,6 +314,26 @@ fn run_ended(live: &Live, core: Arc<Core>, send_next: bool) {
     if drop_parked {
         app.parked.set(None);
     }
+}
+
+/// Keep `error` with `live`'s session, on disk too (saved only when it changes).
+fn set_session_error(live: &Live, error: Option<String>) {
+    if live.peek_session(|s| s.error != error) {
+        live.session(|s| {
+            s.error = error;
+            let _ = s.save_meta();
+        });
+    }
+}
+
+/// Run the agent again on the open session as it stands: the error line's Retry,
+/// after a run that ended with an error (a provider's refusal, a server that
+/// didn't start).
+pub fn retry(app: AppState, core: Arc<Core>) {
+    if app.busy() || !app.session.peek().can_retry() {
+        return;
+    }
+    start_run(Live::shown(app), core);
 }
 
 /// The run is over before the agent started (no server, or stopped while the
@@ -345,6 +369,7 @@ fn start_run(live: Live, core: Arc<Core>) {
         }
     });
     live.stream(|s| *s = Default::default());
+    set_session_error(&live, None);
 
     let cfg = app.config.peek().clone();
     // Not tied to the component that started it: leaving the chat view (e.g. for
@@ -852,6 +877,7 @@ pub fn rewind(app: AppState, idx: usize, restore: bool) {
         s.clear_before = s.clear_before.min(idx);
         s.context = None;
         s.last_usage = None;
+        s.error = None;
         if s.messages.is_empty() {
             // Nothing left: empty sessions aren't kept on disk.
             let _ = crate::session::Session::delete(&s.id);
@@ -1469,6 +1495,29 @@ pub fn set_openrouter_model(app: AppState, id: &str) {
     app.save_config();
 }
 
+/// List the OpenRouter model `id` in the composer's model menu without switching
+/// to it (the Models page).
+pub fn remember_openrouter_model(app: AppState, id: &str) {
+    let mut config = app.config;
+    config.write().openrouter.remember(id);
+    app.save_config();
+}
+
+/// Take the OpenRouter model `id` out of the composer's model menu. A model
+/// chosen before but not in use (the source is local) is unset too: the menu
+/// lists the chosen one even when it isn't among the recent ones.
+pub fn forget_openrouter_model(app: AppState, id: &str) {
+    let mut config = app.config;
+    {
+        let mut c = config.write();
+        c.openrouter.forget(id);
+        if c.model_source != crate::config::ModelSource::OpenRouter && c.openrouter.model.as_deref() == Some(id) {
+            c.openrouter.model = None;
+        }
+    }
+    app.save_config();
+}
+
 /// Run on the OpenRouter model `id` from now on (the Models page, the model menu):
 /// it becomes the model and the source.
 pub fn use_openrouter_model(app: AppState, core: Arc<Core>, id: &str) {
@@ -1703,6 +1752,7 @@ fn compact(live: Live, core: Arc<Core>, focus: Option<String>) {
             ..Default::default()
         }
     });
+    set_session_error(&live, None);
     let cfg = app.config.peek().clone();
     spawn_forever(async move {
         let result: Result<Option<crate::agent::compact::Compaction>, String> = async {

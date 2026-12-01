@@ -111,8 +111,10 @@ fn App() -> Element {
         let nav = restored
             .as_ref()
             .map_or((Vec::new(), 0), |s| (vec![s.id.clone()], 0));
-        let session = Signal::new(restored.unwrap_or_else(|| Session::new(project)));
-        let run = Signal::new(state::RunState::default());
+        // With the error its last run ended with, as when it's opened from the sidebar.
+        let opened = state::Parked::new(restored.unwrap_or_else(|| Session::new(project)));
+        let session = Signal::new(opened.session);
+        let run = Signal::new(opened.run);
         let live = Signal::new(None::<String>);
         let parked = Signal::new(None::<state::Parked>);
         let session_id = Memo::new(move || session.read().id.clone());

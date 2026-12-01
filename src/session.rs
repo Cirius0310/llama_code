@@ -56,6 +56,10 @@ pub struct Session {
     /// What the last request was made of (estimated), for the context menu.
     #[serde(default)]
     pub context: Option<crate::agent::compact::ContextInfo>,
+    /// The error the last run ended with (a provider's refusal, a server that
+    /// didn't start): shown under the conversation, with Retry, until the next run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Where a session's title came from.
@@ -103,6 +107,21 @@ impl Session {
             clear_before: 0,
             token_ratio: None,
             context: None,
+            error: None,
+        }
+    }
+
+    /// Whether running the agent again on the conversation as it stands makes
+    /// sense: the last message the model would see isn't a reply it finished.
+    pub fn can_retry(&self) -> bool {
+        let last = self
+            .messages
+            .iter()
+            .rfind(|m| m.kind.as_deref() != Some(crate::llama::client::CUT_OFF));
+        match last {
+            None => false,
+            Some(m) if m.role == "assistant" => m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()),
+            Some(_) => true,
         }
     }
 
@@ -122,6 +141,7 @@ impl Session {
             created: now,
             updated: now,
             pinned: false,
+            error: None,
             ..self.clone()
         }
     }
@@ -265,6 +285,41 @@ mod tests {
         assert_eq!(f.messages, s.messages);
         assert_eq!(f.project, s.project);
         assert!(!f.pinned);
+    }
+
+    #[test]
+    fn retry_only_where_the_model_has_something_to_answer() {
+        use crate::llama::client::{FunctionCall, ToolCall};
+        let mut s = Session::new(PathBuf::from("/tmp/p"));
+        assert!(!s.can_retry(), "nothing to answer");
+        s.messages.push(ChatMessage::user("hello"));
+        assert!(s.can_retry(), "the request for the user's message failed");
+        let reply = |text: &str| ChatMessage {
+            role: "assistant".into(),
+            content: Some(text.into()),
+            ..Default::default()
+        };
+        s.messages.push(reply("Hi!"));
+        assert!(!s.can_retry(), "already answered");
+        s.messages.last_mut().unwrap().kind = Some(crate::llama::client::CUT_OFF.into());
+        assert!(s.can_retry(), "a cut-off reply isn't sent again");
+        s.messages.pop();
+        s.messages.push(ChatMessage {
+            tool_calls: Some(vec![ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: FunctionCall { name: "Read".into(), arguments: "{}".into() },
+            }]),
+            ..reply("")
+        });
+        s.messages.push(ChatMessage::tool("c1", "file"));
+        assert!(s.can_retry(), "after a tool result");
+        // Saved only when there is one.
+        assert!(!serde_json::to_string(&s).unwrap().contains("\"error\""));
+        s.error = Some("Provider returned error".into());
+        let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.error.as_deref(), Some("Provider returned error"));
+        assert_eq!(s.fork().error, None);
     }
 
     #[test]
