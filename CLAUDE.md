@@ -324,8 +324,11 @@ reinstall the release build so the KDE menu launcher runs the new version.
   to `/eval` to try CSS without rebuilding): `spectacle -b -n -f -o shot.png` takes a screenshot
   without asking, and `/dev/uinput` is writable by the user for clicks. The values: 45px title
   bar, 288px sidebar with 32px rows of 14px text, a 736px column (text 15px/1.4, replies wrap at
-  672px), a 768x44 composer, 320px info pane, menus `#333333` with 28px rows (the variables
-  marked "measured on Claude's desktop app" in `style.css`).
+  672px), a 768x44 composer, 320px info pane, menus `#333333` with 28px rows; permission,
+  question and plan cards 482px (plans 542px) at the column's left with the question in a
+  `#2a2a2a` band and 28px buttons, gray then the main one white at the right; Settings
+  1024x800 with 28px controls (the variables marked "measured on Claude's desktop app" in
+  `style.css`). Reference screenshots the user took are in `~/Pictures/claude-ref/`.
 
 ## User preferences
 

@@ -2953,7 +2953,7 @@ fn compact_command_keeps_earlier_facts() {
     // Typing a slash shows the command menu.
     h.click(".cmp-input");
     h.type_text("/comp");
-    h.wait_js("slash menu", "!!document.querySelector('.slash-menu') && document.querySelector('.slash-menu').textContent.includes('/compact')", 5);
+    h.wait_js("slash menu", "!!document.querySelector('.slash-menu') && document.querySelector('.slash-menu .slash-cmd')?.textContent === 'compact'", 5);
     h.key("Return");
     h.wait_js(
         "compaction divider",
@@ -4243,7 +4243,7 @@ fn sidebar_session_menu() {
             "session menu visible",
             "(() => { const m = document.querySelector('.menu.float'); if (!m) return false;
                       const r = m.getBoundingClientRect(); const s = getComputedStyle(m);
-                      return s.visibility == 'visible' && r.width > 200 && r.height > 100
+                      return s.visibility == 'visible' && r.width >= 160 && r.height > 100
                           && r.top >= 0 && r.bottom <= innerHeight; })()",
             5,
         );

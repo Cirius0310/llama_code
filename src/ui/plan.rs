@@ -91,11 +91,10 @@ fn PlanForm() -> Element {
                     }
                 }
             },
-            div { class: "ask-head",
-                Icon { name: "plan", size: 17 }
+            div { class: "ask-head two-line",
                 span { class: "ask-q", "Would you like to proceed?" }
+                span { class: "ask-sub", "Approving the plan above ends plan mode, and the model carries it out." }
             }
-            div { class: "ask-hint", "Approving the plan above ends plan mode, and the model carries it out." }
             div { class: "ask-options",
                 for (k, (m, label, hint)) in options.into_iter().enumerate() {
                     {
@@ -133,7 +132,7 @@ fn PlanForm() -> Element {
             }
             div { class: "ask-actions",
                 span { class: "ask-keys", "Press a number to choose" }
-                button { class: "btn ghost", title: "Don't approve; the model goes on planning",
+                button { class: "btn", title: "Don't approve; the model goes on planning",
                     onclick: {
                         let keep_planning = keep_planning.clone();
                         move |_| keep_planning()

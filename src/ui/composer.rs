@@ -213,7 +213,9 @@ pub fn Composer() -> Element {
                                             actions::submit(app, core.clone(), d);
                                         }
                                     },
-                                    span { class: "slash-cmd", "{cmd}" }
+                                    // Like Claude's list: the name after the slash typed, its
+                                    // description beside the highlighted one.
+                                    span { class: "slash-cmd", "{cmd.trim_start_matches('/')}" }
                                     span { class: "slash-desc", "{desc}" }
                                 }
                             }

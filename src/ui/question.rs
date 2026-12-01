@@ -171,19 +171,18 @@ fn QuestionForm(questions: Vec<Question>) -> Element {
                     _ => {}
                 }
             },
-            if n > 1 {
-                div { class: "ask-tabs",
-                    for (i, (h, done)) in headers.into_iter().enumerate() {
-                        button { key: "{i}", class: if i == cur { "ask-tab active" } else { "ask-tab" }, title: "{h}",
-                            onclick: move |_| tab.set(i),
-                            if done { Icon { name: "check", size: 13 } }
-                            span { "{h}" }
+            div { class: "ask-head",
+                if n > 1 {
+                    div { class: "ask-tabs",
+                        for (i, (h, done)) in headers.into_iter().enumerate() {
+                            button { key: "{i}", class: if i == cur { "ask-tab active" } else { "ask-tab" }, title: "{h}",
+                                onclick: move |_| tab.set(i),
+                                if done { Icon { name: "check", size: 13 } }
+                                span { "{h}" }
+                            }
                         }
                     }
                 }
-            }
-            div { class: "ask-head",
-                Icon { name: "ask", size: 17 }
                 span { class: "ask-q", "{q.question}" }
             }
             if multi { div { class: "ask-hint", "Choose all that apply" } }
@@ -198,7 +197,8 @@ fn QuestionForm(questions: Vec<Question>) -> Element {
                                 if multi {
                                     span { class: "ask-check", if picked { Icon { name: "check", size: 12 } } }
                                 } else {
-                                    span { class: "ask-num", "{k + 1}" }
+                                    // A radio like Claude's; the number keys still choose.
+                                    span { class: "ask-radio", title: "{k + 1}" }
                                 }
                                 span { class: "ask-text",
                                     span { class: "ask-label", "{o.label}" }
@@ -221,7 +221,7 @@ fn QuestionForm(questions: Vec<Question>) -> Element {
                             if pick.other { Icon { name: "check", size: 12 } }
                         }
                     } else {
-                        span { class: "ask-num", "{n_opts + 1}" }
+                        span { class: "ask-radio", title: "{n_opts + 1}" }
                     }
                     input { key: "{other_id}", id: "{other_id}", class: "ask-other",
                         placeholder: "Other: type your own answer",
@@ -253,11 +253,11 @@ fn QuestionForm(questions: Vec<Question>) -> Element {
                 }
             }
             div { class: "ask-actions",
-                button { class: "btn ghost", title: "Tell the model you won't answer",
+                span { class: "ask-keys", if multi { "Numbers check options · Enter to go on" } else { "Press a number to choose" } }
+                button { class: "btn", title: "Tell the model you won't answer",
                     onclick: move |_| actions::reply_question(app, QuestionReply::Dismissed),
                     "Skip"
                 }
-                span { class: "ask-keys", if multi { "Numbers check options · Enter to go on" } else { "Press a number to choose" } }
                 button { class: "btn primary", disabled: !can_confirm,
                     onclick: {
                         let mut confirm_current = confirm_current.clone();

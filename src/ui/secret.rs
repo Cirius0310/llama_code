@@ -73,9 +73,9 @@ pub fn SecretCard() -> Element {
                         move |e: KeyboardEvent| if e.key() == Key::Enter { send() }
                     },
                 }
-                button { class: "btn primary", onclick: { let mut send = send.clone(); move |_| send() }, "Send" }
-                button { class: "btn", title: "Don't type it; the model hears the command asks for a password", onclick: skip, "Skip" }
                 button { class: "btn", title: "Stop the command", onclick: stop, "Stop command" }
+                button { class: "btn", title: "Don't type it; the model hears the command asks for a password", onclick: skip, "Skip" }
+                button { class: "btn primary", onclick: { let mut send = send.clone(); move |_| send() }, "Send" }
             }
         }
     }

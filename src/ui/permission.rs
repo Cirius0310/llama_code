@@ -5,7 +5,6 @@ use dioxus::prelude::*;
 use super::actions;
 use super::diffview::{CodeBlock, DiffBlock};
 use super::highlight;
-use super::icons::Icon;
 use super::state::use_app;
 use super::widgets::set_input_value;
 use crate::agent::PermissionReply;
@@ -167,24 +166,25 @@ pub fn PermissionCard() -> Element {
     };
     rsx! {
         div { class: "perm-card",
+            // Claude's card: the question in a band, the details, then the
+            // buttons at the right with the main one last.
             div { class: "perm-head",
-                Icon { name: match name.as_str() { "Bash" | "TaskInput" => "terminal", "WebFetch" => "globe", "WebSearch" => "search", tools::image::NAME => "image", _ => "file" }, size: 17 }
                 span { class: "perm-q", "{question}" }
             }
             if let Some(f) = from { div { class: "perm-from", "{f}" } }
             {preview}
             div { class: "perm-actions",
-                button { class: "btn primary", onclick: move |_| actions::reply_permission(app, PermissionReply::Allow),
-                    "Allow once"
-                }
-                button { class: "btn perm-always", title: "{always_tip}",
-                    onclick: move |_| actions::reply_permission(app, PermissionReply::AlwaysAllow), "{always}" }
                 input { class: "perm-input", placeholder: "Or tell it what to do instead",
                     id: "perm-input",
                     oninput: move |e| feedback.set(e.value()),
                     onkeydown: move |e: KeyboardEvent| if e.key() == Key::Enter { deny() },
                 }
                 button { class: "btn", onclick: move |_| deny(), "Deny" }
+                button { class: "btn perm-always", title: "{always_tip}",
+                    onclick: move |_| actions::reply_permission(app, PermissionReply::AlwaysAllow), "{always}" }
+                button { class: "btn primary", onclick: move |_| actions::reply_permission(app, PermissionReply::Allow),
+                    "Allow once"
+                }
             }
         }
     }
