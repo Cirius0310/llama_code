@@ -7326,3 +7326,73 @@ fn unload_model_from_more_menu() {
     assert!(h.last_reply().to_lowercase().contains("again"), "{}", h.last_reply());
     h.kill_app_and_check_server_exits();
 }
+
+/// A new session looks like Claude's: the "New" row highlighted, a muted title, a
+/// card of recent folders (the session's checked) and the folder under the
+/// composer; picking a folder makes it the session's. The mode menu, also like
+/// Claude's, shows each mode's description under it and picks one by its number.
+#[test]
+#[ignore]
+fn new_session_folder_card() {
+    let Some(mut h) = Harness::start("folder-card", Opts::default()) else {
+        return;
+    };
+    let root = h.project.parent().unwrap().to_path_buf();
+    let other = root.join("other-folder");
+    let third = root.join("third-folder");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&third).unwrap();
+    h.stop_app();
+    let cfg = std::fs::read_to_string(&h.cfg_file).unwrap();
+    let one = format!("recent_projects = [{:?}]", h.project.display().to_string());
+    assert!(cfg.contains(&one));
+    let three = format!(
+        "recent_projects = [{:?}, {:?}, {:?}]",
+        h.project.display().to_string(),
+        other.display().to_string(),
+        third.display().to_string()
+    );
+    std::fs::write(&h.cfg_file, cfg.replacen(&one, &three, 1)).unwrap();
+    h.launch_app();
+
+    let rows = "[...document.querySelectorAll('.empty-card .empty-folder')].map(e => e.textContent.trim()).join('|')";
+    h.wait_js("folder card", "document.querySelectorAll('.empty-card .empty-folder').length == 4", 10);
+    assert_eq!(h.js(&format!("return {rows};")), "project|other-folder|third-folder|Open folder…");
+    let checked = "[...document.querySelectorAll('.empty-card .empty-folder')].filter(e => e.querySelector('.empty-check')).map(e => e.textContent.trim()).join('|')";
+    assert_eq!(h.js(&format!("return {checked};")), "project");
+    assert!(h.js_bool("document.querySelector('.side-item.active')?.textContent.trim() === 'New'"));
+    assert!(h.js_bool("!!document.querySelector('.tb-title.fresh')"));
+    assert!(h.js_bool("document.querySelector('.meta-folder')?.textContent.trim() === 'project'"));
+    // The mark sits on the card's top edge, at its right.
+    assert!(h.js_bool(
+        "(() => { const c = document.querySelector('.empty-card').getBoundingClientRect();
+                  const m = document.querySelector('.empty-mark').getBoundingClientRect();
+                  return m.bottom > c.top && m.bottom < c.top + 8 && m.right <= c.right && m.left > c.left + c.width / 2; })()"
+    ));
+    h.screenshot("card");
+
+    // Picking another folder makes it the session's: checked, first among the
+    // recent folders, and under the composer.
+    h.click_text(".empty-card .empty-folder", "other-folder");
+    h.wait_js("folder picked", "document.querySelector('.meta-folder')?.textContent.trim() === 'other-folder'", 5);
+    assert_eq!(h.js(&format!("return {checked};")), "other-folder");
+    assert_eq!(h.js(&format!("return {rows};")), "other-folder|project|third-folder|Open folder…");
+    let recent = h.config()["recent_projects"][0].as_str().unwrap_or_default().to_string();
+    assert!(recent.ends_with("other-folder"), "{recent}");
+
+    // The mode menu: a description under each mode, its number at the right.
+    h.click(".meta-btn.mode-ask");
+    h.wait_js("mode menu", "!!document.querySelector(\"[data-menu='mode-menu']\")", 5);
+    assert_eq!(
+        h.js("return [...document.querySelectorAll(\"[data-menu='mode-menu'] .menu-item\")].map(e => e.querySelector('.menu-label').textContent + '/' + e.querySelector('.menu-hint').textContent).join('|');"),
+        "Ask/1|Accept edits/2|Plan/3|Bypass permissions/4"
+    );
+    assert_eq!(h.js("return document.querySelectorAll(\"[data-menu='mode-menu'] .menu-desc\").length;"), 4);
+    assert!(h.js_bool("[...document.querySelectorAll(\"[data-menu='mode-menu'] .menu-item\")][0].querySelector('.menu-check') !== null"));
+    h.wait_js("menu focused", "document.activeElement?.classList.contains('mode-menu-keys')", 5);
+    h.screenshot("mode-menu");
+    h.key("3");
+    h.wait_js("plan mode", "!!document.querySelector('.meta-btn.mode-plan')", 5);
+    assert!(h.js_bool("!document.querySelector(\"[data-menu='mode-menu']\")"));
+    assert_eq!(h.config()["permission_mode"].as_str(), Some("plan"));
+}

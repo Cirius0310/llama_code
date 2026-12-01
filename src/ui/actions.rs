@@ -1012,16 +1012,20 @@ pub fn pick_project(app: AppState) {
             .pick_folder()
             .await;
         let Some(folder) = picked else { return };
-        let path = folder.path().to_path_buf();
-        let mut app = app;
-        if app.session.read().is_empty() && !*app.running.peek() {
-            app.session.write().project = path.clone();
-            app.config.write().add_recent_project(path);
-            app.save_config();
-        } else {
-            new_session(app, Some(path));
-        }
+        set_project(app, folder.path().to_path_buf());
     });
+}
+
+/// Work in `path`: the empty session shown takes it as its folder, else a new
+/// session starts there.
+pub fn set_project(mut app: AppState, path: PathBuf) {
+    if app.session.read().is_empty() && !*app.running.peek() {
+        app.session.write().project = path.clone();
+        app.config.write().add_recent_project(path);
+        app.save_config();
+    } else {
+        new_session(app, Some(path));
+    }
 }
 
 pub fn check_updates(app: AppState) {

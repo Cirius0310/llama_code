@@ -124,7 +124,7 @@ pub fn TitleBar() -> Element {
                     div { class: "tb-title-wrap", onmousedown: move |e: MouseEvent| e.stop_propagation(),
                         Popover { id: "title-menu",
                             trigger: rsx! {
-                                button { class: "tb-title",
+                                button { class: if view == View::Chat && app.session.read().is_empty() { "tb-title fresh" } else { "tb-title" },
                                     span { class: "tb-title-text", "{title}" }
                                     if view == View::Chat { Icon { name: "chevron-down", size: 16 } }
                                 }

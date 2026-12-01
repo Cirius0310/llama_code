@@ -219,16 +219,46 @@ fn EmptyState(project: String) -> Element {
         .as_ref()
         .is_some_and(|p| p.is_file());
     let mut view = app.view;
-    let name = std::path::Path::new(&project)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or(project.clone());
+    // Like Claude's new-session card: this session's folder and the latest other
+    // ones, three at most, then a row to open another.
+    let current = std::path::PathBuf::from(&project);
+    let folders: Vec<std::path::PathBuf> = std::iter::once(current.clone())
+        .chain(
+            app.config
+                .read()
+                .recent_projects
+                .iter()
+                .filter(|p| **p != current && p.is_dir())
+                .cloned(),
+        )
+        .take(3)
+        .collect();
     rsx! {
         div { class: "empty",
-            div { class: "empty-mark", Icon { name: "llama", size: 40 } }
-            h1 { "What should we work on?" }
-            button { class: "empty-folder", title: "{project}", onclick: move |_| super::actions::pick_project(app),
-                Icon { name: "folder", size: 16 } span { "{name}" } Icon { name: "chevron-down", size: 14 }
+            div { class: "empty-card",
+                span { class: "empty-mark", Icon { name: "llama", size: 30 } }
+                for f in folders {
+                    {
+                        let checked = f == current;
+                        let title = f.display().to_string();
+                        let name = f
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| title.clone());
+                        rsx! {
+                            button { key: "{title}", class: "empty-folder", title: "{title}",
+                                onclick: move |_| super::actions::set_project(app, f.clone()),
+                                Icon { name: "folder", size: 17 }
+                                span { class: "empty-folder-name", "{name}" }
+                                if checked { span { class: "empty-check", Icon { name: "check", size: 17 } } }
+                            }
+                        }
+                    }
+                }
+                div { class: "empty-sep" }
+                button { class: "empty-folder empty-open", onclick: move |_| super::actions::pick_project(app),
+                    span { class: "empty-folder-name", "Open folder…" }
+                }
             }
             if !has_model {
                 p { class: "muted",

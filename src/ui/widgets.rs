@@ -23,7 +23,7 @@ pub fn Popover(
     let id2 = id.clone();
     let placement2 = placement.clone();
     rsx! {
-        div { class: "popover-anchor",
+        div { class: if open { "popover-anchor open" } else { "popover-anchor" },
             div { class: "popover-trigger",
                 onclick: move |e: MouseEvent| {
                     e.stop_propagation();
@@ -70,6 +70,8 @@ pub fn MenuItem(
     label: String,
     onclick: EventHandler<MouseEvent>,
     #[props(default)] hint: String,
+    /// A second line under the label, in the muted color (Claude's mode menu).
+    #[props(default)] desc: String,
     #[props(default)] checked: bool,
     #[props(default)] danger: bool,
     #[props(default)] icon: String,
@@ -81,9 +83,16 @@ pub fn MenuItem(
         button { class: if danger { "menu-item danger" } else { "menu-item" }, disabled, title: "{title}",
             onclick: move |e| onclick.call(e),
             if !icon.is_empty() { Icon { name: icon.clone(), size: 16 } }
-            span { class: "menu-label", "{label}" }
+            if desc.is_empty() {
+                span { class: "menu-label", "{label}" }
+            } else {
+                span { class: "menu-text",
+                    span { class: "menu-label", "{label}" }
+                    span { class: "menu-desc", "{desc}" }
+                }
+            }
+            if checked { span { class: "menu-check", Icon { name: "check", size: 16 } } }
             if !hint.is_empty() { span { class: "menu-hint", "{hint}" } }
-            if checked { span { class: "menu-check", Icon { name: "check", size: 15 } } }
         }
     }
 }

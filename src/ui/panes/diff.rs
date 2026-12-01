@@ -199,7 +199,7 @@ pub fn DiffPane(wide: bool, on_expand: EventHandler<MouseEvent>) -> Element {
         PaneHeader { title, wide, on_expand,
             actions: rsx! { button { class: "tb-btn small", title: "Refresh", onclick: move |_| *rev.write() += 1, Icon { name: "refresh", size: 16 } } },
         }
-        div { class: "pane-body",
+        div { class: "pane-body diff-body",
             if loading {
                 div { class: "pane-empty", "Loading…" }
             } else if files.is_empty() {

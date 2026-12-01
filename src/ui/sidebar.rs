@@ -62,7 +62,8 @@ pub fn Sidebar() -> Element {
     rsx! {
         aside { class: "sidebar",
             nav { class: "side-nav",
-                button { class: "side-item",
+                // Highlighted while a new, empty session is shown, like Claude's.
+                button { class: if current_view == View::Chat && !searching() && app.settings.read().is_none() && app.session.read().is_empty() { "side-item active" } else { "side-item" },
                     onclick: move |_| { let p = app.session.read().project.clone(); actions::new_session(app, Some(p)); },
                     Icon { name: "plus" } span { "New" }
                 }

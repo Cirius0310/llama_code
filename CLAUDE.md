@@ -318,6 +318,14 @@ reinstall the release build so the KDE menu launcher runs the new version.
   Keep the app's own name and llama logo; no Claude branding.
 - UI wording follows Claude Code too, e.g. tool-group lines like "Ran 2 commands, read notes.txt"
   and tooltips like "Rewind to here".
+- Sizes and colors come from measuring Claude's desktop app on the user's desktop (4K at scale 2,
+  so CSS px = screenshot px / 2), next to a dev build run there with throwaway
+  `LLAMA_CODE_CONFIG_DIR`/`DATA_DIR`/`SESSIONS_DIR` and the automation bridge (POST the stylesheet
+  to `/eval` to try CSS without rebuilding): `spectacle -b -n -f -o shot.png` takes a screenshot
+  without asking, and `/dev/uinput` is writable by the user for clicks. The values: 45px title
+  bar, 288px sidebar with 32px rows of 14px text, a 736px column (text 15px/1.4, replies wrap at
+  672px), a 768x44 composer, 320px info pane, menus `#333333` with 28px rows (the variables
+  marked "measured on Claude's desktop app" in `style.css`).
 
 ## User preferences
 

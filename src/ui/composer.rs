@@ -31,7 +31,7 @@ fn mode_short(m: PermissionMode) -> &'static str {
         PermissionMode::Ask => "Ask",
         PermissionMode::AcceptEdits => "Accept edits",
         PermissionMode::Plan => "Plan",
-        PermissionMode::Bypass => "Bypass",
+        PermissionMode::Bypass => "Bypass permissions",
     }
 }
 
@@ -328,10 +328,35 @@ pub fn Composer() -> Element {
                 }
             }
             div { class: "cmp-meta",
+                FolderButton {}
                 ModelMenu {}
                 ModeMenu {}
                 ContextRing {}
             }
+        }
+    }
+}
+
+/// A new session's folder at the left of the row under the composer (Claude
+/// shows it there too); it opens the folder dialog.
+#[component]
+fn FolderButton() -> Element {
+    let app = use_app();
+    let session = app.session.read();
+    if !session.is_empty() || (app.running)() {
+        return rsx! {};
+    }
+    let path = session.project.display().to_string();
+    let name = session
+        .project
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.clone());
+    rsx! {
+        button { class: "meta-btn meta-folder", title: "{path}", onclick: move |_| actions::pick_project(app),
+            Icon { name: "folder", size: 16 }
+            span { "{name}" }
+            Icon { name: "chevron-down", size: 14 }
         }
     }
 }
@@ -470,7 +495,7 @@ fn ModelMenu() -> Element {
                 button { class: "model-row",
                     onclick: move |_| view.set(View::Models),
                     span { class: "model-row-name", "Download models…" }
-                    span { class: "model-row-right", Icon { name: "chevron-right", size: 16 } }
+                    span { class: "model-row-right dim", Icon { name: "chevron-right", size: 16 } }
                 }
             }
         }
@@ -484,14 +509,37 @@ fn ModeMenu() -> Element {
     let mode = app.config.read().permission_mode;
     rsx! {
         Popover { id: "mode-menu", placement: "above-right",
-            trigger: rsx! { button { class: "meta-btn mode-{mode.key()}", "{mode_short(mode)}" } },
-            MenuHeading { label: "Permissions" }
-            for m in PermissionMode::ALL {
-                {
+            trigger: rsx! {
+                button { class: "meta-btn mode-{mode.key()}",
+                    onclick: move |_| { document::eval("setTimeout(() => document.querySelector('.mode-menu-keys')?.focus(), 30)"); },
+                    "{mode_short(mode)}"
+                }
+            },
+            // Like Claude's: the number of a mode picks it.
+            div { class: "menu-keys mode-menu-keys", tabindex: "0",
+                onkeydown: {
                     let core = core.clone();
-                    rsx! {
-                        MenuItem { key: "{m.key()}", label: "{mode_short(m)}", hint: mode_hint(m), checked: m == mode,
-                            onclick: move |_| actions::set_mode(app, &core, m)
+                    let mut menu = app.menu;
+                    move |e: KeyboardEvent| {
+                        if let Key::Character(c) = e.key()
+                            && let Ok(n) = c.parse::<usize>()
+                            && n >= 1
+                            && let Some(&m) = PermissionMode::ALL.get(n - 1)
+                        {
+                            e.prevent_default();
+                            menu.set(None);
+                            actions::set_mode(app, &core, m);
+                        }
+                    }
+                },
+                MenuHeading { label: "Mode" }
+                for (i, m) in PermissionMode::ALL.into_iter().enumerate() {
+                    {
+                        let core = core.clone();
+                        rsx! {
+                            MenuItem { key: "{m.key()}", label: "{mode_short(m)}", desc: mode_hint(m), hint: "{i + 1}", checked: m == mode,
+                                onclick: move |_| actions::set_mode(app, &core, m)
+                            }
                         }
                     }
                 }
