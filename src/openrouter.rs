@@ -154,7 +154,10 @@ pub const EFFORT_ORDER: [&str; 7] = ["none", "minimal", "low", "medium", "high",
 pub struct ModelInfo {
     /// e.g. `qwen/qwen3-coder`.
     pub id: String,
+    /// e.g. "Qwen: Qwen3 Coder".
     pub name: String,
+    /// When OpenRouter added it (Unix time).
+    pub created: u64,
     pub context_length: u64,
     /// Most tokens one reply may have, if the model has a limit of its own.
     pub max_output: Option<u64>,
@@ -202,6 +205,7 @@ impl ModelInfo {
             .unwrap_or(0);
         Some(Self {
             name: v.get("name").and_then(Value::as_str).unwrap_or(&id).to_string(),
+            created: v.get("created").and_then(Value::as_u64).unwrap_or(0),
             context_length,
             max_output: v.pointer("/top_provider/max_completion_tokens").and_then(Value::as_u64),
             vision: strings("/architecture/input_modalities").iter().any(|m| m == "image"),
@@ -223,20 +227,24 @@ impl ModelInfo {
         })
     }
 
+    /// The name without its provider ("Qwen: Qwen3 Coder" -> "Qwen3 Coder").
+    pub fn short_name(&self) -> &str {
+        self.name.split_once(": ").map_or(&self.name, |(_, n)| n)
+    }
+
+    /// Free to use (`:free` models): no price per token.
+    pub fn free(&self) -> bool {
+        self.prompt_price == Some(0.0) && self.completion_price == Some(0.0)
+    }
+
     /// One line for Settings: name, context, price, images.
     pub fn describe(&self) -> String {
         let mut parts = vec![self.name.clone()];
         if self.context_length > 0 {
             parts.push(format!("{} tokens of context", crate::agent::thousands(self.context_length)));
         }
-        let per_m = |p: f64| {
-            let m = p * 1e6;
-            if m < 0.1 { format!("${m:.3}") } else { format!("${m:.2}") }
-        };
-        match (self.prompt_price, self.completion_price) {
-            (Some(p), Some(c)) if p == 0.0 && c == 0.0 => parts.push("free".into()),
-            (Some(p), Some(c)) => parts.push(format!("{} in, {} out per million tokens", per_m(p), per_m(c))),
-            _ => {}
+        if let Some(p) = self.price_line() {
+            parts.push(p);
         }
         if self.vision {
             parts.push("reads images".into());
@@ -245,6 +253,19 @@ impl ModelInfo {
             parts.push("can't use tools (the agent needs them)".into());
         }
         parts.join(" · ")
+    }
+
+    /// "free", or "$1.00 in, $2.00 out per million tokens" (`None`: no price given).
+    pub fn price_line(&self) -> Option<String> {
+        let per_m = |p: f64| {
+            let m = p * 1e6;
+            if m < 0.1 { format!("${m:.3}") } else { format!("${m:.2}") }
+        };
+        match (self.prompt_price, self.completion_price) {
+            _ if self.free() => Some("free".into()),
+            (Some(p), Some(c)) => Some(format!("{} in, {} out per million tokens", per_m(p), per_m(c))),
+            _ => None,
+        }
     }
 
     /// Effort levels to offer: the model's own list, else the common three for a

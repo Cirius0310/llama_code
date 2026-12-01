@@ -1448,8 +1448,21 @@ pub fn set_openrouter_model(app: AppState, id: &str) {
     if config.peek().openrouter.model.as_deref() == Some(id).filter(|i| !i.is_empty()) {
         return;
     }
-    config.write().openrouter.model = (!id.is_empty()).then(|| id.to_string());
+    if id.is_empty() {
+        config.write().openrouter.model = None;
+    } else {
+        config.write().openrouter.choose(id);
+    }
     app.save_config();
+}
+
+/// Run on the OpenRouter model `id` from now on (the Models page, the model menu):
+/// it becomes the model and the source.
+pub fn use_openrouter_model(app: AppState, core: Arc<Core>, id: &str) {
+    let mut config = app.config;
+    config.write().openrouter.choose(id);
+    app.save_config();
+    set_model_source(app, core, crate::config::ModelSource::OpenRouter);
 }
 
 fn push_nav(app: AppState, id: &str) {

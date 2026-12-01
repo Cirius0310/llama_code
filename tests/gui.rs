@@ -3332,6 +3332,95 @@ fn openrouter_settings() {
     h.screenshot("local-again");
 }
 
+/// The Models page's OpenRouter tab: the models that can use tools, searched,
+/// filtered and sorted; "Use" makes one the model and OpenRouter the source. The
+/// composer's model menu then lists it under "OpenRouter" with its effort levels,
+/// and switches between it and a local model.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn openrouter_model_picker() {
+    let (url, _seen) = serve_openrouter(|_, _| String::new());
+    let Some(h) = Harness::start("openrouter-picker", Opts { env: openrouter_env(url), ..Default::default() }) else {
+        return;
+    };
+    let ids = || -> Vec<String> {
+        serde_json::from_value(h.js("return [...document.querySelectorAll('#or-models .row')].map(r => r.dataset.id);")).unwrap()
+    };
+    let wait_ids = |what: &str, want: &[&str]| {
+        h.wait_js(what, &format!("JSON.stringify([...document.querySelectorAll('#or-models .row')].map(r => r.dataset.id)) === {:?}", serde_json::to_string(want).unwrap()), 5);
+    };
+    h.click_text(".side-item", "Models");
+    h.wait_js("models page", "!!document.querySelector('#models-tab button.on')", 10);
+    assert!(h.js_bool("document.querySelector('#models-tab button.on').textContent === 'On this computer'"), "opens on the source in use");
+    h.click_text("#models-tab button", "OpenRouter");
+    wait_ids("newest first, tools only", &["free/coder:free", "vision/seer", "test/model"]);
+    assert!(h.js_bool("document.querySelector('#or-count').textContent === '3 of 3 models'"));
+    assert!(h.js_bool("document.querySelector('.row-note')?.textContent.includes('API key')"), "no key yet");
+    h.screenshot("list");
+
+    h.click("#or-search");
+    h.wait_js("search focused", "document.activeElement?.id === 'or-search'", 5);
+    h.type_text("CODER free");
+    wait_ids("searched", &["free/coder:free"]);
+    h.xdo(&["key", "ctrl+a", "BackSpace"]);
+    wait_ids("all again", &["free/coder:free", "vision/seer", "test/model"]);
+    h.click("#or-images");
+    wait_ids("reads images", &["vision/seer"]);
+    h.click("#or-images");
+    h.click("#or-thinks");
+    wait_ids("thinks", &["vision/seer", "test/model"]);
+    h.click("#or-thinks");
+    h.click_text("#or-sort button", "Cheapest");
+    wait_ids("cheapest", &["free/coder:free", "test/model", "vision/seer"]);
+    h.click_text("#or-sort button", "Most context");
+    wait_ids("most context", &["vision/seer", "free/coder:free", "test/model"]);
+    assert_eq!(ids().len(), 3);
+
+    // The main buttons like Settings' (white), not clay.
+    assert_eq!(
+        h.js("return getComputedStyle(document.querySelector('#or-models .btn.primary')).backgroundColor;"),
+        "rgb(238, 238, 238)"
+    );
+    // Use one: it becomes the model, and OpenRouter the source.
+    h.js("document.querySelector('#or-models .row[data-id=\"vision/seer\"] .btn').click(); return true;");
+    h.wait_js("active", "document.querySelector('#or-models .row.active')?.dataset.id === 'vision/seer'", 5);
+    let c = h.config();
+    assert_eq!(c["model_source"].as_str(), Some("openrouter"));
+    assert_eq!(c["openrouter"]["model"].as_str(), Some("vision/seer"));
+    assert_eq!(c["openrouter"]["recent"].as_array().unwrap().len(), 1);
+    h.screenshot("used");
+
+    // The composer: its name and effort levels; then a local model and back.
+    h.click_text(".side-item", "New");
+    h.wait_js("composer", "document.querySelector('#model-btn')?.textContent.includes('Seer')", 10);
+    assert!(h.js_bool("document.querySelector('#model-btn').textContent.includes('High')"), "the model's default effort");
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    assert!(h.js_bool("[...document.querySelectorAll('.model-menu-keys .menu-heading')].some(e => e.textContent === 'OpenRouter')"));
+    assert!(h.js_bool("!!document.querySelector('.api-model-row svg')"), "checked");
+    let levels = h.js("return [...document.querySelectorAll('.submenu .model-row-name')].map(e => e.textContent);");
+    assert_eq!(levels, serde_json::json!(["Low", "High"]));
+    // A long model name ends in "…" instead of pushing its number out of the menu.
+    assert!(
+        h.js_bool("(() => { const m = document.querySelector('.menu[data-menu=\"model-menu\"]').getBoundingClientRect(); return [...document.querySelectorAll('.model-menu-keys > .model-row .model-row-right')].every(r => r.getBoundingClientRect().right <= m.right); })()"),
+        "numbers and checks inside the menu"
+    );
+    h.screenshot("menu");
+    let local = h.js_bool("!!document.querySelector('.model-menu-keys .model-row:not(.api-model-row):not(.sub-trigger)[title*=\".gguf\"]')");
+    if local {
+        h.js("document.querySelector('.model-menu-keys .model-row[title*=\".gguf\"]').click(); return true;");
+        h.wait_js("local again", "!document.querySelector('#model-btn').textContent.includes('Seer')", 5);
+        assert_eq!(h.config()["model_source"].as_str(), Some("local"));
+        h.click("#model-btn");
+        h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+        h.js("document.querySelector('.api-model-row').click(); return true;");
+        h.wait_js("OpenRouter again", "document.querySelector('#model-btn').textContent.includes('Seer')", 5);
+        assert_eq!(h.config()["model_source"].as_str(), Some("openrouter"));
+    } else {
+        eprintln!("no local model downloaded: skipping the switch back and forth");
+    }
+}
+
 /// A run on OpenRouter: no llama-server, requests with the key and the model id
 /// and OpenRouter's own fields, thinking shown and sent back unchanged.
 #[test]
@@ -5555,8 +5644,10 @@ fn serve_chat_with(
 type OpenRouterLog = std::sync::Arc<Mutex<Vec<(String, Value)>>>;
 
 /// A stand-in for OpenRouter's API at the returned URL (`…/api/v1`): `GET /models`
-/// lists one model, `test/model` (40,960 tokens of context, thinks at low, medium
-/// or high effort, takes tools); `GET /key` accepts `sk-or-test` (with $4.25 left)
+/// lists `test/model` (40,960 tokens of context, thinks at low, medium or high
+/// effort, takes tools), `free/coder:free` (free, 131,072, doesn't think),
+/// `vision/seer` (reads images, thinks at low or high, 1M context) and
+/// `plain/chat` (can't use tools); `GET /key` accepts `sk-or-test` (with $4.25 left)
 /// and refuses other keys; each `POST /chat/completions` with that key is answered
 /// with `answer(request, index)`, where `index` counts the requests with tools.
 fn serve_openrouter(answer: impl Fn(&Value, usize) -> String + Send + 'static) -> (String, OpenRouterLog) {
@@ -5605,12 +5696,37 @@ fn serve_openrouter(answer: impl Fn(&Value, usize) -> String + Send + 'static) -
                 "/api/v1/models" => ("200 OK", "application/json", serde_json::json!({"data": [{
                     "id": "test/model",
                     "name": "Test: Model",
+                    "created": 100,
                     "context_length": 40960,
                     "architecture": {"input_modalities": ["text"]},
                     "top_provider": {"context_length": 40960, "max_completion_tokens": 8192},
                     "pricing": {"prompt": "0.000001", "completion": "0.000002"},
                     "supported_parameters": ["tools", "tool_choice", "reasoning", "temperature"],
                     "reasoning": {"supported_efforts": ["high", "medium", "low"], "default_effort": "medium", "mandatory": false}
+                }, {
+                    "id": "free/coder:free",
+                    "name": "Free: Coder (free)",
+                    "created": 300,
+                    "context_length": 131072,
+                    "architecture": {"input_modalities": ["text"]},
+                    "pricing": {"prompt": "0", "completion": "0"},
+                    "supported_parameters": ["tools", "temperature"]
+                }, {
+                    "id": "vision/seer",
+                    "name": "Vision: Seer",
+                    "created": 200,
+                    "context_length": 1000000,
+                    "architecture": {"input_modalities": ["text", "image"]},
+                    "pricing": {"prompt": "0.000003", "completion": "0.000015"},
+                    "supported_parameters": ["tools", "reasoning"],
+                    "reasoning": {"supported_efforts": ["low", "high"], "default_effort": "high", "mandatory": true}
+                }, {
+                    "id": "plain/chat",
+                    "name": "Plain: Chat",
+                    "created": 400,
+                    "context_length": 8192,
+                    "pricing": {"prompt": "0", "completion": "0"},
+                    "supported_parameters": ["temperature"]
                 }]}).to_string()),
                 "/api/v1/key" if auth == "Bearer sk-or-test" => ("200 OK", "application/json",
                     r#"{"data":{"label":"test","usage":0.5,"limit_remaining":4.25,"is_free_tier":false}}"#.to_string()),

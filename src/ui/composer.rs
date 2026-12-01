@@ -9,6 +9,7 @@ use super::icons::Icon;
 use super::state::{Draft, View, use_app, use_core};
 use super::widgets::{MenuHeading, MenuItem, MenuSeparator, Popover, set_input_value};
 use crate::agent::permissions::PermissionMode;
+use crate::config::ModelSource;
 use crate::llama::server::model_alias;
 use crate::models::download::{self, human_size};
 
@@ -382,6 +383,7 @@ pub fn effort_label(level: &str) -> String {
 #[component]
 fn ModelMenu() -> Element {
     let app = use_app();
+    let core = use_core();
     let rev = app.models_rev;
     let models = use_resource(move || {
         let _ = rev.read();
@@ -391,8 +393,22 @@ fn ModelMenu() -> Element {
                 .unwrap_or_default()
         }
     });
-    let current = app.config.read().model_path.clone();
-    let cur2 = current.clone();
+    let (source, current, api_model, mut api_recent, chosen_effort) = {
+        let cfg = app.config.read();
+        (
+            cfg.model_source,
+            cfg.model_path.clone(),
+            cfg.openrouter.model.clone(),
+            cfg.openrouter.recent.clone(),
+            cfg.effort(),
+        )
+    };
+    let on_api = source == ModelSource::OpenRouter;
+    // The model in use is listed even if it isn't among the recent ones.
+    if let Some(m) = api_model.as_ref().filter(|m| !api_recent.contains(m)) {
+        api_recent.insert(0, m.clone());
+    }
+    let cur2 = current.clone().filter(|_| !on_api);
     // Re-read when the selected model changes.
     let info = use_resource(use_reactive!(|cur2| {
         let p = cur2.clone();
@@ -405,36 +421,48 @@ fn ModelMenu() -> Element {
         }
     }));
     let info = info.read().clone().flatten();
-    let levels = info
-        .as_ref()
-        .map(|i| i.effort_levels.clone())
-        .unwrap_or_default();
-    let chosen = app
-        .config
-        .read()
-        .model_settings()
-        .effort
-        .filter(|e| levels.contains(e));
+    // An OpenRouter model's name and effort levels come from OpenRouter's list.
+    let api_info = api_model
+        .as_deref()
+        .filter(|_| on_api)
+        .and_then(crate::openrouter::cached_model);
+    let levels = match &api_info {
+        Some(m) => m.effort_levels(),
+        None if on_api => Vec::new(),
+        None => info.as_ref().map(|i| i.effort_levels.clone()).unwrap_or_default(),
+    };
+    let default_effort = match &api_info {
+        Some(m) => m.default_effort.clone(),
+        None => info.as_ref().and_then(|i| i.default_effort.clone()),
+    };
+    let chosen = chosen_effort.filter(|e| levels.contains(e));
     // Qwen-style templates only switch thinking on or off.
     let is_switch = levels == ["off", "on"];
-    let effective = chosen
-        .clone()
-        .or_else(|| info.as_ref().and_then(|i| i.default_effort.clone()));
-    let name = current
-        .as_ref()
-        .map(|p| split_quant(&model_alias(p)).0)
-        .unwrap_or_else(|| "Choose a model".into());
+    let effective = chosen.clone().or_else(|| default_effort.clone());
+    let api_name = |id: &str| {
+        crate::openrouter::cached_model(id)
+            .map(|m| m.short_name().to_string())
+            .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(id).to_string())
+    };
+    let name = match (on_api, &api_model, &current) {
+        (true, Some(id), _) => api_name(id),
+        (false, _, Some(p)) => split_quant(&model_alias(p)).0,
+        _ => "Choose a model".into(),
+    };
     let mut view = app.view;
     let mut menu = app.menu;
     let list: Vec<download::LocalModel> = models.read().clone().unwrap_or_default();
+    let n_local = list.len();
     let list_keys = list.clone();
+    let api_keys = api_recent.clone();
+    let core_keys = core.clone();
     rsx! {
         Popover { id: "model-menu", placement: "above-right",
             trigger: rsx! {
                 button { class: "meta-btn", id: "model-btn",
                     onclick: move |_| { document::eval("setTimeout(() => document.querySelector('.model-menu-keys')?.focus(), 30)"); },
                     span { "{name}" }
-                    if let Some(e) = effective.clone().filter(|e| e != "off") {
+                    if let Some(e) = effective.clone().filter(|e| e != "off" && e != "none") {
                         span { class: "meta-dim", if e == "on" { "Thinking" } else { "{effort_label(&e)}" } }
                     }
                 }
@@ -444,17 +472,21 @@ fn ModelMenu() -> Element {
                     if let Key::Character(c) = e.key()
                         && let Ok(n) = c.parse::<usize>()
                         && n >= 1
-                        && let Some(m) = list_keys.get(n - 1)
                     {
-                        actions::select_model(app, m.path.clone());
-                        menu.set(None);
+                        if let Some(m) = list_keys.get(n - 1) {
+                            actions::select_model(app, m.path.clone());
+                            menu.set(None);
+                        } else if let Some(id) = api_keys.get(n - 1 - list_keys.len()) {
+                            actions::use_openrouter_model(app, core_keys.clone(), id);
+                            menu.set(None);
+                        }
                     }
                 },
                 for (i, m) in list.into_iter().enumerate() {
                     {
                         let (n, q) = split_quant(&m.name);
                         let path: PathBuf = m.path.clone();
-                        let checked = current.as_ref() == Some(&m.path);
+                        let checked = !on_api && current.as_ref() == Some(&m.path);
                         rsx! {
                             button { key: "{m.path.display()}", class: "model-row", title: "{m.path.display()} · {human_size(m.size)}",
                                 onclick: move |_| actions::select_model(app, path.clone()),
@@ -462,6 +494,28 @@ fn ModelMenu() -> Element {
                                 if !q.is_empty() { span { class: "model-row-quant", "{q}" } }
                                 span { class: "model-row-right",
                                     if checked { Icon { name: "check", size: 20 } } else if i < 9 { "{i + 1}" }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !api_recent.is_empty() {
+                    if n_local > 0 { MenuSeparator {} }
+                    MenuHeading { label: "OpenRouter" }
+                    for (j, id) in api_recent.into_iter().enumerate() {
+                        {
+                            let i = n_local + j;
+                            let checked = on_api && api_model.as_deref() == Some(id.as_str());
+                            let label = api_name(&id);
+                            let core = core.clone();
+                            let id2 = id.clone();
+                            rsx! {
+                                button { key: "or:{id}", class: "model-row api-model-row", title: "{id} on OpenRouter",
+                                    onclick: move |_| actions::use_openrouter_model(app, core.clone(), &id2),
+                                    span { class: "model-row-name", "{label}" }
+                                    span { class: "model-row-right",
+                                        if checked { Icon { name: "check", size: 20 } } else if i < 9 { "{i + 1}" }
+                                    }
                                 }
                             }
                         }
@@ -478,7 +532,7 @@ fn ModelMenu() -> Element {
                             for l in levels.clone().into_iter() {
                                 {
                                     let checked = effective.as_deref() == Some(l.as_str());
-                                    let is_default = info.as_ref().and_then(|i| i.default_effort.as_deref()) == Some(l.as_str());
+                                    let is_default = default_effort.as_deref() == Some(l.as_str());
                                     let level = l.clone();
                                     rsx! {
                                         button { key: "{l}", class: "model-row",
@@ -496,7 +550,7 @@ fn ModelMenu() -> Element {
                 }
                 button { class: "model-row",
                     onclick: move |_| view.set(View::Models),
-                    span { class: "model-row-name", "Download models…" }
+                    span { class: "model-row-name", if on_api { "Browse models…" } else { "Download models…" } }
                     span { class: "model-row-right dim", Icon { name: "chevron-right", size: 16 } }
                 }
             }

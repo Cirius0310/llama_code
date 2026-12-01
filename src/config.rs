@@ -104,9 +104,22 @@ pub struct OpenRouterSettings {
     pub model: Option<String>,
     /// Per-model settings, keyed by model id.
     pub models: BTreeMap<String, ApiModelSettings>,
+    /// Models used lately, the latest first (the composer's model menu lists them).
+    pub recent: Vec<String>,
 }
 
+/// How many OpenRouter models the composer's menu remembers.
+pub const RECENT_API_MODELS: usize = 8;
+
 impl OpenRouterSettings {
+    /// Make `id` the model, and the first of the recent ones.
+    pub fn choose(&mut self, id: &str) {
+        self.model = Some(id.to_string());
+        self.recent.retain(|r| r != id);
+        self.recent.insert(0, id.to_string());
+        self.recent.truncate(RECENT_API_MODELS);
+    }
+
     /// Settings of the selected model (defaults if it has none yet).
     pub fn model_settings(&self) -> ApiModelSettings {
         self.model

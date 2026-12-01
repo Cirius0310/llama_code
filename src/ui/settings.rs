@@ -246,6 +246,8 @@ fn OpenRouterSection(q: String) -> Element {
     use crate::openrouter;
     let app = use_app();
     let mut config = app.config;
+    let mut settings = app.settings;
+    let mut view = app.view;
     let cfg = config.read().clone();
     let mut keys = use_signal(key_state);
     // Bumped when a key is saved, so a replaced key is checked again.
@@ -346,9 +348,12 @@ fn OpenRouterSection(q: String) -> Element {
         }
         if let Some(e) = key_error.read().clone() { div { class: "error-text", id: "or-key-error", "{e}" } }
         Row { title: "Model", desc: "{model_desc}", q: q.clone(),
-            input { class: "input set-input wide mono", id: "or-model", initial_value: "{id.clone().unwrap_or_default()}",
-                placeholder: "provider/model", spellcheck: "false",
-                onchange: move |e| actions::set_openrouter_model(app, &e.value()) }
+            div { class: "set-buttons",
+                input { class: "input set-input mono", id: "or-model", initial_value: "{id.clone().unwrap_or_default()}",
+                    placeholder: "provider/model", spellcheck: "false",
+                    onchange: move |e| actions::set_openrouter_model(app, &e.value()) }
+                button { class: "btn", id: "or-browse", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Browse…" }
+            }
         }
         Row { title: "Context limit", desc: "Most of the model's context window to use. Every step sends the whole conversation and is paid per token, so a smaller window compacts sooner and costs less per step. Empty uses the whole window ({window} tokens).", q: q.clone(),
             input { class: "input set-input", id: "or-max-context", r#type: "number", min: "4096", initial_value: "{fmt(ms.max_context)}",

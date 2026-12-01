@@ -1,22 +1,195 @@
-//! Models page: local models, Hugging Face search and downloads.
+//! Models page: local models, Hugging Face search and downloads; OpenRouter's models.
 
 use dioxus::prelude::*;
 
 use super::actions;
 use super::state::{use_app, use_core};
+use crate::config::ModelSource;
 use crate::models::download::{self, human_size};
 use crate::models::hf::{self, RepoInfo, Variant};
+use crate::openrouter::{self, ModelInfo};
 
 #[component]
 pub fn ModelsView() -> Element {
+    let app = use_app();
+    // Opens on the source in use.
+    let start = app.config.peek().model_source;
+    let mut tab = use_signal(move || start);
+    let t = tab();
     rsx! {
         div { class: "page",
             div { class: "page-inner",
-                h1 { "Models" }
-                p { class: "muted", "GGUF models run by llama.cpp on this machine." }
-                Downloads {}
-                LocalModels {}
-                HfBrowser {}
+                div { class: "page-head",
+                    h1 { "Models" }
+                    div { class: "segmented", id: "models-tab",
+                        for (s, label) in [(ModelSource::Local, "On this computer"), (ModelSource::OpenRouter, "OpenRouter")] {
+                            button { key: "{label}", class: if t == s { "on" } else { "" }, onclick: move |_| tab.set(s), "{label}" }
+                        }
+                    }
+                }
+                match t {
+                    ModelSource::Local => rsx! {
+                        p { class: "muted", "GGUF models run by llama.cpp on this machine." }
+                        Downloads {}
+                        LocalModels {}
+                        HfBrowser {}
+                    },
+                    ModelSource::OpenRouter => rsx! {
+                        p { class: "muted", "Models on OpenRouter's servers, paid per token (some are free). Only models that can use tools are listed: the agent needs them." }
+                        OpenRouterModels {}
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// How the OpenRouter list is ordered.
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Newest,
+    Cheapest,
+    Context,
+}
+
+/// Rows shown at most (the full list is several hundred models).
+const SHOWN_MAX: usize = 150;
+
+/// 1,048,576 -> "1M", 262,144 -> "262K".
+fn ctx_short(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = format!("{:.1}", n as f64 / 1e6);
+        format!("{}M", m.trim_end_matches(".0"))
+    } else {
+        format!("{}K", (n as f64 / 1000.0).round())
+    }
+}
+
+/// `models` that match every word of `query` (in the id or the name) and the
+/// filters, in `sort` order.
+fn filter_models(models: &[ModelInfo], query: &str, free: bool, images: bool, thinks: bool, sort: Sort) -> Vec<ModelInfo> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut out: Vec<ModelInfo> = models
+        .iter()
+        .filter(|m| m.tools)
+        .filter(|m| {
+            let hay = format!("{} {}", m.id, m.name).to_lowercase();
+            words.iter().all(|w| hay.contains(w.as_str()))
+        })
+        .filter(|m| (!free || m.free()) && (!images || m.vision) && (!thinks || m.reasoning))
+        .cloned()
+        .collect();
+    let price = |m: &ModelInfo| match (m.prompt_price, m.completion_price) {
+        (Some(p), Some(c)) => p + c,
+        _ => f64::MAX,
+    };
+    match sort {
+        Sort::Newest => out.sort_by_key(|m| std::cmp::Reverse(m.created)),
+        Sort::Cheapest => out.sort_by(|a, b| price(a).total_cmp(&price(b))),
+        Sort::Context => out.sort_by_key(|m| std::cmp::Reverse(m.context_length)),
+    }
+    out
+}
+
+#[component]
+fn OpenRouterModels() -> Element {
+    let app = use_app();
+    let core = use_core();
+    let mut refreshes = use_signal(|| 0u32);
+    let list = use_resource(move || async move {
+        // Refresh fetches the list again; otherwise the one saved today is used.
+        let refresh = refreshes() > 0;
+        tokio::spawn(async move { openrouter::models(refresh).await })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| format!("{e:#}")))
+    });
+    let mut query = use_signal(String::new);
+    let mut free = use_signal(|| false);
+    let mut images = use_signal(|| false);
+    let mut thinks = use_signal(|| false);
+    let mut sort = use_signal(|| Sort::Newest);
+    let (current, has_key) = {
+        let cfg = app.config.read();
+        let current = cfg
+            .openrouter
+            .model
+            .clone()
+            .filter(|_| cfg.model_source == ModelSource::OpenRouter);
+        (current, openrouter::api_key().is_some())
+    };
+    let state = list.read().clone();
+    let (all, error) = match &state {
+        Some(Ok(m)) => (m.iter().filter(|m| m.tools).cloned().collect::<Vec<_>>(), None),
+        Some(Err(e)) => (Vec::new(), Some(e.clone())),
+        None => (Vec::new(), None),
+    };
+    let shown = filter_models(&all, &query.read(), free(), images(), thinks(), sort());
+    let count = shown.len();
+    let total = all.len();
+    let chip = |on: bool| if on { "chip on" } else { "chip" };
+    rsx! {
+        section { class: "card",
+            div { class: "card-head",
+                h2 { "OpenRouter" }
+                button { class: "btn small", id: "or-refresh", onclick: move |_| refreshes += 1, "Refresh" }
+            }
+            if !has_key {
+                div { class: "row-note",
+                    span { "Add your OpenRouter API key to run these models." }
+                    button { class: "btn small", onclick: move |_| super::settings::open(app, "model"), "Open Settings" }
+                }
+            }
+            div { class: "search-row",
+                input { class: "input", id: "or-search", placeholder: "Search models, e.g. qwen coder",
+                    oninput: move |e| query.set(e.value()) }
+            }
+            div { class: "curated",
+                button { class: chip(free()), id: "or-free", onclick: move |_| free.toggle(), "Free" }
+                button { class: chip(images()), id: "or-images", onclick: move |_| images.toggle(), "Reads images" }
+                button { class: chip(thinks()), id: "or-thinks", onclick: move |_| thinks.toggle(), "Thinks" }
+                span { class: "curated-gap" }
+                div { class: "segmented", id: "or-sort",
+                    for (s, label) in [(Sort::Newest, "Newest"), (Sort::Cheapest, "Cheapest"), (Sort::Context, "Most context")] {
+                        button { key: "{label}", class: if sort() == s { "on" } else { "" }, onclick: move |_| sort.set(s), "{label}" }
+                    }
+                }
+            }
+            if let Some(e) = error { div { class: "error-text", "{e}" } }
+            if state.is_none() { div { class: "working", span { class: "spinner" } "Loading OpenRouter's models…" } }
+            if total > 0 { p { class: "muted list-count", id: "or-count", "{count} of {total} models" } }
+            div { class: "rows", id: "or-models",
+                for m in shown.into_iter().take(SHOWN_MAX) {
+                    {
+                        let active = current.as_deref() == Some(m.id.as_str());
+                        let id = m.id.clone();
+                        let core = core.clone();
+                        let sub = [Some(m.id.clone()), (m.context_length > 0).then(|| format!("{} context", ctx_short(m.context_length))), m.price_line()]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        rsx! {
+                            div { key: "{m.id}", class: if active { "row active" } else { "row" }, "data-id": "{m.id}",
+                                div { class: "row-main",
+                                    div { class: "row-title", "{m.name}" }
+                                    div { class: "row-sub", "{sub}" }
+                                }
+                                if m.free() { span { class: "badge subtle", "Free" } }
+                                if m.vision { span { class: "badge subtle", title: "Reads images", "Images" } }
+                                if m.reasoning { span { class: "badge subtle", title: "Thinks before answering; effort can be set", "Thinks" } }
+                                if active {
+                                    span { class: "badge", "Active" }
+                                } else {
+                                    button { class: "btn small primary", onclick: move |_| actions::use_openrouter_model(app, core.clone(), &id), "Use" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if count > SHOWN_MAX {
+                p { class: "muted list-count", "Showing the first {SHOWN_MAX}. Search or filter to narrow the list." }
             }
         }
     }
@@ -276,5 +449,50 @@ fn fit_hint(size: u64, vram: Option<u64>) -> (&'static str, &'static str) {
         ("fit-partial", "Partial offload")
     } else {
         ("fit-bad", "Very slow")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(id: &str, created: u64, price: Option<f64>, ctx: u64, vision: bool, reasoning: bool) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            name: format!("Maker: {id}"),
+            created,
+            context_length: ctx,
+            vision,
+            tools: true,
+            reasoning,
+            prompt_price: price,
+            completion_price: price,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filters_and_sorts_the_openrouter_list() {
+        let list = vec![
+            model("qwen/qwen3-coder", 3, Some(0.000001), 262_144, false, false),
+            model("qwen/qwen3-coder:free", 2, Some(0.0), 262_144, false, true),
+            model("anthropic/claude-sonnet", 5, Some(0.00001), 1_000_000, true, true),
+            ModelInfo { tools: false, ..model("openai/no-tools", 9, Some(0.0), 8192, false, false) },
+            model("router/auto", 1, None, 2_000_000, false, false),
+        ];
+        let ids = |v: Vec<ModelInfo>| v.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(filter_models(&list, "", false, false, false, Sort::Newest)),
+            ["anthropic/claude-sonnet", "qwen/qwen3-coder", "qwen/qwen3-coder:free", "router/auto"], "tools only, newest first");
+        assert_eq!(ids(filter_models(&list, "Coder QWEN", false, false, false, Sort::Newest)),
+            ["qwen/qwen3-coder", "qwen/qwen3-coder:free"], "every word, any case");
+        assert_eq!(ids(filter_models(&list, "", true, false, false, Sort::Newest)), ["qwen/qwen3-coder:free"]);
+        assert_eq!(ids(filter_models(&list, "", false, true, true, Sort::Newest)), ["anthropic/claude-sonnet"]);
+        assert_eq!(ids(filter_models(&list, "", false, false, false, Sort::Cheapest)),
+            ["qwen/qwen3-coder:free", "qwen/qwen3-coder", "anthropic/claude-sonnet", "router/auto"], "no price last");
+        assert_eq!(ids(filter_models(&list, "", false, false, false, Sort::Context))[0], "router/auto");
+        assert_eq!(ctx_short(1_048_576), "1M");
+        assert_eq!(ctx_short(2_000_000), "2M");
+        assert_eq!(ctx_short(262_144), "262K");
+        assert_eq!(ctx_short(1_500_000), "1.5M");
     }
 }
