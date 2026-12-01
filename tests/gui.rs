@@ -490,7 +490,10 @@ impl Harness {
             .envs(self.web_env())
             // A free port, written to a file (no race over a port picked here).
             .env("LLAMA_CODE_AUTOMATION_PORT", "0")
-            .env("LLAMA_CODE_AUTOMATION_PORT_FILE", self.port_file());
+            .env("LLAMA_CODE_AUTOMATION_PORT_FILE", self.port_file())
+            // The tests were written for a window without a side pane; the app shows
+            // Session details in sessions (`session_details_in_sessions` checks it).
+            .env("LLAMA_CODE_PANE", "none");
         match &self.server_url {
             Some(url) => c.env("LLAMA_CODE_SERVER_URL", url),
             None => c.env_remove("LLAMA_CODE_SERVER_URL"),
@@ -1134,8 +1137,8 @@ fn terminal_pane_runs_commands() {
     h.term_type("sleep 2; echo after-pane-switch");
     h.key("Return");
     h.wait_js("running before switch", "!!document.querySelector('.term-running')", 10);
-    h.click(".tb-btn[title='Session details']");
-    h.wait_js("info pane shown", "!!document.querySelector('.info-pane')", 10);
+    h.click(".tb-btn[title=Changes]");
+    h.wait_js("changes pane shown", "!!document.querySelector('.diff-body')", 10);
     sleep(Duration::from_secs(3));
     h.click(".tb-btn[title=Terminal]");
     h.wait_js(
@@ -1398,10 +1401,8 @@ fn navigation_pages_panes_and_menus() {
     h.key("Escape");
     h.wait_js("menu closed", "!document.querySelector('.menu')", 5);
 
-    // Panes.
-    h.click(".tb-btn[title='Session details']");
-    h.wait_js("info pane", "!!document.querySelector('.info-pane') && document.body.textContent.includes('This computer')", 10);
-    h.wait_js("git branch shown", "[...document.querySelectorAll('.info-row')].some(r => r.textContent.trim() === 'master' || r.textContent.trim() === 'main')", 10);
+    // Panes. No Session details on the New page (`session_details_in_sessions`).
+    assert!(h.js_bool("!document.querySelector(\".tb-btn[title='Session details']\")"));
     h.click(".tb-btn[title=Changes]");
     h.wait_js(
         "diff pane clean",
@@ -3508,15 +3509,16 @@ fn image_paste_and_vision_answer() {
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model; run with --ignored"]
 fn background_tasks_panel_and_stop() {
+    // Session details as the app opens them: once the session has a message.
     let Some(h) = Harness::start(
         "bgtasks",
-        Opts::model(),
+        Opts {
+            env: &[("LLAMA_CODE_PANE", "")],
+            ..Opts::model()
+        },
     ) else {
         return;
     };
-    h.click(".tb-btn[title='Session details']");
-    h.wait_js("info pane", "!!document.querySelector('.info-pane')", 10);
-    assert!(h.js_bool("document.body.textContent.includes('Commands the agent runs appear here.')"));
 
     h.send_prompt(
         "Use the Bash tool twice. First run `echo quick-check` normally with the description \
@@ -5760,9 +5762,8 @@ fn automatic_context_size_is_remembered() {
 
     let ring = "document.querySelector('.ctx-ring')?.getAttribute('title')";
     let size = "document.querySelector('#ctx-size')?.textContent";
-    h.wait_js("info pane", "!!document.querySelector('#ctx-size')", 10);
-    assert_eq!(h.js(&format!("return {ring};")), json!("Context: 0 tokens (automatic size)"));
-    assert_eq!(h.js(&format!("return {size};")), json!("0 tokens · automatic size"));
+    // The New page: the ring (Session details show once the session has a message).
+    h.wait_js("ring", &format!("{ring} === 'Context: 0 tokens (automatic size)'"), 10);
     h.click(".ctx-ring");
     h.wait_js("context menu", "!!document.querySelector('#ctx-label')", 5);
     assert!(h.js_bool("document.querySelector('.menu, .popover, body').innerText.includes('Compacts automatically at 80% of the window')"));
@@ -7395,4 +7396,56 @@ fn new_session_folder_card() {
     h.wait_js("plan mode", "!!document.querySelector('.meta-btn.mode-plan')", 5);
     assert!(h.js_bool("!document.querySelector(\"[data-menu='mode-menu']\")"));
     assert_eq!(h.config()["permission_mode"].as_str(), Some("plan"));
+}
+
+/// Session details show in sessions and not on the New page, like Claude's;
+/// closing them keeps them closed in other sessions.
+#[test]
+#[ignore]
+fn session_details_in_sessions() {
+    let Some(mut h) = Harness::start(
+        "details-in-sessions",
+        Opts {
+            env: &[("LLAMA_CODE_PANE", "")],
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    for (id, title, at) in [("det-a", "First chat", "10:00"), ("det-b", "Second chat", "11:00")] {
+        let session = serde_json::json!({
+            "id": id, "title": title, "project": h.project,
+            "created": format!("2026-11-24T{at}:00+00:00"), "updated": format!("2026-11-24T{at}:00+00:00"),
+            "messages": [{"role": "user", "content": format!("hello {id}")}, {"role": "assistant", "content": "Hi."}]
+        });
+        std::fs::write(h.sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+    }
+    h.stop_app();
+    h.launch_app();
+    h.wait_js("sessions listed", "document.querySelectorAll('.side-session').length == 2", 10);
+    let details_button = "[...document.querySelectorAll('.tb-right .tb-btn')].some(b => b.title === 'Session details')";
+    let details_open = "!!document.querySelector('.pane.narrow .info-pane')";
+
+    // The New page: no details, no button for them.
+    h.wait_js("new page", "!!document.querySelector('.empty-card')", 10);
+    assert!(h.js_bool(&format!("!{details_open} && !{details_button}")));
+    // A session: open.
+    h.click_text(".side-session", "First chat");
+    h.wait_js("details in a session", details_open, 5);
+    assert!(h.js_bool("document.querySelector('.tb-btn.active')?.title === 'Session details'"));
+    h.wait_js("this computer", "document.querySelector('.info-pane').textContent.includes('This computer')", 5);
+    h.wait_js("git branch shown", "[...document.querySelectorAll('.info-row')].some(r => r.textContent.trim() === 'master' || r.textContent.trim() === 'main')", 10);
+    assert!(h.js_bool("document.querySelector('.info-pane').textContent.includes('Commands the agent runs appear here.')"));
+    h.screenshot("session");
+    // Back to New: hidden; to a session again: shown.
+    h.click_text(".side-item", "New");
+    h.wait_js("hidden on New", &format!("!{details_open} && !{details_button}"), 5);
+    h.click_text(".side-session", "Second chat");
+    h.wait_js("shown again", details_open, 5);
+    // Closed by hand: stays closed in the next session.
+    h.click(".tb-btn.active");
+    h.wait_js("closed", &format!("!{details_open}"), 5);
+    h.click_text(".side-session", "First chat");
+    h.wait_js("first chat", "document.querySelector('.tb-title-text')?.textContent === 'First chat'", 5);
+    assert!(h.js_bool(&format!("!{details_open} && {details_button}")));
 }

@@ -14,7 +14,7 @@ use super::state::{Pane, use_app};
 #[component]
 pub fn PaneHost() -> Element {
     let app = use_app();
-    let pane = *app.pane.read();
+    let pane = app.shown_pane();
     let tasks_open = *app.tasks_open.read();
     let mut wide = use_signal(|| false);
     let class = match (pane, wide()) {

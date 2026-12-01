@@ -154,11 +154,12 @@ fn App() -> Element {
             view: Signal::new(View::Chat),
             downloads: Signal::new(Vec::new()),
             models_rev: Signal::new(0),
-            pane: Signal::new(
-                std::env::var("LLAMA_CODE_PANE")
-                    .ok()
-                    .and_then(|p| Pane::from_key(&p)),
-            ),
+            // Session details are open in sessions (`AppState::shown_pane` hides
+            // them on the New page); LLAMA_CODE_PANE picks another pane, or "none".
+            pane: Signal::new(match std::env::var("LLAMA_CODE_PANE") {
+                Ok(p) if !p.is_empty() => Pane::from_key(&p),
+                _ => Some(Pane::Info),
+            }),
             sidebar_open: Signal::new(true),
             queue: Signal::new(Vec::new()),
             diff_focus: Signal::new(None),

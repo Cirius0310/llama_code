@@ -269,7 +269,7 @@ reinstall the release build so the KDE menu launcher runs the new version.
   `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with
   `LLAMA_CODE_TEST_TUNE=1`.
 - Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_TUNE_TRACE=1`
-  (per-step details of each tuning probe), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files`,
+  (per-step details of each tuning probe), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files|none` (the pane at launch; Session details when unset, `none` in the GUI tests),
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),
   `LLAMA_CODE_SERVER_URL` (use a running llama-server, e.g. from `llama_code serve --port N`,
   instead of starting one); data/config/sessions dirs can be overridden with

@@ -21,7 +21,9 @@ pub fn TitleBar() -> Element {
     let w_quit = window.clone();
     let sidebar_open = *app.sidebar_open.read();
     let view = *app.view.read();
-    let pane = *app.pane.read();
+    let pane = app.shown_pane();
+    // No session details on the New page (Claude hides the button there too).
+    let in_session = !app.session.read().is_empty();
     let tasks_open = *app.tasks_open.read();
     let core = use_core();
     // Unloading is for a loaded model that no run is using.
@@ -144,13 +146,15 @@ pub fn TitleBar() -> Element {
                 }
             }
             div { class: "tb-right", onmousedown: move |e: MouseEvent| e.stop_propagation(),
-                {pane_btn(Pane::Info, "list", "Session details")}
+                if in_session { {pane_btn(Pane::Info, "list", "Session details")} }
                 {pane_btn(Pane::Terminal, "terminal", "Terminal")}
                 {pane_btn(Pane::Diff, "diff", "Changes")}
                 {pane_btn(Pane::Files, "folder", "Files")}
                 Popover { id: "more-menu", placement: "below-right",
                     trigger: rsx! { button { class: "tb-btn", title: "More", Icon { name: "dots", size: 19 } } },
-                    MenuItem { label: "Session details", checked: pane == Some(Pane::Info), onclick: move |_| app.toggle_pane(Pane::Info) }
+                    if in_session {
+                        MenuItem { label: "Session details", checked: pane == Some(Pane::Info), onclick: move |_| app.toggle_pane(Pane::Info) }
+                    }
                     MenuItem { label: "Terminal", checked: pane == Some(Pane::Terminal), onclick: move |_| app.toggle_pane(Pane::Terminal) }
                     MenuItem { label: "Changes", checked: pane == Some(Pane::Diff), onclick: move |_| app.toggle_pane(Pane::Diff) }
                     MenuItem { label: "Files", checked: pane == Some(Pane::Files), onclick: move |_| app.toggle_pane(Pane::Files) }

@@ -531,8 +531,19 @@ impl AppState {
         self.tasks_open.set(true);
     }
 
+    /// The pane on screen. Session details show in sessions but not on the New
+    /// page (an empty session), like Claude's; `pane` keeps the choice meanwhile.
+    pub fn shown_pane(&self) -> Option<Pane> {
+        let p = *self.pane.read();
+        if p == Some(Pane::Info) && self.session.read().is_empty() {
+            None
+        } else {
+            p
+        }
+    }
+
     pub fn toggle_pane(&mut self, p: Pane) {
-        let cur = *self.pane.read();
+        let cur = self.shown_pane();
         self.pane.set(if cur == Some(p) { None } else { Some(p) });
     }
 }
