@@ -91,6 +91,59 @@ pub fn remove_key() -> Result<()> {
     }
 }
 
+/// What OpenRouter says about the key in use (`GET /key`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct KeyInfo {
+    /// Credit left under the key's own spending limit (`None`: the key has no limit).
+    pub limit_remaining: Option<f64>,
+    /// Credits spent with the key so far.
+    pub usage: f64,
+    /// The account never bought credits: free models only, with lower rate limits.
+    pub is_free_tier: bool,
+}
+
+impl KeyInfo {
+    fn parse(v: &Value) -> Self {
+        let d = v.get("data").unwrap_or(v);
+        Self {
+            limit_remaining: d.get("limit_remaining").and_then(Value::as_f64),
+            usage: d.get("usage").and_then(Value::as_f64).unwrap_or(0.0),
+            is_free_tier: d.get("is_free_tier").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+
+    /// One line for Settings, e.g. "Works · free tier" or "Works · $4.20 left on this key".
+    pub fn describe(&self) -> String {
+        let mut s = "Works".to_string();
+        if self.is_free_tier {
+            s.push_str(" · free tier: free models only");
+        }
+        if let Some(left) = self.limit_remaining {
+            s.push_str(&format!(" · ${left:.2} left on this key"));
+        }
+        s
+    }
+}
+
+/// Ask OpenRouter whether the key in use works.
+pub async fn check_key() -> Result<KeyInfo> {
+    let key = api_key().ok_or_else(|| anyhow!("no key"))?;
+    let resp = reqwest::Client::new()
+        .get(format!("{}/key", base_url()))
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .context("reaching OpenRouter")?;
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
+        bail!("OpenRouter refused the key ({status}{}{msg})", if msg.is_empty() { "" } else { ": " });
+    }
+    Ok(KeyInfo::parse(&v))
+}
+
 // ---------------------------------------------------------------- models
 
 /// Effort levels from least to most thinking (OpenRouter's names).
@@ -170,6 +223,30 @@ impl ModelInfo {
         })
     }
 
+    /// One line for Settings: name, context, price, images.
+    pub fn describe(&self) -> String {
+        let mut parts = vec![self.name.clone()];
+        if self.context_length > 0 {
+            parts.push(format!("{} tokens of context", crate::agent::thousands(self.context_length)));
+        }
+        let per_m = |p: f64| {
+            let m = p * 1e6;
+            if m < 0.1 { format!("${m:.3}") } else { format!("${m:.2}") }
+        };
+        match (self.prompt_price, self.completion_price) {
+            (Some(p), Some(c)) if p == 0.0 && c == 0.0 => parts.push("free".into()),
+            (Some(p), Some(c)) => parts.push(format!("{} in, {} out per million tokens", per_m(p), per_m(c))),
+            _ => {}
+        }
+        if self.vision {
+            parts.push("reads images".into());
+        }
+        if !self.tools {
+            parts.push("can't use tools (the agent needs them)".into());
+        }
+        parts.join(" · ")
+    }
+
     /// Effort levels to offer: the model's own list, else the common three for a
     /// model that thinks.
     pub fn effort_levels(&self) -> Vec<String> {
@@ -221,9 +298,12 @@ static CACHE: Mutex<Option<Fetched>> = Mutex::new(None);
 /// A list this old is fetched again before use.
 const FRESH_FOR: Duration = Duration::from_secs(24 * 3600);
 
-/// OpenRouter's reply to `GET /models`, as last fetched.
-fn cache_path() -> PathBuf {
-    crate::config::data_dir().join("openrouter").join("models.json")
+/// OpenRouter's reply to `GET /models`, as last fetched. `None` when the address
+/// is overridden (a test's stand-in): its list stays in memory, away from the
+/// real one in the user's data folder.
+fn cache_path() -> Option<PathBuf> {
+    (base_url() == DEFAULT_URL)
+        .then(|| crate::config::data_dir().join("openrouter").join("models.json"))
 }
 
 fn parse_list(v: &Value) -> Result<Vec<ModelInfo>> {
@@ -238,7 +318,7 @@ fn parse_list(v: &Value) -> Result<Vec<ModelInfo>> {
 fn cached() -> Option<(SystemTime, Arc<Vec<ModelInfo>>)> {
     let mut cache = CACHE.lock().unwrap();
     if cache.is_none() {
-        let path = cache_path();
+        let path = cache_path()?;
         let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
         let v: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
         let models = Arc::new(parse_list(&v).ok()?);
@@ -263,8 +343,9 @@ async fn fetch() -> Result<Arc<Vec<ModelInfo>>> {
     }
     let v: Value = serde_json::from_slice(&bytes).context("OpenRouter's model list")?;
     let models = Arc::new(parse_list(&v)?);
-    let path = cache_path();
-    if let Err(e) = crate::config::write_atomic(&path, &bytes) {
+    if let Some(path) = cache_path()
+        && let Err(e) = crate::config::write_atomic(&path, &bytes)
+    {
         eprintln!("openrouter: saving the model list to {} failed: {e}", path.display());
     }
     *CACHE.lock().unwrap() = Some(Fetched {

@@ -565,6 +565,53 @@ impl Config {
     }
 
     /// Mutable settings of the selected model, created with recommended values.
+    /// Settings of the selected OpenRouter model, created when it has none yet.
+    pub fn api_model_settings_mut(&mut self) -> Option<&mut ApiModelSettings> {
+        let id = self.openrouter.model.clone()?;
+        Some(self.openrouter.models.entry(id).or_default())
+    }
+
+    /// Sampling of the model in use (local or OpenRouter, by [`ModelSource`]).
+    pub fn sampling(&self) -> Sampling {
+        match self.model_source {
+            ModelSource::Local => self.model_settings().sampling,
+            ModelSource::OpenRouter => self.openrouter.model_settings().sampling,
+        }
+    }
+
+    pub fn sampling_mut(&mut self) -> Option<&mut Sampling> {
+        match self.model_source {
+            ModelSource::Local => self.model_settings_mut().map(|m| &mut m.sampling),
+            ModelSource::OpenRouter => self.api_model_settings_mut().map(|m| &mut m.sampling),
+        }
+    }
+
+    /// Reasoning effort chosen for the model in use (`None`: its default).
+    pub fn effort(&self) -> Option<String> {
+        match self.model_source {
+            ModelSource::Local => self.model_settings().effort,
+            ModelSource::OpenRouter => self.openrouter.model_settings().effort,
+        }
+    }
+
+    pub fn set_effort(&mut self, effort: Option<String>) {
+        let slot = match self.model_source {
+            ModelSource::Local => self.model_settings_mut().map(|m| &mut m.effort),
+            ModelSource::OpenRouter => self.api_model_settings_mut().map(|m| &mut m.effort),
+        };
+        if let Some(e) = slot {
+            *e = effort;
+        }
+    }
+
+    /// The name of the model in use, for the UI (`None`: none chosen).
+    pub fn model_name(&self) -> Option<String> {
+        match self.model_source {
+            ModelSource::Local => self.model_path.as_deref().map(model_key),
+            ModelSource::OpenRouter => self.openrouter.model.clone(),
+        }
+    }
+
     pub fn model_settings_mut(&mut self) -> Option<&mut ModelSettings> {
         let key = model_key(self.model_path.as_deref()?);
         let fresh = self.new_model_settings();

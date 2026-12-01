@@ -10,8 +10,8 @@ use super::icons::Icon;
 use super::state::{AppState, ServerStatus, View, use_app, use_core};
 use crate::agent::permissions::{PermissionMode, rule_label};
 use crate::config::{
-    AUTO_CTX_MIN, BrowserMode, KV_CACHE_TYPES, Sampling, model_key, recommended_sampling,
-    recommended_sampling_no_thinking,
+    AUTO_CTX_MIN, BrowserMode, KV_CACHE_TYPES, ModelSource, Sampling, model_key,
+    recommended_sampling, recommended_sampling_no_thinking,
 };
 use crate::llama::build::{self, short};
 use crate::models::download::find_mmproj;
@@ -44,6 +44,9 @@ pub fn SettingsDialog() -> Element {
     let mut query = use_signal(String::new);
     let q = query.read().trim().to_lowercase();
     let searching = !q.is_empty();
+    // llama.cpp's settings (build, server) don't apply to OpenRouter.
+    let local = app.config.read().model_source == ModelSource::Local;
+    let sections = SECTIONS.iter().copied().filter(move |(k, _, _)| local || *k != "llama");
     rsx! {
         div { class: "modal-backdrop", onclick: move |_| settings.set(None),
             div { class: "modal settings-modal", onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -59,7 +62,7 @@ pub fn SettingsDialog() -> Element {
                             input { placeholder: "Search", id: "settings-search",
                                 oninput: move |e| query.set(e.value()) }
                         }
-                        for (key, label, icon) in SECTIONS.iter().copied() {
+                        for (key, label, icon) in sections {
                             button { key: "{key}",
                                 class: if !searching && section == key { "settings-nav-item active" } else { "settings-nav-item" },
                                 onclick: move |_| { query.set(String::new()); super::widgets::set_input_value("settings-search", ""); settings.set(Some(key)); },
@@ -72,7 +75,7 @@ pub fn SettingsDialog() -> Element {
                         if searching || section == "general" { GeneralSection { q: q.clone() } }
                         if searching || section == "model" { ModelSection { q: q.clone() } }
                         if searching || section == "sampling" { SamplingSection { q: q.clone() } }
-                        if searching || section == "llama" { LlamaSection { q: q.clone() } }
+                        if local && (searching || section == "llama") { LlamaSection { q: q.clone() } }
                         if searching || section == "web" { WebSection { q: q.clone() } }
                         if searching || section == "images" { ImagesSection { q: q.clone() } }
                         if searching || section == "permissions" { PermissionsSection { q: q.clone() } }
@@ -192,6 +195,179 @@ fn show_sampling(s: &Sampling) {
 fn ModelSection(q: String) -> Element {
     let app = use_app();
     let core = use_core();
+    let source = app.config.read().model_source;
+    let busy = app.busy() || app.tune.read().running();
+    rsx! {
+        Heading { title: "Model", q: q.clone() }
+        Row { title: "Model source", desc: "Local runs a GGUF model on this computer with llama.cpp. OpenRouter runs models on its servers through its API, paid per token (some models are free).", q: q.clone(),
+            div { class: "segmented", id: "model-source",
+                title: if busy { "Available when no run is active" } else { "" },
+                for (s, label) in [(ModelSource::Local, "Local"), (ModelSource::OpenRouter, "OpenRouter")] {
+                    {
+                        let core = core.clone();
+                        rsx! {
+                            button { key: "{label}", class: if source == s { "on" } else { "" }, disabled: busy,
+                                onclick: move |_| actions::set_model_source(app, core.clone(), s),
+                                "{label}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match source {
+            ModelSource::Local => rsx! { LocalModelSection { q: q.clone() } },
+            ModelSource::OpenRouter => rsx! { OpenRouterSection { q: q.clone() } },
+        }
+    }
+}
+
+/// The key's state, as Settings shows it.
+#[derive(Clone, Copy, PartialEq)]
+enum KeyState {
+    None,
+    Saved,
+    /// From `OPENROUTER_API_KEY`: shown, not editable here.
+    Env,
+}
+
+fn key_state() -> KeyState {
+    if crate::openrouter::key_from_env() {
+        KeyState::Env
+    } else if crate::openrouter::api_key().is_some() {
+        KeyState::Saved
+    } else {
+        KeyState::None
+    }
+}
+
+#[component]
+fn OpenRouterSection(q: String) -> Element {
+    use crate::openrouter;
+    let app = use_app();
+    let mut config = app.config;
+    let cfg = config.read().clone();
+    let mut keys = use_signal(key_state);
+    // Bumped when a key is saved, so a replaced key is checked again.
+    let mut key_rev = use_signal(|| 0u32);
+    let mut draft = use_signal(String::new);
+    let mut key_error = use_signal(|| None::<String>);
+    let key_now = *keys.read();
+    // Checked with OpenRouter whenever the key changes.
+    let check = use_resource(move || async move {
+        let _ = key_rev.read();
+        if *keys.read() == KeyState::None {
+            return None;
+        }
+        Some(
+            tokio::spawn(openrouter::check_key())
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .and_then(|r| r)
+                .map_err(|e| format!("{e:#}")),
+        )
+    });
+    let checked = check.read().clone().flatten();
+    let key_desc = match (key_now, &checked) {
+        (KeyState::None, _) => "Needed to use OpenRouter. Create one at openrouter.ai/settings/keys.".to_string(),
+        (KeyState::Env, _) | (KeyState::Saved, _) => {
+            let from = if key_now == KeyState::Env {
+                format!("From the {} environment variable.", openrouter::KEY_ENV)
+            } else {
+                "Saved on this computer, readable only by you.".to_string()
+            };
+            match &checked {
+                None => format!("{from} Checking it…"),
+                Some(Ok(info)) => format!("{from} {}.", info.describe()),
+                Some(Err(e)) => format!("{from} {e}."),
+            }
+        }
+    };
+    let mut save = move || {
+        let k = draft.read().clone();
+        match openrouter::save_key(&k) {
+            Ok(()) => {
+                draft.set(String::new());
+                super::widgets::set_input_value("or-key", "");
+                key_error.set(None);
+                keys.set(key_state());
+                key_rev += 1;
+            }
+            Err(e) => key_error.set(Some(format!("{e:#}"))),
+        }
+    };
+    let remove_key = move |_| {
+        match openrouter::remove_key() {
+            Ok(()) => key_error.set(None),
+            Err(e) => key_error.set(Some(format!("{e:#}"))),
+        }
+        keys.set(key_state());
+    };
+
+    let id = cfg.openrouter.model.clone();
+    let id2 = id.clone();
+    let info = use_resource(use_reactive!(|id2| async move {
+        let id = id2?;
+        Some(
+            tokio::spawn(async move { openrouter::model(&id).await })
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .and_then(|r| r)
+                .map_err(|e| format!("{e:#}")),
+        )
+    }));
+    let info = info.read().clone().flatten();
+    let model_desc = match (&id, &info) {
+        (None, _) => "OpenRouter's id for the model, e.g. qwen/qwen3-coder (see openrouter.ai/models).".to_string(),
+        (Some(_), None) => "Looking it up…".to_string(),
+        (Some(_), Some(Ok(m))) => m.describe(),
+        (Some(_), Some(Err(e))) => e.clone(),
+    };
+    let window = match &info {
+        Some(Ok(m)) if m.context_length > 0 => crate::agent::thousands(m.context_length),
+        _ => "the model's".to_string(),
+    };
+    let ms = cfg.openrouter.model_settings();
+    rsx! {
+        Row { title: "API key", desc: "{key_desc}", q: q.clone(),
+            if key_now != KeyState::Env {
+                div { class: "set-buttons",
+                    input { class: "input set-input mono", id: "or-key", r#type: "password", autocomplete: "off",
+                        placeholder: if key_now == KeyState::Saved { "Paste a new key" } else { "sk-or-…" },
+                        oninput: move |e| draft.set(e.value()),
+                        onkeydown: move |e: KeyboardEvent| if e.key() == Key::Enter && !draft.read().trim().is_empty() { save() },
+                    }
+                    button { class: "btn", id: "or-key-save", disabled: draft.read().trim().is_empty(), onclick: move |_| save(), "Save" }
+                    if key_now == KeyState::Saved {
+                        button { class: "btn", id: "or-key-remove", onclick: remove_key, "Remove" }
+                    }
+                }
+            }
+        }
+        if let Some(e) = key_error.read().clone() { div { class: "error-text", id: "or-key-error", "{e}" } }
+        Row { title: "Model", desc: "{model_desc}", q: q.clone(),
+            input { class: "input set-input wide mono", id: "or-model", initial_value: "{id.clone().unwrap_or_default()}",
+                placeholder: "provider/model", spellcheck: "false",
+                onchange: move |e| actions::set_openrouter_model(app, &e.value()) }
+        }
+        Row { title: "Context limit", desc: "Most of the model's context window to use. Every step sends the whole conversation and is paid per token, so a smaller window compacts sooner and costs less per step. Empty uses the whole window ({window} tokens).", q: q.clone(),
+            input { class: "input set-input", id: "or-max-context", r#type: "number", min: "4096", initial_value: "{fmt(ms.max_context)}",
+                placeholder: "Whole window", disabled: id.is_none(),
+                onchange: move |e| {
+                    let v = opt(&e.value());
+                    if let Some(m) = config.write().api_model_settings_mut() {
+                        m.max_context = v;
+                    }
+                    app.save_config();
+                } }
+        }
+    }
+}
+
+#[component]
+fn LocalModelSection(q: String) -> Element {
+    let app = use_app();
+    let core = use_core();
     let mut config = app.config;
     let mut view = app.view;
     let mut settings = app.settings;
@@ -199,7 +375,6 @@ fn ModelSection(q: String) -> Element {
     let cfg = config.read().clone();
     let Some(model) = cfg.model_path.clone() else {
         return rsx! {
-            Heading { title: "Model", q: q.clone() }
             Row { title: "No model selected", desc: "Download or choose one first.", q: q.clone(),
                 button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Open Models" }
             }
@@ -284,7 +459,6 @@ fn ModelSection(q: String) -> Element {
         None => "--image-min-tokens. More tokens let the model read small text and detail; each image uses more context. Empty uses the model's default.".to_string(),
     };
     rsx! {
-        Heading { title: "Model", q: q.clone() }
         Row { title: "{name}", desc: "{model_desc}", q: q.clone(),
             button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Change…" }
         }
@@ -363,32 +537,41 @@ fn SamplingSection(q: String) -> Element {
     let app = use_app();
     let mut config = app.config;
     let cfg = config.read().clone();
-    let Some(model) = cfg.model_path.clone() else {
+    // The GGUF's metadata, for a local model.
+    let path = cfg
+        .model_path
+        .clone()
+        .filter(|_| cfg.model_source == ModelSource::Local);
+    let info = use_resource(use_reactive!(|path| async move {
+        let p = path?;
+        tokio::task::spawn_blocking(move || gguf::cached_info(&p))
+            .await
+            .ok()
+            .flatten()
+    }));
+    let Some(name) = cfg.model_name() else {
         return rsx! { Heading { title: "Sampling", q: q.clone() } };
     };
-    let name = model_key(&model);
-    let s = cfg.model_settings().sampling;
-    let m2 = model.clone();
-    let info = use_resource(move || {
-        let p = m2.clone();
-        async move {
-            tokio::task::spawn_blocking(move || gguf::cached_info(&p))
-                .await
-                .ok()
-                .flatten()
-        }
-    });
+    let s = cfg.sampling();
     let info = info.read().clone().flatten();
     let file_defaults = info
         .as_ref()
         .map(|i| i.sampling.clone())
         .unwrap_or_default();
-    let effort_levels = info
-        .as_ref()
-        .map(|i| i.effort_levels.clone())
-        .unwrap_or_default();
-    let default_effort = info.as_ref().and_then(|i| i.default_effort.clone());
-    let current_effort = cfg.model_settings().effort;
+    // An OpenRouter model's levels come from OpenRouter's model list.
+    let api_info = match cfg.model_source {
+        ModelSource::OpenRouter => crate::openrouter::cached_model(&name),
+        ModelSource::Local => None,
+    };
+    let effort_levels = match &api_info {
+        Some(m) => m.effort_levels(),
+        None => info.as_ref().map(|i| i.effort_levels.clone()).unwrap_or_default(),
+    };
+    let default_effort = match &api_info {
+        Some(m) => m.default_effort.clone(),
+        None => info.as_ref().and_then(|i| i.default_effort.clone()),
+    };
+    let current_effort = cfg.effort();
     let recommended = recommended_sampling(&name);
     let no_thinking = recommended_sampling_no_thinking(&name);
     let ph = |v: Option<String>| {
@@ -396,8 +579,8 @@ fn SamplingSection(q: String) -> Element {
             .unwrap_or_else(|| "model default".into())
     };
     let set = move |f: Box<dyn FnOnce(&mut Sampling)>| {
-        if let Some(ms) = config.write().model_settings_mut() {
-            f(&mut ms.sampling);
+        if let Some(s) = config.write().sampling_mut() {
+            f(s);
         }
         app.save_config();
     };
@@ -413,8 +596,16 @@ fn SamplingSection(q: String) -> Element {
                 *s = r;
                 s.max_tokens = keep;
             }));
-            show_sampling(&config.read().model_settings().sampling);
+            show_sampling(&config.read().sampling());
         }
+    };
+    // Without a limit, each OpenRouter provider applies its own.
+    let (max_desc, max_placeholder) = match cfg.model_source {
+        ModelSource::OpenRouter => (
+            "Longest single response, thinking included. Empty leaves it to the provider.",
+            "Provider's default",
+        ),
+        ModelSource::Local => ("Longest single response. Empty means no limit.", "No limit"),
     };
     let presets_desc = match (&recommended, &no_thinking) {
         (Some(_), Some(_)) => "Recommended values come from the model's vendor: one set for thinking, one for when thinking is off.",
@@ -456,8 +647,8 @@ fn SamplingSection(q: String) -> Element {
                 placeholder: "model default",
                 onchange: move |e| { let v = opt(&e.value()); s6(Box::new(move |s| s.presence_penalty = v)); } }
         }
-        Row { title: "Max output tokens", desc: "Longest single response. Empty means no limit.", q: q.clone(),
-            input { class: "input set-input", id: "s-max_tokens", r#type: "number", initial_value: "{fmt(s.max_tokens)}", placeholder: "No limit",
+        Row { title: "Max output tokens", desc: "{max_desc}", q: q.clone(),
+            input { class: "input set-input", id: "s-max_tokens", r#type: "number", initial_value: "{fmt(s.max_tokens)}", placeholder: "{max_placeholder}",
                 onchange: move |e| { let v = opt(&e.value()); s7(Box::new(move |s| s.max_tokens = v)); } }
         }
         if !effort_levels.is_empty() {
@@ -490,7 +681,7 @@ fn SamplingSection(q: String) -> Element {
                     },
                     _ => rsx! {},
                 }
-                button { class: "btn", onclick: move |_| { s9(Box::new(|s| *s = Sampling::default())); show_sampling(&config.read().model_settings().sampling); }, "Reset to model defaults" }
+                button { class: "btn", onclick: move |_| { s9(Box::new(|s| *s = Sampling::default())); show_sampling(&config.read().sampling()); }, "Reset to model defaults" }
             }
         }
     }

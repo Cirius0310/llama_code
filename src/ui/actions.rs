@@ -1378,6 +1378,8 @@ pub fn select_model(app: AppState, path: PathBuf) {
     {
         let mut c = config.write();
         c.model_path = Some(path);
+        // Picking a local model means running it locally.
+        c.model_source = crate::config::ModelSource::Local;
         // First use: store the recommended sampling for this model family, and the
         // server settings of the same base model if one is set up already.
         c.set_up_selected_model();
@@ -1417,9 +1419,36 @@ pub fn start_mmproj_download(app: AppState, repo: String) {
 /// Set the reasoning effort of the selected model (`None` = template default).
 pub fn set_effort(app: AppState, effort: Option<String>) {
     let mut config = app.config;
-    if let Some(ms) = config.write().model_settings_mut() {
-        ms.effort = effort;
+    config.write().set_effort(effort);
+    app.save_config();
+}
+
+/// Settings → Model → Model source. Going to OpenRouter unloads the local model:
+/// nothing uses its VRAM until the source is local again (and GenerateImage
+/// needs the room).
+pub fn set_model_source(app: AppState, core: Arc<Core>, source: crate::config::ModelSource) {
+    let mut config = app.config;
+    if config.peek().model_source == source {
+        return;
     }
+    config.write().model_source = source;
+    app.save_config();
+    if source == crate::config::ModelSource::OpenRouter {
+        unload_model(app, core);
+    } else {
+        let mut server = app.server;
+        server.set(ServerStatus::Stopped);
+    }
+}
+
+/// The OpenRouter model to use (its id, e.g. `qwen/qwen3-coder`); empty: none.
+pub fn set_openrouter_model(app: AppState, id: &str) {
+    let id = id.trim();
+    let mut config = app.config;
+    if config.peek().openrouter.model.as_deref() == Some(id).filter(|i| !i.is_empty()) {
+        return;
+    }
+    config.write().openrouter.model = (!id.is_empty()).then(|| id.to_string());
     app.save_config();
 }
 

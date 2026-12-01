@@ -54,6 +54,8 @@ struct Opts {
     fresh_model_settings: bool,
     /// More of the config file (tables such as `[images]`), after the rest.
     config: &'static str,
+    /// More top-level config keys (e.g. `model_source = "openrouter"`), before any table.
+    top: &'static str,
 }
 
 impl Default for Opts {
@@ -67,6 +69,7 @@ impl Default for Opts {
             effort: "low",
             fresh_model_settings: false,
             config: "",
+            top: "",
         }
     }
 }
@@ -398,10 +401,11 @@ impl Harness {
         std::fs::write(
             cfg.join("config.toml"),
             format!(
-                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\nweb_browser = \"separate\"\n{model_settings}\n{}",
+                "{model_line}ctx_size = 16384\nn_gpu_layers = -1\npermission_mode = \"{}\"\nrecent_projects = [{:?}]\ntheme = \"dark\"\ncheck_updates_on_launch = {}\nweb_browser = \"separate\"\n{}\n{model_settings}\n{}",
                 opts.mode,
                 project.display().to_string(),
                 opts.check_updates,
+                opts.top,
                 opts.config
             ),
         )
@@ -3248,6 +3252,166 @@ fn test_png_with(text: &str) -> Vec<u8> {
     std::fs::read(p).unwrap()
 }
 
+/// Settings → Model → Model source: OpenRouter swaps the llama.cpp settings for
+/// its own (key, model, context limit), checks the key with OpenRouter and keeps
+/// it in its own file only the user can read; the Sampling section's effort
+/// levels come from OpenRouter's model list. Back to Local brings everything back.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn openrouter_settings() {
+    use std::os::unix::fs::PermissionsExt;
+    let (url, _seen) = serve_openrouter(|_, _| String::new());
+    let Some(h) = Harness::start("openrouter-settings", Opts { env: openrouter_env(url), ..Default::default() }) else {
+        return;
+    };
+    let content = |text: &str| format!("document.querySelector('.settings-content').textContent.includes({})", Value::from(text));
+    let nav_has = |label: &str| {
+        h.js_bool(&format!("[...document.querySelectorAll('.settings-nav-item')].some(b => b.textContent.trim() === '{label}')"))
+    };
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js("source row", "!!document.querySelector('#model-source button.on')", 10);
+    assert!(h.js_bool("document.querySelector('#model-source button.on').textContent === 'Local'"));
+    assert!(nav_has("llama.cpp"));
+
+    h.click_text("#model-source button", "OpenRouter");
+    h.wait_js("OpenRouter settings", "!!document.querySelector('#or-key') && !document.querySelector('#ctx-size')", 10);
+    h.wait_js("no key yet", &content("Create one at openrouter.ai/settings/keys"), 5);
+    assert!(!nav_has("llama.cpp"), "llama.cpp's settings don't apply");
+    assert_eq!(h.config()["model_source"].as_str(), Some("openrouter"));
+    h.screenshot("no-key");
+
+    // A key OpenRouter refuses, then a good one (Enter saves).
+    let key_file = h.cfg_file.with_file_name("openrouter-key");
+    let enter_key = |key: &str| {
+        h.click("#or-key");
+        h.wait_js("key field focused", "document.activeElement?.id === 'or-key'", 5);
+        h.type_text(key);
+        h.key("Return");
+    };
+    enter_key("sk-or-wrong");
+    h.wait_js("refused", &content("OpenRouter refused the key"), 10);
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), "sk-or-wrong");
+    enter_key("sk-or-test");
+    h.wait_js("key works", &content("Works · $4.25 left on this key"), 10);
+    assert_eq!(std::fs::read_to_string(&key_file).unwrap(), "sk-or-test", "replaced");
+    assert_eq!(std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(h.js_bool("document.querySelector('#or-key').value === ''"), "the field is cleared");
+    assert!(!std::fs::read_to_string(&h.cfg_file).unwrap().contains("sk-or"), "not in the config");
+
+    // The model, looked up in OpenRouter's list; a context limit for it.
+    h.set_field("or-model", "test/model");
+    h.wait_js("model found", &content("Test: Model · 40,960 tokens of context · $1.00 in, $2.00 out per million tokens"), 10);
+    assert_eq!(h.config()["openrouter"]["model"].as_str(), Some("test/model"));
+    h.set_field("or-max-context", "20000");
+    assert_eq!(h.config()["openrouter"]["models"]["test/model"]["max_context"].as_integer(), Some(20000));
+    h.screenshot("openrouter");
+
+    // Its effort levels, from the model list, saved with its settings.
+    h.click_text(".settings-nav-item", "Sampling");
+    h.wait_js("sampling", "!!document.querySelector('#s-temperature')", 10);
+    let levels = h.js("return [...document.querySelectorAll('.settings-content .segmented button')].map(b => b.textContent);");
+    assert_eq!(levels, serde_json::json!(["Low", "Medium", "High"]));
+    assert!(h.js_bool("document.querySelector('.settings-content .segmented button.on')?.textContent === 'Medium'"), "the model's default");
+    h.click_text(".settings-content .segmented button", "High");
+    h.wait_js("high", "document.querySelector('.settings-content .segmented button.on')?.textContent === 'High'", 5);
+    h.set_field("s-temperature", "0.4");
+    let m = &h.config()["openrouter"]["models"]["test/model"];
+    assert_eq!(m["effort"].as_str(), Some("high"));
+    assert_eq!(m["sampling"]["temperature"].as_float(), Some(0.4));
+
+    // Back to the local model.
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js("model section", "!!document.querySelector('#model-source')", 10);
+    h.click_text("#model-source button", "Local");
+    h.wait_js("local settings", "!document.querySelector('#or-key')", 10);
+    assert_eq!(h.config()["model_source"].as_str(), Some("local"));
+    assert!(nav_has("llama.cpp"));
+    assert_eq!(h.config()["openrouter"]["model"].as_str(), Some("test/model"), "kept for next time");
+    h.screenshot("local-again");
+}
+
+/// A run on OpenRouter: no llama-server, requests with the key and the model id
+/// and OpenRouter's own fields, thinking shown and sent back unchanged.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn openrouter_run() {
+    use serde_json::json;
+    let (url, seen) = serve_openrouter(|req, idx| {
+        if req.get("tools").is_none() {
+            return sse(&[
+                json!({"choices":[{"delta":{"content":"Calc check"}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ]);
+        }
+        let piece = |text: &str| json!({"type":"reasoning.text","text":text,"format":"test-v1","index":0});
+        match idx {
+            0 => sse(&[
+                json!({"choices":[{"delta":{"role":"assistant","reasoning":"Let me read ","reasoning_details":[piece("Let me read ")]}}]}),
+                json!({"choices":[{"delta":{"reasoning":"calc.py first.","reasoning_details":[piece("calc.py first.")]}}]}),
+                json!({"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","signature":"SIG","format":"test-v1","index":0}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"calc.py\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3000,"completion_tokens":40,"cost":0.0031}}),
+            ]),
+            _ => sse(&[
+                json!({"choices":[{"delta":{"content":"calc.py has add(), which subtracts."}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3100,"completion_tokens":12,"cost":0.0004,"prompt_tokens_details":{"cached_tokens":2900}}}),
+            ]),
+        }
+    });
+    let Some(h) = Harness::start(
+        "openrouter-run",
+        Opts {
+            mode: "bypass",
+            env: openrouter_env(url),
+            top: "model_source = \"openrouter\"",
+            config: "[openrouter]\nmodel = \"test/model\"\n[openrouter.models.\"test/model\"]\neffort = \"low\"\n",
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    std::fs::write(h.cfg_file.with_file_name("openrouter-key"), "sk-or-test").unwrap();
+    h.send_prompt("What does calc.py do?");
+    h.wait_idle(60);
+    h.wait_js("reply", "document.querySelector('.transcript').textContent.includes('calc.py has add(), which subtracts.')", 10);
+    h.screenshot("done");
+
+    let reqs: Vec<(String, Value)> = seen.lock().unwrap().iter().filter(|(_, r)| r.get("tools").is_some()).cloned().collect();
+    assert_eq!(reqs.len(), 2);
+    for (auth, r) in &reqs {
+        assert_eq!(auth, "Bearer sk-or-test");
+        assert_eq!(r["model"], "test/model");
+        assert_eq!(r["reasoning"], json!({"effort": "low"}));
+        assert!(r.get("max_tokens").is_none(), "no limit unless the user sets one: the provider's own");
+        for k in ["chat_template_kwargs", "reasoning_budget_tokens", "repeat_penalty"] {
+            assert!(r.get(k).is_none(), "{k} is llama-server's");
+        }
+    }
+    let msgs = reqs[1].1["messages"].as_array().unwrap();
+    let asst = msgs.iter().rfind(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(
+        asst["reasoning_details"],
+        json!([{"type":"reasoning.text","text":"Let me read calc.py first.","format":"test-v1","index":0,"signature":"SIG"}]),
+        "sent back whole and unchanged"
+    );
+    assert!(asst.get("reasoning_content").is_none());
+    // The session keeps the readable thinking for the transcript and the details
+    // for the next request.
+    let file = std::fs::read_dir(&h.sessions)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .expect("a saved session");
+    let session: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(session["model"], "test/model");
+    let stored = session["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(stored["reasoning_content"], "Let me read calc.py first.");
+    assert_eq!(stored["reasoning_details"][0]["signature"], "SIG");
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
 fn settings_dialog_sampling_and_effort_menu() {
@@ -5385,6 +5549,98 @@ fn serve_chat_with(
         }
     });
     (port, log)
+}
+
+/// What the OpenRouter stand-in got: each chat request's Authorization header and body.
+type OpenRouterLog = std::sync::Arc<Mutex<Vec<(String, Value)>>>;
+
+/// A stand-in for OpenRouter's API at the returned URL (`…/api/v1`): `GET /models`
+/// lists one model, `test/model` (40,960 tokens of context, thinks at low, medium
+/// or high effort, takes tools); `GET /key` accepts `sk-or-test` (with $4.25 left)
+/// and refuses other keys; each `POST /chat/completions` with that key is answered
+/// with `answer(request, index)`, where `index` counts the requests with tools.
+fn serve_openrouter(answer: impl Fn(&Value, usize) -> String + Send + 'static) -> (String, OpenRouterLog) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log: OpenRouterLog = Default::default();
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        let mut agent_requests = 0;
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 65536];
+            let head_end = loop {
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(i + 4);
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            let Some(head_end) = head_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let lower = head.to_lowercase();
+            let len: usize = lower
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                .unwrap_or(0);
+            while buf.len() < head_end + len {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let auth = head
+                .lines()
+                .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.trim().to_string()))
+                .unwrap_or_default();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let refused = (
+                "401 Unauthorized",
+                "application/json",
+                r#"{"error":{"code":401,"message":"User not found."}}"#.to_string(),
+            );
+            let (status, ctype, body) = match path.as_str() {
+                "/api/v1/models" => ("200 OK", "application/json", serde_json::json!({"data": [{
+                    "id": "test/model",
+                    "name": "Test: Model",
+                    "context_length": 40960,
+                    "architecture": {"input_modalities": ["text"]},
+                    "top_provider": {"context_length": 40960, "max_completion_tokens": 8192},
+                    "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+                    "supported_parameters": ["tools", "tool_choice", "reasoning", "temperature"],
+                    "reasoning": {"supported_efforts": ["high", "medium", "low"], "default_effort": "medium", "mandatory": false}
+                }]}).to_string()),
+                "/api/v1/key" if auth == "Bearer sk-or-test" => ("200 OK", "application/json",
+                    r#"{"data":{"label":"test","usage":0.5,"limit_remaining":4.25,"is_free_tier":false}}"#.to_string()),
+                "/api/v1/key" => refused.clone(),
+                "/api/v1/chat/completions" if auth != "Bearer sk-or-test" => refused.clone(),
+                "/api/v1/chat/completions" => {
+                    let req: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+                    seen.lock().unwrap().push((auth.clone(), req.clone()));
+                    let idx = agent_requests;
+                    if req.get("tools").is_some() {
+                        agent_requests += 1;
+                    }
+                    ("200 OK", "text/event-stream", answer(&req, idx))
+                }
+                _ => ("404 Not Found", "text/plain", String::new()),
+            };
+            let _ = stream.write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    .as_bytes(),
+            );
+        }
+    });
+    (format!("http://127.0.0.1:{port}/api/v1"), log)
+}
+
+/// The app's environment for an OpenRouter stand-in at `url`, ignoring any key
+/// in the environment the tests run in.
+fn openrouter_env(url: String) -> &'static [(&'static str, &'static str)] {
+    let url: &'static str = Box::leak(url.into_boxed_str());
+    Box::leak(Box::new([("LLAMA_CODE_OPENROUTER_URL", url), ("OPENROUTER_API_KEY", "")]))
 }
 
 /// An SSE body from these chunks.
