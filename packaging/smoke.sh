@@ -1,13 +1,14 @@
 #!/bin/bash
 # Smoke test of an installed Llama Code: `--version`, `doctor`, then the app on a
-# private X display (Xvfb), checked through its automation bridge: the window
-# draws the sidebar and the composer, and offers llama.cpp. CI runs it on each
+# private X display (Xvfb), checked through its automation bridge (the page has
+# the sidebar and the composer, and offers llama.cpp) and on screen (painted). CI runs it on each
 # distribution after installing the package (.github/workflows/release.yml); it
 # works locally too, with nothing written outside a temporary folder:
 #
 #   packaging/smoke.sh [path/to/llama-code] [screenshot.png]
 #
-# Needs Xvfb and curl (and ImageMagick's `import` for the screenshot).
+# Needs Xvfb, curl and ImageMagick (`import` and `identify`, to check that the
+# window is painted and for the screenshot).
 set -euo pipefail
 BIN=${1:-llama-code}
 SHOT=${2:-}
@@ -57,10 +58,26 @@ for _ in $(seq 120); do
     case "$OUT" in *llama.cpp*) break ;; esac
     sleep 0.5
 done
-if [ -n "$SHOT" ] && command -v import >/dev/null; then
-    import -display ":$N" -window root "$SHOT" || true
-fi
 case "$OUT" in
-    *"llama.cpp isn't installed yet"*) echo "OK: the window is drawn and offers llama.cpp: $OUT" ;;
+    *"llama.cpp isn't installed yet"*) echo "OK: the page is there and offers llama.cpp: $OUT" ;;
     *) echo "FAIL: the window didn't show what it should (got: $OUT)"; cat "$WORK/app.log"; exit 1 ;;
 esac
+
+# The page being there isn't the window being painted: wait until the screen has
+# more than a few colors (text and icons), up to 20 s.
+if command -v import >/dev/null && command -v identify >/dev/null; then
+    COLORS=0
+    for _ in $(seq 40); do
+        import -display ":$N" -window root "$WORK/shot.png" 2>/dev/null || true
+        COLORS=$(identify -format %k "$WORK/shot.png" 2>/dev/null || echo 0)
+        [ "$COLORS" -gt 50 ] && break
+        sleep 0.5
+    done
+    [ -n "$SHOT" ] && cp "$WORK/shot.png" "$SHOT"
+    if [ "$COLORS" -le 50 ]; then
+        echo "FAIL: the window stays blank ($COLORS colors on screen)"; cat "$WORK/app.log"; exit 1
+    fi
+    echo "OK: the window is painted ($COLORS colors on screen)"
+else
+    echo "(no ImageMagick: the painting isn't checked)"
+fi

@@ -12,7 +12,8 @@ The Linux packages come from `.github/workflows/release.yml`:
 2. **smoke**: installs each package on Ubuntu 22.04 and 24.04, Debian 12 and 13, Fedora,
    openSUSE Tumbleweed and Arch (the tarball there) and runs `smoke.sh`: `llama-code
    --version`, `llama-code doctor`, and the app on Xvfb, checked through its automation
-   bridge (the window draws and offers llama.cpp). The screenshots are the run's artifacts.
+   bridge (the page offers llama.cpp) and on screen (the window gets painted). The
+   screenshots are the run's artifacts.
 3. **release**, for a `v*` tag only: a GitHub release with the packages.
 
 A manual run (Actions → Linux packages → Run workflow) does the first two and keeps the
