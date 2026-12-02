@@ -100,7 +100,7 @@ jobs:
             dnf)
               dnf install -y --nogpgcheck ./dist/llama-code-*.rpm xorg-x11-server-Xvfb curl ImageMagick ;;
             zypper)
-              zypper --non-interactive install --allow-unsigned-rpm ./dist/llama-code-*.rpm xorg-x11-server-Xvfb curl ImageMagick ;;
+              zypper --non-interactive install --allow-unsigned-rpm ./dist/llama-code-*.rpm xorg-x11-server-Xvfb curl ImageMagick dejavu-fonts ;;
             tar)
               pacman -Syu --noconfirm webkit2gtk-4.1 gtk3 openssl-3 xorg-server-xvfb curl imagemagick
               tar xzf dist/llama-code-*-linux-x86_64.tar.gz
