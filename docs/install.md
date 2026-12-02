@@ -17,8 +17,9 @@ sudo zypper install ./llama-code-0.1.0-1.x86_64.rpm  # openSUSE
 
 The package installs `llama-code` in `/usr/bin` with its launcher (Development → Llama
 Code) and pulls in the webview libraries. On Arch and others, take the tarball: install
-`webkit2gtk-4.1`, then run `./llama-code install` from the unpacked folder, which puts the
-binary in `~/.local/bin` and adds the launcher.
+`webkit2gtk-4.1` and OpenSSL 3 (`openssl-3` on Arch, which has moved on to OpenSSL 4), then
+run `./llama-code install` from the unpacked folder, which puts the binary in
+`~/.local/bin` and adds the launcher.
 
 ## Check the system
 

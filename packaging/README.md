@@ -50,4 +50,6 @@ the one to hand out.
 The binary doesn't link libxdo (Arch and Fedora have moved past `libxdo.so.3`): the
 webview's menu library would use it only for menu items the app never creates, so
 `.cargo/config.toml` replaces libxdo-sys's link step and `src/xdo_stub.rs` stands in for
-the three functions it names.
+the three functions it names. It does link OpenSSL 3 (`libssl.so.3`): the webview
+library's websocket crate (tungstenite, for Dioxus's dev tools) turns on its native TLS, and
+an app can't turn that off. Arch has moved to OpenSSL 4 and keeps 3 as `openssl-3`.

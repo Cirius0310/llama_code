@@ -303,7 +303,8 @@ with an NVIDIA GPU.
   release on `v*` tags; `.rpm` requirements from `packaging/rpm-requires.sh`, the binary's own NEEDED
   sonames). `install` does nothing for the packaged `/usr/bin/llama-code`. No libxdo: `.cargo/config.toml`
   overrides libxdo-sys's link step and `src/xdo_stub.rs` defines the three symbols muda names (menu items the
-  app never has); `libxdo.so.3` is gone from Arch and Fedora.
+  app never has); `libxdo.so.3` is gone from Arch and Fedora. OpenSSL 3 stays (dioxus's tungstenite with
+  native-tls; Arch: `openssl-3`).
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
   `src/cli.rs` (`llama_code run|serve|build|download|install|tune|...`; `serve` runs llama-server
   with the app's arguments, `server::command`).
