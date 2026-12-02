@@ -352,8 +352,11 @@ reinstall the release build so the KDE menu launcher runs the new version.
   its catalog only with `LLAMA_CODE_TEST_STRATA=1`; `strata_and_llama_take_turns_real` runs a
   real Strata model, the local test model, then Strata again, only with
   `LLAMA_CODE_TEST_STRATA_DIR` (an app Strata folder with the model installed;
-  `LLAMA_CODE_TEST_STRATA_MODELS` its model folder; the dev one is `target/tmp/strata-dev`, with
-  Inkling-2-Mini SQ-15 and Qwen3.6-35B-A3B UD-Q4_K_XL installed).
+  `LLAMA_CODE_TEST_STRATA_MODELS` its model folder). Make one apart from the user's install, e.g.
+  `LLAMA_CODE_STRATA_DIR=$PWD/target/tmp/strata-dev/strata LLAMA_CODE_CONFIG_DIR=… LLAMA_CODE_DATA_DIR=…
+  llama_code strata install`, then `strata folder …/models` and `strata download inkling-2-mini SQ-15`
+  (15 GB; Qwen3.6-35B-A3B UD-Q4_K_XL, 23 GB, also exercises tuning and Strata's Qwen engine). The
+  user's own Strata (in their app, models on the 2 TB SSD) has Inkling-2-Mini SQ-15.
 - Auto-tune tests: `fake_tune_server` (Python; context and speeds follow how many layers its
   `-ot` names, slow while `$FAKE_TUNE_SLOW` exists) with the real model's layout;
   `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with
