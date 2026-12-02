@@ -1,0 +1,9 @@
+# libxdo-sys (through muda, under dioxus-desktop) links libxdo for menu items
+# this app never creates: its window has no menu. Its link step is replaced here,
+# and src/xdo_stub.rs answers the three functions muda would call, so the binary
+# doesn't need libxdo.so.3, which Arch and Fedora no longer ship.
+[target.x86_64-unknown-linux-gnu.xdo]
+rustc-link-lib = []
+
+[target.aarch64-unknown-linux-gnu.xdo]
+rustc-link-lib = []

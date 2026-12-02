@@ -28,7 +28,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
             cmake ninja-build pkg-config clang libclang-dev libssl-dev libwebkit2gtk-4.1-dev \
-            libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev dpkg-dev file
+            libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev dpkg-dev file
       - uses: actions/checkout@v4
       - name: Install Rust
         run: |
@@ -56,7 +56,7 @@ jobs:
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           mkdir -p dist
           cargo deb --no-build --output dist/
-          cargo generate-rpm --output dist/
+          cargo generate-rpm --auto-req packaging/rpm-requires.sh --output dist/
           DIR="llama-code-$VERSION"
           mkdir -p "$DIR"
           cp target/release/llama_code "$DIR/llama-code"
@@ -102,7 +102,7 @@ jobs:
             zypper)
               zypper --non-interactive install --allow-unsigned-rpm ./dist/llama-code-*.rpm xorg-x11-server-Xvfb curl ImageMagick ;;
             tar)
-              pacman -Syu --noconfirm webkit2gtk-4.1 gtk3 xdotool openssl xorg-server-xvfb curl imagemagick
+              pacman -Syu --noconfirm webkit2gtk-4.1 gtk3 openssl xorg-server-xvfb curl imagemagick
               tar xzf dist/llama-code-*-linux-x86_64.tar.gz
               install -m 755 llama-code-*/llama-code /usr/local/bin/llama-code ;;
           esac

@@ -15,6 +15,7 @@ mod single;
 mod strata;
 mod tools;
 mod ui;
+mod xdo_stub;
 
 use clap::Parser;
 

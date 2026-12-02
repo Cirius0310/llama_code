@@ -17,8 +17,8 @@ sudo zypper install ./llama-code-0.1.0-1.x86_64.rpm  # openSUSE
 
 The package installs `llama-code` in `/usr/bin` with its launcher (Development → Llama
 Code) and pulls in the webview libraries. On Arch and others, take the tarball: install
-`webkit2gtk-4.1` and `xdotool` (its `libxdo`), then run `./llama-code install` from the
-unpacked folder, which puts the binary in `~/.local/bin` and adds the launcher.
+`webkit2gtk-4.1`, then run `./llama-code install` from the unpacked folder, which puts the
+binary in `~/.local/bin` and adds the launcher.
 
 ## Check the system
 
@@ -77,10 +77,10 @@ bindings), OpenSSL's headers and the webview's development packages:
 
 | Distribution | Command |
 |---|---|
-| Debian, Ubuntu | `sudo apt install git cmake ninja-build build-essential pkg-config libclang-dev libssl-dev libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev` |
-| Fedora | `sudo dnf install git cmake ninja-build gcc gcc-c++ clang-devel openssl-devel webkit2gtk4.1-devel gtk3-devel libxdo-devel librsvg2-devel` |
-| Arch | `sudo pacman -S --needed git cmake ninja base-devel clang openssl webkit2gtk-4.1 gtk3 xdotool librsvg` |
-| openSUSE | `sudo zypper install git cmake ninja gcc gcc-c++ clang-devel libopenssl-devel 'pkgconfig(webkit2gtk-4.1)' gtk3-devel xdotool-devel librsvg-devel` |
+| Debian, Ubuntu | `sudo apt install git cmake ninja-build build-essential pkg-config libclang-dev libssl-dev libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev` |
+| Fedora | `sudo dnf install git cmake ninja-build gcc gcc-c++ clang-devel openssl-devel webkit2gtk4.1-devel gtk3-devel librsvg2-devel` |
+| Arch | `sudo pacman -S --needed git cmake ninja base-devel clang openssl webkit2gtk-4.1 gtk3 librsvg` |
+| openSUSE | `sudo zypper install git cmake ninja gcc gcc-c++ clang-devel libopenssl-devel 'pkgconfig(webkit2gtk-4.1)' gtk3-devel librsvg-devel` |
 
 The release packages are built with the Debian/Ubuntu line (on Ubuntu 22.04); the others
 are what those distributions call the same packages. Then:
