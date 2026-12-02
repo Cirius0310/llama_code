@@ -40,7 +40,7 @@ impl Mcp {
             .arg("--src")
             .arg(&c.dir)
             .current_dir(&c.dir);
-        for k in ["PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "VIRTUAL_ENV", "STRATA_API_KEY", "STRATA_DATA_DIR"] {
+        for k in super::control::REMOVED {
             cmd.env_remove(k);
         }
         for (k, v) in super::control::env_vars(c) {

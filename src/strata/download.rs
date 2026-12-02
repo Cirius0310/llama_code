@@ -69,7 +69,7 @@ pub async fn install(
         .arg(data_dir)
         .args(["--output", "jsonl"])
         .current_dir(&c.dir);
-    for k in ["PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "VIRTUAL_ENV", "STRATA_API_KEY", "STRATA_DATA_DIR", "STRATA_NO_ACQUIRE"] {
+    for k in control::REMOVED.iter().chain(&["STRATA_NO_ACQUIRE"]) {
         cmd.env_remove(k);
     }
     for (k, v) in control::env_vars(&c) {

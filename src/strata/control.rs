@@ -13,8 +13,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::Control;
 
-/// Variables of the user's environment that would point Control's Python elsewhere.
-const REMOVED: &[&str] = &[
+/// Variables of the user's environment that would point Control's Python elsewhere
+/// (or at another Strata's data, feed or key). Every process the app starts from
+/// Control goes without them: the CLI, setup and the tool server.
+pub const REMOVED: &[&str] = &[
     "PYTHONHOME",
     "PYTHONPATH",
     "PYTHONSTARTUP",

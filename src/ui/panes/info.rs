@@ -103,6 +103,12 @@ pub fn InfoPane() -> Element {
     let todos = session.todos.clone();
     let cost = session.cost;
     let installed = app.build.read().installed.clone();
+    // Strata's version; "not installed" only once its status was read.
+    let strata_version = match app.strata.read().status.as_ref() {
+        Some(s) if !s.installed() => "not installed".to_string(),
+        Some(s) => s.strata.clone().unwrap_or_default(),
+        None => String::new(),
+    };
     // Working-tree changes (git), refreshed as the conversation moves on.
     let n_msgs = session.messages.len();
     let p3 = project.clone();
@@ -151,8 +157,12 @@ pub fn InfoPane() -> Element {
                 }
                 if on_api {
                     div { class: "info-row muted small", Icon { name: "globe", size: 17 } span { "OpenRouter" } }
+                } else if on_strata {
+                    div { class: "info-row muted small", id: "info-engine", Icon { name: "layers", size: 17 }
+                        span { "Strata " span { class: "mono", "{strata_version}" } }
+                    }
                 } else {
-                    div { class: "info-row muted small", Icon { name: "llama", size: 17 }
+                    div { class: "info-row muted small", id: "info-engine", Icon { name: "llama", size: 17 }
                         span { "llama.cpp " span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" } }
                     }
                 }

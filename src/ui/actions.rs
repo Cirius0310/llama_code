@@ -1173,7 +1173,7 @@ pub fn start_build(app: AppState) {
 /// Unload the model: stop llama-server (or Strata), which frees its GPU memory and
 /// its RAM. The next message loads it again. Not while a run uses it.
 pub fn unload_model(app: AppState, core: Arc<Core>) {
-    if *app.running.peek() {
+    if app.busy() {
         return;
     }
     let mut server = app.server;
@@ -1256,7 +1256,7 @@ pub fn use_strata_model(app: AppState, core: Arc<Core>, id: &str) {
     app.save_config();
     if config.peek().model_source == crate::config::ModelSource::Strata {
         // Another model: the server lets go of the old one before a run starts it.
-        if changed && !*app.running.peek() {
+        if changed && !app.busy() {
             unload_model(app, core);
         }
     } else {
@@ -1277,6 +1277,9 @@ pub fn tune_start(app: AppState, core: Arc<Core>) {
         let mut tune = tune;
         tune.set(super::state::TuneState { error: Some(msg), ..Default::default() });
     };
+    if app.strata_models.peek().tune.as_ref().is_some_and(|t| t.running()) {
+        return fail("Strata is tuning a model and needs the graphics card. Wait for it to finish.".into());
+    }
     if crate::llama::server::external_url().is_some() {
         return fail("The app uses another llama-server (LLAMA_CODE_SERVER_URL). Auto-tune needs to start its own.".into());
     }
@@ -1298,6 +1301,8 @@ pub fn tune_start(app: AppState, core: Arc<Core>) {
         let c2 = core.clone();
         let cancel2 = cancel.clone();
         let task = tokio::spawn(async move {
+            // A Strata model of before lets go of the GPU too.
+            c2.strata.stop().await;
             let logs: crate::llama::server::Logs = Default::default();
             let _gpu = c2.server.lock_gpu(logs.clone()).await;
             let say = move |s: String| {
@@ -1492,12 +1497,46 @@ pub fn strata_check(app: AppState) {
 /// Stops the Strata install or update in progress.
 static STRATA_CANCEL: std::sync::Mutex<Option<CancellationToken>> = std::sync::Mutex::new(None);
 
+/// Why Strata's programs can't be updated or removed now, if they can't: a run (it
+/// may be using Strata's server), a model download or set-up (Strata's setup runs
+/// from them) or a tune. `run_active` is whether a run is active anywhere.
+pub fn strata_in_use(run_active: bool, m: &super::state::StrataModels) -> Option<&'static str> {
+    if run_active {
+        Some("Available when no run is active")
+    } else if m.download.as_ref().is_some_and(|d| d.running()) {
+        Some("Available when no Strata model is downloading or being set up")
+    } else if m.tune.as_ref().is_some_and(|t| t.running()) {
+        Some("Available when Strata isn't tuning a model")
+    } else {
+        None
+    }
+}
+
+/// Stop the app's Strata server (it lets go of the GPU and of Strata's files), and
+/// show the source as idle when it is Strata.
+async fn stop_strata_server(app: AppState, core: &Arc<Core>) {
+    if !core.strata.busy() {
+        return;
+    }
+    let c = core.clone();
+    let _ = tokio::spawn(async move { c.strata.stop().await }).await;
+    if app.config.peek().model_source == crate::config::ModelSource::Strata {
+        let mut server = app.server;
+        server.set(ServerStatus::Stopped);
+    }
+}
+
 /// Install Strata (or with `update`, update it), showing the steps, the download
-/// and the log in Settings → Strata.
-pub fn strata_setup(app: AppState, update: bool) {
+/// and the log in Settings → Strata. An update first stops a loaded Strata model, so
+/// the next message starts it on the new engine; it waits while Strata is in use
+/// ([`strata_in_use`]).
+pub fn strata_setup(app: AppState, core: Arc<Core>, update: bool) {
     use crate::strata::control::Event;
     let mut st = app.strata;
     if st.read().working.is_some() {
+        return;
+    }
+    if update && strata_in_use(app.busy(), &app.strata_models.peek()).is_some() {
         return;
     }
     let cancel = CancellationToken::new();
@@ -1511,6 +1550,9 @@ pub fn strata_setup(app: AppState, update: bool) {
         w.progress = None;
     }
     spawn_forever(async move {
+        if update {
+            stop_strata_server(app, &core).await;
+        }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
@@ -1547,6 +1589,7 @@ pub fn strata_setup(app: AppState, update: bool) {
         w.progress = None;
         w.status = Some(status);
         let what = if update { "Strata's update" } else { "Strata's install" };
+        let installed = w.status.as_ref().is_some_and(|s| s.installed());
         match result {
             Ok(Ok(())) => w.check = None,
             Ok(Err(_)) if cancel.is_cancelled() => w.note = Some(format!("{what} was stopped.")),
@@ -1555,6 +1598,14 @@ pub fn strata_setup(app: AppState, update: bool) {
                 w.show_log = true;
             }
             Err(e) => w.error = Some(format!("{what} failed: {e}")),
+        }
+        drop(w);
+        // The installed models again (the model menu lists them; a reinstall finds
+        // those of before), and the tuner's plans of the new Control.
+        if installed {
+            let mut m = app.strata_models;
+            m.write().tune_plans.clear();
+            strata_load_models(app);
         }
     });
 }
@@ -1566,10 +1617,11 @@ pub fn strata_cancel() {
     }
 }
 
-/// Remove Strata's programs (models and their settings stay).
-pub fn strata_uninstall(app: AppState) {
+/// Remove Strata's programs (models and their settings stay). A loaded Strata
+/// model is stopped first; not while Strata is in use ([`strata_in_use`]).
+pub fn strata_uninstall(app: AppState, core: Arc<Core>) {
     let mut st = app.strata;
-    if st.read().working.is_some() {
+    if st.read().working.is_some() || strata_in_use(app.busy(), &app.strata_models.peek()).is_some() {
         return;
     }
     {
@@ -1579,14 +1631,27 @@ pub fn strata_uninstall(app: AppState) {
         w.note = None;
     }
     spawn_forever(async move {
+        stop_strata_server(app, &core).await;
         let res = crate::strata::install::uninstall().await;
         let status = tokio::spawn(crate::strata::status()).await.unwrap_or_default();
-        let mut w = st.write();
-        w.working = None;
-        w.check = None;
-        w.status = Some(status);
-        if let Err(e) = res {
-            w.error = Some(format!("Couldn't remove Strata: {e:#}"));
+        let gone = !status.installed();
+        {
+            let mut w = st.write();
+            w.working = None;
+            w.check = None;
+            w.status = Some(status);
+            if let Err(e) = res {
+                w.error = Some(format!("Couldn't remove Strata: {e:#}"));
+            }
+        }
+        // Its models can't run without it: the model menu no longer offers them
+        // (a reinstall lists them again).
+        if gone {
+            let mut m = app.strata_models;
+            let mut w = m.write();
+            w.installed.clear();
+            w.tune_plans.clear();
+            w.dir = None;
         }
     });
 }
@@ -1651,17 +1716,21 @@ static STRATA_MODEL_CANCEL: std::sync::Mutex<Option<CancellationToken>> = std::s
 
 /// Download and set up a Strata model by its plan (one at a time), showing setup's
 /// steps and downloads on the Models page. Started again, it resumes.
-pub fn strata_download(app: AppState, plan: crate::strata::catalog::Plan) {
-    strata_run_setup(app, plan, false);
+pub fn strata_download(app: AppState, core: Arc<Core>, plan: crate::strata::catalog::Plan) {
+    strata_run_setup(app, core, plan, false);
 }
 
 /// Run Strata's setup for `plan`: a download, or with `again` an installed model set
-/// up again with other settings (Settings → Model).
-fn strata_run_setup(app: AppState, plan: crate::strata::catalog::Plan, again: bool) {
+/// up again with other settings (Settings → Model). Not while a run or llama.cpp's
+/// auto-tune is active: setup
+/// sizes the model by the graphics memory free when it starts (`effective_vram_gb` in
+/// Strata's setup.py), so llama-server and Strata let go of the GPU first, else a
+/// model loaded meanwhile would have it set up for a nearly full card.
+fn strata_run_setup(app: AppState, core: Arc<Core>, plan: crate::strata::catalog::Plan, again: bool) {
     use crate::strata::control::Event;
     use super::state::ModelDownload;
     let mut m = app.strata_models;
-    if m.peek().download.as_ref().is_some_and(|d| d.running()) {
+    if m.peek().download.as_ref().is_some_and(|d| d.running()) || app.busy() || app.tune.peek().running() {
         return;
     }
     let cancel = CancellationToken::new();
@@ -1676,6 +1745,19 @@ fn strata_run_setup(app: AppState, plan: crate::strata::catalog::Plan, again: bo
     });
     let dir = app.config.peek().strata.data_dir();
     spawn_forever(async move {
+        // The GPU free for setup's measure (the next message loads the model again).
+        if core.server.busy() || core.strata.busy() {
+            let c = core.clone();
+            let _ = tokio::spawn(async move {
+                c.server.stop().await;
+                c.strata.stop().await;
+            })
+            .await;
+            if app.config.peek().model_source != crate::config::ModelSource::OpenRouter {
+                let mut server = app.server;
+                server.set(ServerStatus::Stopped);
+            }
+        }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
@@ -1733,7 +1815,7 @@ fn capitalized(s: &str) -> String {
 /// first. The next message starts it with the new settings.
 pub fn strata_set_up_again(app: AppState, core: Arc<Core>, id: String) {
     let m = app.strata_models;
-    if m.peek().download.as_ref().is_some_and(|d| d.running()) || *app.running.peek() {
+    if m.peek().download.as_ref().is_some_and(|d| d.running()) || app.busy() {
         return;
     }
     let Some((family, model)) = m
@@ -1764,7 +1846,7 @@ pub fn strata_set_up_again(app: AppState, core: Arc<Core>, id: String) {
         }
         let planned = tokio::spawn(async move { crate::strata::catalog::plan_with(&family, &model, &choices, &dir).await }).await;
         match planned {
-            Ok(Ok(plan)) if plan.disk_short.is_none() => strata_run_setup(app, plan, true),
+            Ok(Ok(plan)) if plan.disk_short.is_none() => strata_run_setup(app, core.clone(), plan, true),
             Ok(Ok(plan)) => models.write().remove_error = plan.disk_short,
             Ok(Err(e)) => models.write().remove_error = Some(format!("Strata couldn't plan the new settings: {e:#}")),
             Err(e) => models.write().remove_error = Some(e.to_string()),
@@ -1800,7 +1882,7 @@ static STRATA_TUNE_CANCEL: std::sync::Mutex<Option<CancellationToken>> = std::sy
 pub fn strata_tune(app: AppState, core: Arc<Core>, mode: &'static str) {
     use super::state::StrataTune;
     let mut m = app.strata_models;
-    if *app.running.peek() || m.peek().tune.as_ref().is_some_and(|t| t.running()) {
+    if app.busy() || app.tune.peek().running() || m.peek().tune.as_ref().is_some_and(|t| t.running()) {
         return;
     }
     let cfg = app.config.peek().clone();
@@ -1900,7 +1982,7 @@ pub fn strata_remove_model(app: AppState, core: Arc<Core>, id: String) {
 
 /// With "Update Strata automatically": at launch and once a day, install a newer
 /// Strata engine or Control when its signed feed offers one.
-pub fn strata_auto_update(app: AppState) {
+pub fn strata_auto_update(app: AppState, core: Arc<Core>) {
     spawn_forever(async move {
         // What is installed, and the installed models (the model menu lists them).
         let s = tokio::spawn(crate::strata::status()).await.unwrap_or_default();
@@ -1912,11 +1994,13 @@ pub fn strata_auto_update(app: AppState) {
         }
         loop {
             let on = app.config.peek().strata.auto_update;
-            // Not under a Strata model that is loaded: its update waits a day.
+            // Not under a Strata model that is loaded (or paused for an image), nor
+            // while Strata is in use: its update waits a day.
             let serving = app.config.peek().model_source == crate::config::ModelSource::Strata
-                && matches!(*app.server.peek(), ServerStatus::Ready { .. } | ServerStatus::Starting(_));
+                && matches!(*app.server.peek(), ServerStatus::Ready { .. } | ServerStatus::Starting(_) | ServerStatus::Paused { .. });
             if on
                 && !serving
+                && strata_in_use(app.busy(), &app.strata_models.peek()).is_none()
                 && crate::strata::control().is_some()
                 && app.strata.peek().working.is_none()
                 && let Ok(Ok(c)) = tokio::spawn(crate::strata::install::check()).await
@@ -1925,7 +2009,7 @@ pub fn strata_auto_update(app: AppState) {
                 let mut st = app.strata;
                 st.write().check = Some(c);
                 if wanted {
-                    strata_setup(app, true);
+                    strata_setup(app, core.clone(), true);
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
@@ -2285,6 +2369,9 @@ async fn start_server(
     }
     if cfg.model_source == crate::config::ModelSource::Strata {
         return start_strata(live, core, cfg, cancel).await;
+    }
+    if live.app.strata_models.peek().tune.as_ref().is_some_and(|t| t.running()) {
+        return Err("Strata is tuning a model and needs the graphics card. Wait for it to finish, or stop it in Settings → Model.".into());
     }
     // The GPU is llama-server's now: a Strata model of before lets go of it.
     if core.strata.busy() {

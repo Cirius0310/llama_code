@@ -26,8 +26,8 @@ pub fn TitleBar() -> Element {
     let in_session = !app.session.read().is_empty();
     let tasks_open = *app.tasks_open.read();
     let core = use_core();
-    // Unloading is for a loaded model that no run is using.
-    let running = *app.running.read();
+    // Unloading is for a loaded model that no run is using (in any session).
+    let running = app.live.read().is_some();
     let loaded = matches!(*app.server.read(), ServerStatus::Ready { .. });
     let source = app.config.read().model_source;
     let local = source != crate::config::ModelSource::OpenRouter;

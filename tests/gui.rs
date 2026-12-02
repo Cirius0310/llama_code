@@ -3947,7 +3947,7 @@ fn settings_dialog_sampling_and_effort_menu() {
     h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
     h.wait_js(
         "effort flyout",
-        "getComputedStyle(document.querySelector('.submenu')).display !== 'none'",
+        "getComputedStyle(document.querySelector('.submenu')).visibility === 'visible'",
         5,
     );
     h.screenshot("effort-menu");
@@ -5583,7 +5583,7 @@ fn mtp_model_settings_and_server_flags() {
     h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
     h.wait_js(
         "effort flyout",
-        "getComputedStyle(document.querySelector('.submenu')).display !== 'none'",
+        "getComputedStyle(document.querySelector('.submenu')).visibility === 'visible'",
         5,
     );
     h.screenshot("effort-menu");
@@ -8154,10 +8154,16 @@ fn folder_menu_and_new_session_from_sidebar() {
     let folder = "document.querySelector('#folder-btn')?.textContent.trim()";
     let folder_path = "document.querySelector('#folder-btn')?.title";
 
-    // The + shows while the pointer is over the sidebar, and starts a session in
-    // that group's folder.
+    // The + shows while the pointer is over its project's header (not the other
+    // headers'), and starts a session in that group's folder.
+    let plus_shown = |name: &str| {
+        format!("getComputedStyle([...document.querySelectorAll('.group-head')].find(g => g.textContent.includes('{name}')).querySelector('.group-add')).opacity === '1'")
+    };
+    h.move_to(h.point(".side-session", Some("Chat in project"), 0.5, 0.5));
+    assert!(!h.js_bool(&plus_shown("other-folder")) && !h.js_bool(&plus_shown("No folder")), "no + over a session row");
     h.move_to(h.point(".group-head", Some("other-folder"), 0.3, 0.5));
-    h.wait_js("+ shown on hover", "getComputedStyle(document.querySelector('.group-add')).opacity === '1'", 5);
+    h.wait_js("+ shown on hover", &plus_shown("other-folder"), 5);
+    assert!(!h.js_bool(&plus_shown("No folder")) && !h.js_bool(&plus_shown("project")), "only the hovered header's +");
     h.click_text(".side-session", "Chat in project");
     h.wait_js("session open", "document.querySelector('.tb-title-text')?.textContent === 'Chat in project'", 5);
     h.move_to(h.point(".group-head", Some("other-folder"), 0.3, 0.5));
@@ -8222,7 +8228,7 @@ fn folder_menu_and_new_session_from_sidebar() {
     h.move_to(h.point(&format!("{menu} .folder-branch .sub-trigger"), None, 0.5, 0.5));
     h.wait_js(
         "branches shown",
-        &format!("getComputedStyle(document.querySelector(\"{menu} .submenu\")).display === 'flex'"),
+        &format!("getComputedStyle(document.querySelector(\"{menu} .submenu\")).visibility === 'visible'"),
         5,
     );
     let branches = h.js(&format!(
@@ -8250,7 +8256,7 @@ fn folder_menu_and_new_session_from_sidebar() {
     git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "on feature"]);
     std::fs::write(h.project.join("calc.py"), "uncommitted\n").unwrap();
     h.move_to(h.point(&format!("{menu} .folder-branch .sub-trigger"), None, 0.5, 0.5));
-    h.wait_js("branches shown again", &format!("getComputedStyle(document.querySelector(\"{menu} .submenu\")).display === 'flex'"), 5);
+    h.wait_js("branches shown again", &format!("getComputedStyle(document.querySelector(\"{menu} .submenu\")).visibility === 'visible'"), 5);
     h.click_text(&format!("{menu} .submenu .menu-item"), &start_branch);
     h.wait_js(
         "switch refused",
@@ -9069,6 +9075,14 @@ fn strata_run() {
     assert_eq!(serve.lines().filter(|l| l.starts_with("serve inkling-2-mini-sq-15")).count(), 1, "{serve}");
     assert!(serve.contains("no_acquire=1"), "serving never downloads: {serve}");
     h.screenshot("answered");
+    // Session details name Strata's version, not llama.cpp's.
+    h.click(".tb-btn[title='Session details']");
+    h.wait_js("details", "!!document.querySelector('#info-engine')", 5);
+    assert_eq!(text("#info-engine"), "Strata 0.2.99");
+    assert!(!text(".info-pane").contains("llama"), "{}", text(".info-pane"));
+    h.screenshot("details");
+    h.click(".tb-btn[title='Session details']");
+    h.wait_js("details closed", "!document.querySelector('.info-pane')", 5);
 
     // Inkling-2-Mini's levels; High goes to Strata as `reasoning_effort`.
     h.click("#model-btn");
@@ -9077,10 +9091,29 @@ fn strata_run() {
     assert!(h.js_bool("!!document.querySelector('.strata-model-row svg')"), "checked");
     let levels = h.js("return [...document.querySelectorAll('.submenu .model-row-name')].map(e => e.textContent);");
     assert_eq!(levels, serde_json::json!(["None", "Minimal", "Low", "Medium", "High", "Extra high", "Max"]));
-    h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
-    h.wait_js("effort flyout", "getComputedStyle(document.querySelector('.submenu')).display !== 'none'", 5);
+    let flyout = "getComputedStyle(document.querySelector('.submenu')).visibility === 'visible'";
+    let trigger = h.point(".sub-trigger", None, 0.5, 0.5);
+    let other_row = h.point(".strata-model-row", None, 0.5, 0.5);
+    h.move_to(trigger);
+    h.wait_js("effort flyout", flyout, 5);
     h.screenshot("effort-menu");
-    h.click_text(".submenu .model-row", "High");
+    // It opens to the right of the menu.
+    assert!(
+        h.js_bool("document.querySelector('.submenu').getBoundingClientRect().left >= document.querySelector('[data-menu=model-menu]').getBoundingClientRect().right"),
+        "{}",
+        h.js("return [document.querySelector('.submenu').getBoundingClientRect().left, document.querySelector('[data-menu=model-menu]').getBoundingClientRect().right];")
+    );
+    // Resting on another row closes it after a moment.
+    h.move_to(other_row);
+    h.wait_js("flyout closed", "getComputedStyle(document.querySelector('.submenu')).visibility === 'hidden'", 5);
+    // A move from Effort to a level across another row keeps it open.
+    h.move_to(trigger);
+    h.wait_js("effort flyout again", flyout, 5);
+    let high = h.point(".submenu .model-row", Some("High"), 0.5, 0.5);
+    h.move_to(other_row);
+    h.move_to(high);
+    h.wait_js("still open over High", &format!("{flyout} && document.querySelector('.menu-sub').matches(':hover')"), 2);
+    h.click_at(high);
     h.wait_js("menu closed", "!document.querySelector('.model-menu-keys')", 5);
     assert_eq!(h.config()["strata"]["models"]["inkling-2-mini-sq-15"]["effort"].as_str(), Some("high"));
     h.send_prompt("List them again.");
@@ -9100,6 +9133,22 @@ fn strata_run() {
     assert!(text(".settings-content").contains("Inkling-2-Mini SQ-15 · 32K context · reads images"), "{}", text(".settings-content"));
     assert!(!h.js_bool("[...document.querySelectorAll('.settings-nav-item')].some(b => b.textContent.trim() === 'llama.cpp')"));
     h.screenshot("settings");
+    // Sampling: Inkling's seven levels are a menu, on one line beside the description.
+    h.click_text(".settings-nav-item", "Sampling");
+    h.wait_js("effort button", "!!document.querySelector('#s-effort')", 10);
+    assert_eq!(text("#s-effort"), "High");
+    assert!(h.js_bool("document.querySelector('#s-effort').getBoundingClientRect().height <= 32"));
+    h.click("#s-effort");
+    h.wait_js("effort menu", "getComputedStyle(document.querySelector('[data-menu=effort-menu]')).visibility === 'visible'", 5);
+    assert_eq!(
+        h.js("return [...document.querySelectorAll('[data-menu=effort-menu] .menu-item')].map(e => e.textContent.trim());"),
+        serde_json::json!(["None", "Minimal", "Lowdefault", "Medium", "High", "Extra high", "Max"])
+    );
+    assert!(h.js_bool("[...document.querySelectorAll('[data-menu=effort-menu] .menu-item')].find(e => e.querySelector('.menu-check'))?.textContent.trim() === 'High'"));
+    h.screenshot("settings-effort");
+    h.click_text("[data-menu=effort-menu] .menu-item", "Max");
+    h.wait_js("max chosen", "document.querySelector('#s-effort')?.textContent === 'Max'", 5);
+    assert_eq!(h.config()["strata"]["models"]["inkling-2-mini-sq-15"]["effort"].as_str(), Some("max"));
     h.click(".settings-modal .modal-head .tb-btn[title=Close]");
     h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
 
@@ -9113,6 +9162,105 @@ fn strata_run() {
         assert!(t.elapsed() < Duration::from_secs(10), "Strata wasn't stopped");
         sleep(Duration::from_millis(100));
     }
+
+    // In the narrowest window, with Session details open, the effort flyout stays
+    // inside the window (to the left of the menu when the right has no room).
+    if h.window("state")["maximized"] == true {
+        h.window("unmaximize");
+        h.wait_window("unmaximized", |s| s["maximized"] == false, 10);
+    }
+    h.xdo(&["windowsize", "--sync", &h.wid(), "860", "640"]);
+    h.wait_js("narrow window", "innerWidth <= 870", 5);
+    h.click(".tb-btn[title='Session details']");
+    h.wait_js("details", "!!document.querySelector('.info-pane')", 5);
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
+    h.wait_js("effort flyout", "getComputedStyle(document.querySelector('.submenu')).visibility === 'visible'", 5);
+    sleep(Duration::from_millis(100));
+    let r = h.js("const r = document.querySelector('.submenu').getBoundingClientRect(); return [r.left, r.right, innerWidth];");
+    assert!(r[0].as_f64().unwrap() >= 0.0 && r[1].as_f64().unwrap() <= r[2].as_f64().unwrap(), "{r}");
+    h.screenshot("effort-menu-narrow");
+}
+
+/// Strata's programs and its setup wait for runs, and setup gets the graphics card
+/// free: while a run starts Strata, downloads and "Remove Strata" wait; a download
+/// unloads the model in use first (Strata's setup sizes a model by the graphics
+/// memory free when it starts); after "Remove Strata" the model menu offers no
+/// Strata model.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn strata_waits_for_runs_and_frees_the_gpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, top, config, log, _requests, slow) = strata_model_setup(dir.path(), &[]);
+    let Some(h) = Harness::start("strata-waits", Opts { env, top, config, ..Default::default() }) else {
+        return;
+    };
+    let text = |sel: &str| h.js(&format!("return document.querySelector({})?.textContent ?? '';", Value::from(sel))).as_str().unwrap_or_default().to_string();
+    let row = |family: &str, model: &str| format!("#strata-catalog .sv-row[data-family='{family}'][data-model='{model}']");
+    h.wait_js("model named", "document.querySelector('#model-btn')?.textContent.startsWith('Inkling-2-Mini SQ-15')", 15);
+
+    // A run starts Strata, held while it loads.
+    std::fs::write(&slow, "").unwrap();
+    h.send_prompt("List the files here.");
+    h.wait_js("starting", "document.querySelector('.side-footer-text')?.textContent === 'Starting Strata…'", 15);
+    h.click_text(".side-item", "Models");
+    h.wait_js("models page", "!!document.querySelector('#models-tab')", 10);
+    h.click_text("#models-tab button", "Strata");
+    h.wait_js("catalog", &format!("!!document.querySelector(\"{} .strata-download\")", row("qwen", "IQ3_S")), 15);
+    assert!(
+        h.js_bool("[...document.querySelectorAll('.strata-download')].every(b => b.disabled && b.title.startsWith('Available when no run or auto-tune is active'))"),
+        "downloads wait for the run"
+    );
+    h.screenshot("download-waits");
+    h.click_text(".side-item", "Settings");
+    h.click_text(".settings-nav-item", "Strata");
+    h.wait_js("strata section", "!!document.getElementById('strata-remove')", 10);
+    assert!(h.js_bool("document.getElementById('strata-remove').disabled && document.getElementById('strata-remove').title === 'Available when no run is active'"));
+    h.click(".settings-modal .modal-head .tb-btn[title=Close]");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+
+    // The run ends; the model stays loaded.
+    h.click_text(".side-session", "");
+    h.wait_js("chat", "!!document.querySelector('.cmp-input')", 5);
+    std::fs::remove_file(&slow).unwrap();
+    h.wait_idle(30);
+    h.wait_js("loaded", "document.querySelector('.side-footer .dot')?.classList.contains('dot-ok')", 5);
+
+    // A download unloads it first, then runs Strata's setup.
+    h.click_text(".side-item", "Models");
+    h.wait_js("models page", "!!document.querySelector('#models-tab')", 10);
+    h.click_text("#models-tab button", "Strata");
+    h.wait_js("catalog", &format!("!!document.querySelector(\"{} .strata-download:not(:disabled)\")", row("qwen", "IQ3_S")), 15);
+    h.click(&format!("{} .strata-download", row("qwen", "IQ3_S")));
+    h.wait_js("plan", "!!document.getElementById('strata-plan') && !document.getElementById('strata-confirm-download').disabled", 10);
+    assert!(text("#strata-unloads").starts_with("The model in use is unloaded first"), "{}", text(".confirm-modal"));
+    h.screenshot("download-unloads");
+    h.click("#strata-confirm-download");
+    h.wait_js("downloading", "document.getElementById('strata-download-sub')?.textContent.includes('50%')", 15);
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let stopped = calls.find("stopped inkling-2-mini-sq-15").unwrap_or_else(|| panic!("Strata wasn't stopped:\n{calls}"));
+    let setup = calls.find("setup --yes").unwrap_or_else(|| panic!("no setup:\n{calls}"));
+    assert!(stopped < setup, "Strata let go of the GPU before setup measured it:\n{calls}");
+    assert!(h.js_bool("document.querySelector('.side-footer .dot')?.classList.contains('dot-idle')"));
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    h.wait_js("set up", "!document.getElementById('strata-download')", 15);
+
+    // "Remove Strata": its models leave the model menu.
+    h.click_text(".side-item", "Settings");
+    h.click_text(".settings-nav-item", "Strata");
+    h.wait_js("remove offered", "document.getElementById('strata-remove') && !document.getElementById('strata-remove').disabled", 10);
+    h.click("#strata-remove");
+    h.wait_js("asks", "!!document.getElementById('strata-remove-confirm')", 5);
+    h.click("#strata-remove-confirm");
+    h.wait_js("removed", "!!document.getElementById('strata-install')", 15);
+    h.click(".settings-modal .modal-head .tb-btn[title=Close]");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+    h.click_text(".side-session", "");
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    assert!(!h.js_bool("!!document.querySelector('.strata-model-row')"), "{}", text(".model-menu-keys"));
+    h.screenshot("menu-after-remove");
 }
 
 /// GenerateImage with a Strata model (a fake Strata and a fake ComfyUI): Strata is

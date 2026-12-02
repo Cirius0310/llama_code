@@ -5,6 +5,16 @@ use dioxus::prelude::*;
 use super::icons::Icon;
 use super::state::use_app;
 
+/// Run when the pointer enters a `.menu-sub`: its submenu opens to the right, or to
+/// the left (`.flip`) when the window has no room there and the left has.
+pub const SUBMENU_SIDE_JS: &str = "for (const s of document.querySelectorAll('.menu-sub')) {
+    const m = s.querySelector(':scope > .submenu');
+    if (!m) continue;
+    const r = s.getBoundingClientRect();
+    const w = m.offsetWidth + 10;
+    s.classList.toggle('flip', r.right + w > innerWidth - 8 && r.left - w >= 8);
+}";
+
 /// Wrapper that shows `children` as a popover when `id` is the open menu.
 ///
 /// Placement `float` puts the menu in a fixed layer below the trigger's right edge

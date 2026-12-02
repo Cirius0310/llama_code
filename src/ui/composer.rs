@@ -500,13 +500,13 @@ fn FolderMenu() -> Element {
                     MenuItem { label: "Open folder…", onclick: move |_| actions::pick_project(app) }
                     if let Some((current, branches)) = git {
                         MenuSeparator {}
-                        div { class: "menu-sub folder-branch",
-                            div { class: "menu-item sub-trigger bridge", onclick: move |e: MouseEvent| e.stop_propagation(),
+                        div { class: "menu-sub folder-branch", onmouseenter: move |_| { document::eval(super::widgets::SUBMENU_SIDE_JS); },
+                            div { class: "menu-item sub-trigger", onclick: move |e: MouseEvent| e.stop_propagation(),
                                 span { class: "menu-label", "Branch" }
                                 span { class: "folder-branch-name", "{current}" }
                                 Icon { name: "chevron-right", size: 16 }
                             }
-                            div { class: "submenu right",
+                            div { class: "submenu",
                                 for b in branches.into_iter() {
                                     {
                                         let checked = b == current;
@@ -745,7 +745,7 @@ fn ModelMenu() -> Element {
                 }
                 div { class: "menu-sep" }
                 if !levels.is_empty() {
-                    div { class: "menu-sub",
+                    div { class: "menu-sub", onmouseenter: move |_| { document::eval(super::widgets::SUBMENU_SIDE_JS); },
                         div { class: "model-row sub-trigger", onclick: move |e: MouseEvent| e.stop_propagation(),
                             span { class: "model-row-name", if is_switch { "Thinking" } else { "Effort" } }
                             span { class: "model-row-right dim", "{effective.clone().map(|e| effort_label(&e)).unwrap_or_default()}" Icon { name: "chevron-right", size: 16 } }

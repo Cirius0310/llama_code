@@ -195,7 +195,7 @@ fn App() -> Element {
             actions::check_updates(app);
         }
         actions::comfy_auto_update(app);
-        actions::strata_auto_update(app);
+        actions::strata_auto_update(app, core.clone());
         // Dev aid: send a prompt on startup (used for smoke-testing the GUI).
         if let Ok(prompt) = std::env::var("LLAMA_CODE_AUTOPROMPT") {
             actions::send_message(

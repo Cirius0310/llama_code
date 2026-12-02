@@ -14,6 +14,10 @@ use crate::ui::icons::Icon;
 use crate::ui::state::{ModelDownload, use_app, use_core};
 use crate::ui::widgets::open_external;
 
+/// Why a download waits during a run: Strata's setup sizes the model by the graphics
+/// memory free when it starts, so the model in use is unloaded first.
+const SETUP_WAITS: &str = "Available when no run or auto-tune is active: Strata sets a model up for the graphics memory that is free, so the model in use is unloaded first";
+
 /// A question the tab asks before acting.
 #[derive(Clone, PartialEq)]
 enum Confirm {
@@ -56,6 +60,7 @@ pub fn StrataTab() -> Element {
 #[component]
 fn Missing() -> Element {
     let app = use_app();
+    let core = use_core();
     let st = app.strata.read().clone_without_log();
     let progress = st.progress.clone().filter(|p| p.2 > 0);
     rsx! {
@@ -65,7 +70,7 @@ fn Missing() -> Element {
             span { class: "muted", "Its tools and the engine for your graphics card, up to about 700 MB." }
             span { class: "curated-gap" }
             button { class: "btn small primary", id: "strata-tab-install", disabled: st.working.is_some(),
-                onclick: move |_| actions::strata_setup(app, false),
+                onclick: move |_| actions::strata_setup(app, core.clone(), false),
                 "Install"
             }
         }
@@ -144,6 +149,8 @@ fn Summary() -> Element {
 #[component]
 fn DownloadRow() -> Element {
     let app = use_app();
+    let core = use_core();
+    let run_active = app.live.read().is_some() || app.tune.read().running();
     let mut models = app.strata_models;
     let Some(d) = models.read().download.clone() else { return rsx! {} };
     let pct = d.file.as_ref().filter(|f| f.2 > 0).map(|f| f.1 as f64 / f.2 as f64 * 100.0);
@@ -179,7 +186,9 @@ fn DownloadRow() -> Element {
                     button { class: "btn small", id: "strata-download-cancel", onclick: move |_| actions::strata_cancel_download(), "Cancel" }
                 } else {
                     button { class: "btn small ghost", onclick: move |_| models.write().download = None, "Dismiss" }
-                    button { class: "btn small primary", id: "strata-download-resume", onclick: move |_| actions::strata_download(app, plan.clone()), "Resume" }
+                    button { class: "btn small primary", id: "strata-download-resume", disabled: run_active,
+                        title: if run_active { SETUP_WAITS } else { "" },
+                        onclick: move |_| actions::strata_download(app, core.clone(), plan.clone()), "Resume" }
                 }
             }
         }
@@ -196,7 +205,8 @@ fn InstalledModels() -> Element {
         let c = app.config.read();
         (c.strata.model.clone(), c.model_source == crate::config::ModelSource::Strata)
     };
-    let running = *app.running.read();
+    // A run in any session (the server has one model at a time).
+    let running = app.live.read().is_some();
     let mut confirm = use_context::<Signal<Option<Confirm>>>();
     let Some(cat) = m.catalog.clone() else { return rsx! {} };
     rsx! {
@@ -218,6 +228,11 @@ fn InstalledModels() -> Element {
                     let facts = facts.join(" · ");
                     let removing = m.removing.as_deref() == Some(i.id.as_str());
                     let active = on_strata && chosen.as_deref() == Some(i.id.as_str());
+                    // Strata's tuner or setup working on it.
+                    let working = m.tune.as_ref().is_some_and(|t| t.running() && t.id == i.id)
+                        || m.download.as_ref().is_some_and(|d| {
+                            d.running() && cat.build_of(&i.id).is_some_and(|(f, b)| f.id == d.plan.family && b.model == d.plan.model)
+                        });
                     let id = i.id.clone();
                     let use_id = i.id.clone();
                     let t = title.clone();
@@ -245,8 +260,9 @@ fn InstalledModels() -> Element {
                             if removing {
                                 span { class: "muted small", "Deleting…" }
                             } else {
-                                button { class: "mp-x strata-delete", title: if active && running { "A run is using it" } else { "Delete…" },
-                                    disabled: m.removing.is_some() || (active && running),
+                                button { class: "mp-x strata-delete",
+                                    title: if active && running { "A run is using it" } else if working { "Strata is tuning or setting it up" } else { "Delete…" },
+                                    disabled: m.removing.is_some() || (active && running) || working,
                                     onclick: move |_| {
                                         confirm.set(Some(Confirm::Remove { id: id.clone(), title: t.clone(), plan: None }));
                                         let id = id.clone();
@@ -373,6 +389,7 @@ fn BuildRow(size: Build, family_title: String, catalog: Catalog) -> Element {
         .clone()
         .filter(|d| d.plan.family == b.family && d.plan.model == b.model);
     let busy = m.download.as_ref().is_some_and(|d| d.running());
+    let run_active = app.live.read().is_some() || app.tune.read().running();
     let (fit_class, fit_text, fit_tip) = match b.fits {
         Some(true) => ("fit fit-good", "Fits", "Strata says this computer's RAM and graphics memory hold it"),
         Some(false) => ("fit fit-partial", "May run slower", "Strata says part of it would be read from the SSD while it writes"),
@@ -405,8 +422,8 @@ fn BuildRow(size: Build, family_title: String, catalog: Catalog) -> Element {
                     }
                 } else {
                     button { class: "btn small primary strata-download",
-                        disabled: busy,
-                        title: if busy { "Another model is downloading" } else { "" },
+                        disabled: busy || run_active,
+                        title: if busy { "Another model is downloading" } else if run_active { SETUP_WAITS } else { "" },
                         onclick: move |_| {
                             confirm.set(Some(Confirm::Download { title: full.clone(), plan: None }));
                             let (family, model) = (family.clone(), model.clone());
@@ -463,7 +480,11 @@ fn ConfirmDialog() -> Element {
     let body = match c {
         Confirm::Download { title, plan } => {
             let ready = plan.clone().and_then(|p| p.ok());
-            let ok = ready.as_ref().is_some_and(|p| p.disk_short.is_none());
+            let run_active = app.live.read().is_some() || app.tune.read().running();
+            let ok = ready.as_ref().is_some_and(|p| p.disk_short.is_none()) && !run_active;
+            // Setup measures the graphics memory free when it starts.
+            let loaded = !matches!(*app.server.read(), crate::ui::state::ServerStatus::Stopped)
+                && app.config.read().model_source != crate::config::ModelSource::OpenRouter;
             rsx! {
                 div { class: "confirm-title", "Download {title}?" }
                 match plan.clone() {
@@ -498,6 +519,13 @@ fn ConfirmDialog() -> Element {
                                 }
                             }
                             if let Some(s) = &p.disk_short { div { class: "error-text", id: "strata-disk-short", "{s}" } }
+                            if run_active {
+                                div { class: "confirm-text", id: "strata-setup-waits", "{SETUP_WAITS}." }
+                            } else if loaded {
+                                div { class: "confirm-text", id: "strata-unloads",
+                                    "The model in use is unloaded first: Strata sets the new one up for the graphics memory that is free. The next message loads it again."
+                                }
+                            }
                         }
                     }
                 }
@@ -506,7 +534,7 @@ fn ConfirmDialog() -> Element {
                     button { class: "btn danger-fill", id: "strata-confirm-download", disabled: !ok,
                         onclick: move |_| {
                             if let Some(p) = ready.clone() {
-                                actions::strata_download(app, p);
+                                actions::strata_download(app, core.clone(), p);
                             }
                             close();
                         },

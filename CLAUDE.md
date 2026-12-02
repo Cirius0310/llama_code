@@ -153,7 +153,12 @@ with an NVIDIA GPU.
   `StrataSettings::data_dir` (the user's: the 2 TB SSD), which `catalog::share_data_dir` also
   writes into Strata's settings file (`data_dir` in `app-settings.json`), where its tools read it.
   "Update Strata automatically" (`actions::strata_auto_update`) at launch and daily. Remove
-  deletes the programs (`components/`), never models. Models (the Models page's Strata tab,
+  deletes the programs (`components/`), never models. Updates and Remove wait while a run, a
+  model download/set-up or a tune uses Strata (`actions::strata_in_use`) and stop a loaded
+  Strata model first (the next start uses the new engine); after Remove the model menu lists
+  no Strata model. Strata's setup sizes a model by the graphics memory free when it starts
+  (`effective_vram_gb` in its setup.py), so `actions::strata_run_setup` (downloads and set-ups
+  again) waits for runs and stops llama-server and Strata first. Models (the Models page's Strata tab,
   `ui/models/strata.rs`; `llama_code strata models|download|remove`): `mcp.rs` asks Control's
   own tool server (`tools/strata_mcp.py`, MCP over stdio, started per question, as Strata's
   desktop app does) for the catalog (`strata_models`: every family and size with Strata's fit,
@@ -216,12 +221,16 @@ with an NVIDIA GPU.
   (`OpenRouterSettings::remember`/`forget`), the list in columns, 50 rows at a time), `blocks.rs` (messages → transcript blocks and tool-group summaries; pure,
   unit-tested), `transcript.rs`, `composer.rs`, `panes/` (info, diff, terminal, files, tasks),
   `automation.rs` (test bridge; `/renders` counts renders of views that call `count_render`).
-  Folders like Claude's: each sidebar project header has a + (`.group-add`, shown while the
-  sidebar is hovered) for a new session there; a new session's folder under the composer is
+  Folders like Claude's: each sidebar project header has a + (`.group-add`, shown while that
+  header is hovered) for a new session there; a new session's folder under the composer is
   `composer::FolderMenu` (search over the recent folders or a typed path (`folder_choices`),
   "No folder", "Open folder…", and in a git repository the branch: `diff::git_branches`, picking
   one runs `git switch` (`diff::git_switch`; git's refusal goes to the error line), not while a
-  run works in that folder). Styles: `assets/style.css` (palette in CSS variables at the top).
+  run works in that folder). Submenus (`.menu-sub`: the model menu's Effort, the folder menu's
+  Branch) open to the right, to the left when the window has no room
+  (`widgets::SUBMENU_SIDE_JS`), and stay 0.35 s after the pointer leaves so a diagonal move
+  across other rows reaches them (hidden by visibility, not display: tests wait for
+  `visibility === 'visible'`). Styles: `assets/style.css` (palette in CSS variables at the top).
   Icons: `ui/icons.rs` (Lucide paths; `Spinner` is the clay working indicator, a 3×3 dot grid
   whose `kind` picks its motion in `style.css`: work, think, build; `.shimmer` sweeps the status
   text beside it; keep the dots' sizes whole pixels, WebKit cuts off composited layers at

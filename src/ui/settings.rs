@@ -320,14 +320,18 @@ fn StrataModelSettingsRows(q: String, id: String) -> Element {
     let mut config = app.config;
     let m = app.strata_models.read().clone();
     let ms = config.read().strata.models.get(&id).cloned().unwrap_or_default();
-    let busy = app.busy();
+    let busy = app.live.read().is_some();
     let family = m.catalog.as_ref().and_then(|c| c.build_of(&id)).map(|(f, _)| f.id.clone());
     let flash = family.as_deref().is_some_and(crate::strata::catalog::is_flash_next);
     let setting_up = m.download.clone().filter(|d| d.again);
     let tune = m.tune.clone().filter(|t| t.id == id);
     let tuning = tune.as_ref().is_some_and(|t| t.running());
-    let locked = busy || setting_up.as_ref().is_some_and(|d| d.running()) || tuning;
-    let lock_tip = if locked { "Available when no run, set-up or tune is active" } else { "" };
+    // Strata's setup runs one at a time: a model downloading on the Models page
+    // holds it too (a change made meanwhile would be saved but not set up).
+    let downloading = m.download.as_ref().is_some_and(|d| d.running());
+    let llama_tuning = app.tune.read().running();
+    let locked = busy || downloading || tuning || llama_tuning;
+    let lock_tip = if locked { "Available when no run, download, set-up or tune is active" } else { "" };
     // Ask Strata's tuner once per model whether it has anything to do.
     let plan_id = id.clone();
     use_effect(move || {
@@ -358,6 +362,12 @@ fn StrataModelSettingsRows(q: String, id: String) -> Element {
     let keep = crate::models::download::ram_total().map(crate::strata::server::ram_keep_gib).unwrap_or(8);
     let idle_now = ms.idle_unload_s.unwrap_or(0);
     let extra = ms.extra_args.clone().unwrap_or_default();
+    // Options the server can't split into words (an unclosed quote) aren't passed.
+    let extra_desc = if shlex::split(&extra).is_none() {
+        "These can't be read (a quote isn't closed), so none of them are passed to the engine.".to_string()
+    } else {
+        "More options for Strata's engine, added to the model's own at every start, e.g. --pool-workers 6. Strata's log names any it doesn't know.".to_string()
+    };
     let ctx_choices: Vec<u64> = {
         let mut v = vec![32768u64, 65536, 131072, 204800, 262144];
         if let Some(c) = ctx_now.filter(|c| !v.contains(c)) {
@@ -497,7 +507,7 @@ fn StrataModelSettingsRows(q: String, id: String) -> Element {
                 }
             }
         }
-        Row { title: "Engine options", desc: "More options for Strata's engine, added to the model's own at every start, e.g. --pool-workers 6. Strata's log names any it doesn't know.", q: q.clone(),
+        Row { title: "Engine options", desc: "{extra_desc}", q: q.clone(),
             input { class: "input", id: "strata-extra-args", placeholder: "None", initial_value: "{extra}", spellcheck: false,
                 onchange: {
                     let mut f = set.clone();
@@ -879,7 +889,7 @@ fn SamplingSection(q: String) -> Element {
         (None, Some((_, d))) => Some(d.clone()),
         (None, None) => info.as_ref().and_then(|i| i.default_effort.clone()),
     };
-    let current_effort = cfg.effort();
+    let effective_effort = cfg.effort().filter(|e| effort_levels.contains(e)).or_else(|| default_effort.clone());
     let recommended = recommended_sampling(&name);
     let no_thinking = recommended_sampling_no_thinking(&name);
     let ph = |v: Option<String>| {
@@ -961,15 +971,39 @@ fn SamplingSection(q: String) -> Element {
         }
         if !effort_levels.is_empty() {
             Row { title: "Reasoning effort", desc: "How long the model thinks before answering. Also in the model menu.", q: q.clone(),
-                div { class: "segmented",
-                    for l in effort_levels.into_iter() {
-                        {
-                            let on = current_effort.as_deref().or(default_effort.as_deref()) == Some(l.as_str());
-                            let level = l.clone();
-                            rsx! {
-                                button { key: "{l}", class: if on { "on" } else { "" },
-                                    onclick: move |_| actions::set_effort(app, Some(level.clone())),
-                                    "{effort_label(&l)}"
+                // A few levels side by side; more (Inkling's seven) in a menu, which
+                // fits beside the description.
+                if effort_levels.len() <= 4 {
+                    div { class: "segmented",
+                        for l in effort_levels.into_iter() {
+                            {
+                                let on = effective_effort.as_deref() == Some(l.as_str());
+                                let level = l.clone();
+                                rsx! {
+                                    button { key: "{l}", class: if on { "on" } else { "" },
+                                        onclick: move |_| actions::set_effort(app, Some(level.clone())),
+                                        "{effort_label(&l)}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    super::widgets::Popover { id: "effort-menu", placement: "float",
+                        trigger: rsx! {
+                            button { class: "btn", id: "s-effort", "data-level": "{effective_effort.clone().unwrap_or_default()}",
+                                {effective_effort.as_deref().map(effort_label).unwrap_or_else(|| "Choose".into())}
+                                Icon { name: "chevron-down", size: 14 }
+                            }
+                        },
+                        for l in effort_levels.into_iter() {
+                            {
+                                let checked = effective_effort.as_deref() == Some(l.as_str());
+                                let hint = if default_effort.as_deref() == Some(l.as_str()) { "default".to_string() } else { String::new() };
+                                let level = l.clone();
+                                rsx! {
+                                    super::widgets::MenuItem { key: "{l}", label: effort_label(&l), checked, hint,
+                                        onclick: move |_| actions::set_effort(app, Some(level.clone())) }
                                 }
                             }
                         }
@@ -1251,6 +1285,11 @@ fn StrataSection(q: String) -> Element {
         folder.display()
     );
     let progress = st.progress.clone().filter(|p| p.2 > 0);
+    // An update or removal waits while a run, a model download or a tune uses Strata.
+    let in_use = actions::strata_in_use(app.live.read().is_some(), &app.strata_models.read());
+    let in_use_tip = in_use.unwrap_or_default();
+    let core_u = core.clone();
+    let core_r = core.clone();
     rsx! {
         Heading { title: "Strata", q: q.clone() }
         if q.is_empty() {
@@ -1266,15 +1305,18 @@ fn StrataSection(q: String) -> Element {
                 }
             } else if st.status.is_some() {
                 button { class: "btn primary", id: "strata-install", disabled: working,
-                    onclick: move |_| actions::strata_setup(app, false),
+                    onclick: move |_| actions::strata_setup(app, core_u.clone(), false),
                     "Install"
                 }
             }
         }
         if let Some(c) = st.check.as_ref().filter(|c| c.wanted()) {
             Row { title: "Update available", desc: "{c.summary()}", q: q.clone(),
-                button { class: "btn primary", id: "strata-update", disabled: working,
-                    onclick: move |_| actions::strata_setup(app, true),
+                button { class: "btn primary", id: "strata-update", disabled: working || in_use.is_some(), title: "{in_use_tip}",
+                    onclick: {
+                        let core = core.clone();
+                        move |_| actions::strata_setup(app, core.clone(), true)
+                    },
                     "Update now"
                 }
             }
@@ -1325,12 +1367,12 @@ fn StrataSection(q: String) -> Element {
                 q: q.clone(),
                 if confirm_remove() {
                     button { class: "btn", onclick: move |_| confirm_remove.set(false), "Cancel" }
-                    button { class: "btn danger-fill", id: "strata-remove-confirm", disabled: working,
-                        onclick: move |_| { confirm_remove.set(false); actions::strata_uninstall(app); },
+                    button { class: "btn danger-fill", id: "strata-remove-confirm", disabled: working || in_use.is_some(), title: "{in_use_tip}",
+                        onclick: move |_| { confirm_remove.set(false); actions::strata_uninstall(app, core_r.clone()); },
                         "Remove"
                     }
                 } else {
-                    button { class: "btn", id: "strata-remove", disabled: working, onclick: move |_| confirm_remove.set(true), "Remove…" }
+                    button { class: "btn", id: "strata-remove", disabled: working || in_use.is_some(), title: "{in_use_tip}", onclick: move |_| confirm_remove.set(true), "Remove…" }
                 }
             }
         }
