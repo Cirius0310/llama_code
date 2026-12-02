@@ -177,6 +177,22 @@ with an NVIDIA GPU.
   llama-server and Strata holds the GPU: `actions::start_strata` stops llama-server first, the
   local path stops Strata first, `set_model_source` and "Unload model" stop both; GenerateImage
   pauses either through `llama::server::Pausable`. `llama_code run --strata <id>`.
+  Model settings (Settings → Model with Strata, `StrataModelSettings`): how Strata sets the model
+  up (context, pictures; for Qwen3.8-Flash-Next families (`catalog::is_flash_next`) KV format and
+  drafter) changes by running its setup again with Strata's own plan for the choices
+  (`catalog::plan_with` → `strata_install` arguments, `actions::strata_set_up_again`, progress as a
+  `ModelDownload` with `again`; ~5–40 s, Strata recomputes the GPU/RAM split); what each start adds
+  (`server::Serving`: "Leave RAM for my work" = `env.STRATA_RAM_KEEP_GIB` (a fifth of RAM, 5–8 GiB,
+  as Strata's app), `idle_unload_s`, engine options appended to `user_args`) goes into a copy of the
+  run config, `<data>/strata/serving/strata-<id>.json` (`write_serving_config`; Strata's own launches
+  do the same), which `strata serve` gets, so Strata's file stays as setup wrote it; a changed copy or
+  run config (`StrataSpec::written`) restarts the server at the next run. Tuning (`tune.rs`,
+  `llama_code strata tune <id> [--plan|--thorough]`): `strata tune auto <serving copy> --mode
+  quick|thorough --use coding --status-file` (status line from the file, Stop = SIGINT, which keeps
+  the settings); it saves a preset Strata's server applies at every start of the same choices.
+  `--plan` says when a model needs none (Inkling-2-Mini); its `budget_minutes` is shown (its own
+  estimate said 2 minutes for a 15-minute Qwen3.6 tune). Runs are refused while a tune or set-up
+  runs. `llama_code strata setup <id> --context N --vision V …` sets a model up again by hand.
 - `src/models/`: Hugging Face search/downloads, GGUF metadata. A model used for the first time
   (`Config::set_up_selected_model`) copies the server settings of a model already set up with
   the same base model (`download::same_base_model`: same `gguf::ModelShape` and size within 5%,
@@ -330,12 +346,14 @@ reinstall the release build so the KDE menu launcher runs the new version.
   (`FAKE_STRATA`, a shell script that logs each call and its environment);
   `strata_models_tab` installs a fake bundle directly (`install_fake_strata`: the launcher, the
   system Python, `FAKE_STRATA_MCP`, `FAKE_STRATA_SETUP` and `FAKE_STRATA_SERVE`, which streams
-  scripted replies and logs requests); `strata_run`, `strata_pauses_for_images` use
-  `strata_model_setup`. `strata_install_real` installs the real release (about 700 MB) and reads
+  scripted replies and logs requests and what each start added) and `FAKE_STRATA_TUNE`;
+  `strata_run`, `strata_pauses_for_images` and `strata_model_settings` use `strata_model_setup`
+  (Inkling-2-Mini SQ-15 chosen, a Qwen3.8-Flash-Next Q2_0 beside it). `strata_install_real` installs the real release (about 700 MB) and reads
   its catalog only with `LLAMA_CODE_TEST_STRATA=1`; `strata_and_llama_take_turns_real` runs a
   real Strata model, the local test model, then Strata again, only with
   `LLAMA_CODE_TEST_STRATA_DIR` (an app Strata folder with the model installed;
-  `LLAMA_CODE_TEST_STRATA_MODELS` its model folder; the dev one is `target/tmp/strata-dev`).
+  `LLAMA_CODE_TEST_STRATA_MODELS` its model folder; the dev one is `target/tmp/strata-dev`, with
+  Inkling-2-Mini SQ-15 and Qwen3.6-35B-A3B UD-Q4_K_XL installed).
 - Auto-tune tests: `fake_tune_server` (Python; context and speeds follow how many layers its
   `-ot` names, slow while `$FAKE_TUNE_SLOW` exists) with the real model's layout;
   `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with

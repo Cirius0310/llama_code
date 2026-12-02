@@ -216,6 +216,27 @@ pub struct StrataModelSettings {
     pub sampling: Sampling,
     /// Reasoning effort (`None` = the model's default).
     pub effort: Option<String>,
+    /// How Strata sets the model up (its setup runs again when they change; `None`:
+    /// Strata's choice): the context in tokens, pictures (`yes`, `gpu`, `cpu`, `no`),
+    /// and for Qwen3.8-Flash-Next the KV format (`int8`, `q4_0`, `k8v4`) and drafter
+    /// (`mtp`, `dflash2`, `off`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drafter: Option<String>,
+    /// Leave RAM free for the user's own work (`STRATA_RAM_KEEP_GIB`, as Strata's
+    /// app does): experts that don't fit beside it are read from the SSD.
+    pub ram_keep: bool,
+    /// Unload the engine after this many seconds without requests (`None`: never).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_unload_s: Option<u64>,
+    /// More engine options, added to the model's own at every start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<String>,
 }
 
 impl StrataSettings {

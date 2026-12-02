@@ -247,7 +247,7 @@ fn StrataModelSection(q: String) -> Element {
         Some(id) => {
             let mut parts = vec![title(id)];
             if let Some(n) = crate::strata::model_context(id) {
-                parts.push(format!("{} tokens of context", n));
+                parts.push(format!("{} context", k_tokens(n)));
             }
             if m.installed.iter().any(|i| i.id == id && i.images) {
                 parts.push("reads images".into());
@@ -292,9 +292,230 @@ fn StrataModelSection(q: String) -> Element {
                 "Browse…"
             }
         }
+        if let Some(id) = chosen.clone().filter(|c| m.installed.iter().any(|i| &i.id == c)) {
+            // Keyed by the model: its effects (the tune plan) start again for another.
+            StrataModelSettingsRows { key: "{id}", q: q.clone(), id: id.clone() }
+        }
         if q.is_empty() {
             p { class: "set-note",
-                "Strata sets each model up with its own context and memory use when it is downloaded; Strata's updates and the model folder are in Settings → Strata."
+                "Strata's updates and the model folder are in Settings → Strata."
+            }
+        }
+    }
+}
+
+/// "32K" for 32768 tokens.
+fn k_tokens(n: u64) -> String {
+    if n.is_multiple_of(1024) { format!("{}K", n / 1024) } else { format!("{n}") }
+}
+
+/// The chosen Strata model's settings: how Strata sets it up (its setup runs again
+/// when they change), what each start adds, and tuning.
+#[component]
+fn StrataModelSettingsRows(q: String, id: String) -> Element {
+    use crate::config::StrataModelSettings;
+    use crate::strata::tune::TunePlan;
+    let app = use_app();
+    let core = use_core();
+    let mut config = app.config;
+    let m = app.strata_models.read().clone();
+    let ms = config.read().strata.models.get(&id).cloned().unwrap_or_default();
+    let busy = app.busy();
+    let family = m.catalog.as_ref().and_then(|c| c.build_of(&id)).map(|(f, _)| f.id.clone());
+    let flash = family.as_deref().is_some_and(crate::strata::catalog::is_flash_next);
+    let setting_up = m.download.clone().filter(|d| d.again);
+    let tune = m.tune.clone().filter(|t| t.id == id);
+    let tuning = tune.as_ref().is_some_and(|t| t.running());
+    let locked = busy || setting_up.as_ref().is_some_and(|d| d.running()) || tuning;
+    let lock_tip = if locked { "Available when no run, set-up or tune is active" } else { "" };
+    // Ask Strata's tuner once per model whether it has anything to do.
+    let plan_id = id.clone();
+    use_effect(move || {
+        if !app.strata_models.read().tune_plans.contains_key(&plan_id) {
+            actions::strata_tune_plan(app, plan_id.clone());
+        }
+    });
+    let set_up = {
+        let id = id.clone();
+        let core = core.clone();
+        move |f: Box<dyn FnOnce(&mut StrataModelSettings)>| {
+            f(config.write().strata.models.entry(id.clone()).or_default());
+            app.save_config();
+            actions::strata_set_up_again(app, core.clone(), id.clone());
+        }
+    };
+    let set = {
+        let id = id.clone();
+        move |f: Box<dyn FnOnce(&mut StrataModelSettings)>| {
+            f(config.write().strata.models.entry(id.clone()).or_default());
+            app.save_config();
+        }
+    };
+    let ctx_now = ms.context.or_else(|| crate::strata::model_context(&id));
+    let vision_now = ms.vision.clone().or_else(|| crate::strata::model_vision(&id)).unwrap_or_else(|| "yes".into());
+    let kv_now = ms.kv.clone().unwrap_or_else(|| "int8".into());
+    let drafter_now = ms.drafter.clone().unwrap_or_else(|| "auto".into());
+    let keep = crate::models::download::ram_total().map(crate::strata::server::ram_keep_gib).unwrap_or(8);
+    let idle_now = ms.idle_unload_s.unwrap_or(0);
+    let extra = ms.extra_args.clone().unwrap_or_default();
+    let ctx_choices: Vec<u64> = {
+        let mut v = vec![32768u64, 65536, 131072, 204800, 262144];
+        if let Some(c) = ctx_now.filter(|c| !v.contains(c)) {
+            v.push(c);
+            v.sort();
+        }
+        v
+    };
+    let plan = m.tune_plans.get(&id).cloned();
+    let tune_desc = match (&tune, &plan) {
+        (Some(t), _) if t.running() => t.text.clone(),
+        (Some(t), _) => match &t.result {
+            Some(Ok(r)) if r.kept() => match &r.preset {
+                Some(p) => format!("{} Saved as “{p}”, used at every start.", r.message),
+                None => r.message.clone(),
+            },
+            Some(Ok(r)) => r.message.clone(),
+            Some(Err(e)) => format!("Tuning failed: {e}"),
+            None => String::new(),
+        },
+        (None, None) => "Asking Strata's tuner…".into(),
+        (None, Some(Ok(TunePlan::Possible { minutes }))) => format!(
+            "Strata measures this model's settings on this computer and keeps only real gains, as a preset it uses at every start. Quick takes up to {minutes} minutes, thorough up to 2 hours; the model can't answer meanwhile."
+        ),
+        (None, Some(Ok(TunePlan::NotNeeded(why)))) => why.clone(),
+        (None, Some(Err(e))) => format!("Strata's tuner couldn't be asked: {e}"),
+    };
+    let can_tune = matches!(plan, Some(Ok(TunePlan::Possible { .. })));
+    let core_q = core.clone();
+    let core_t = core.clone();
+    let retry_id = id.clone();
+    let core_r = core.clone();
+    rsx! {
+        Row { title: "Context", desc: "How much of the conversation the model holds at once. More takes more graphics memory, so fewer experts fit on the card. Changing it sets the model up again (about a minute, nothing to download).", q: q.clone(),
+            div { class: "segmented", id: "strata-context", title: "{lock_tip}",
+                for n in ctx_choices.into_iter() {
+                    {
+                        let mut f = set_up.clone();
+                        rsx! {
+                            button { key: "{n}", class: if ctx_now == Some(n) { "on" } else { "" }, disabled: locked,
+                                onclick: move |_| f(Box::new(move |s| s.context = Some(n))),
+                                "{k_tokens(n)}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Row { title: "Pictures", desc: "Let the model read images. On: Strata picks the reader (the processor on cards under 24 GB, the graphics card from 24 GB). Changing it sets the model up again.", q: q.clone(),
+            div { class: "segmented", id: "strata-vision", title: "{lock_tip}",
+                for (key, label) in [("no", "Off"), ("yes", "On"), ("gpu", "GPU"), ("cpu", "CPU")] {
+                    {
+                        let mut f = set_up.clone();
+                        rsx! {
+                            button { key: "{key}", class: if vision_now == key { "on" } else { "" }, disabled: locked,
+                                onclick: move |_| f(Box::new(move |s| s.vision = Some(key.to_string()))),
+                                "{label}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if flash {
+            Row { title: "KV format", desc: "How the conversation is kept in memory: 4-bit takes half of 8-bit's room, 8+4 is 8-bit keys and 4-bit values. Changing it sets the model up again.", q: q.clone(),
+                div { class: "segmented", id: "strata-kv", title: "{lock_tip}",
+                    for (key, label) in [("int8", "8-bit"), ("q4_0", "4-bit"), ("k8v4", "8+4")] {
+                        {
+                            let mut f = set_up.clone();
+                            rsx! {
+                                button { key: "{key}", class: if kv_now == key { "on" } else { "" }, disabled: locked,
+                                    onclick: move |_| f(Box::new(move |s| s.kv = Some(key.to_string()))),
+                                    "{label}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Row { title: "Drafting", desc: "A small helper guesses the next words and the model checks them, which writes faster with the same answers. Auto: Strata's choice. MTP is the model's own draft layer, DFlash2 a separate drafter. Changing it sets the model up again.", q: q.clone(),
+                div { class: "segmented", id: "strata-drafter", title: "{lock_tip}",
+                    for (key, label) in [("auto", "Auto"), ("mtp", "MTP"), ("dflash2", "DFlash2"), ("off", "Off")] {
+                        {
+                            let mut f = set_up.clone();
+                            rsx! {
+                                button { key: "{key}", class: if drafter_now == key { "on" } else { "" }, disabled: locked,
+                                    onclick: move |_| f(Box::new(move |s| s.drafter = (key != "auto").then(|| key.to_string()))),
+                                    "{label}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(d) = setting_up.clone().filter(|_| q.is_empty()) {
+            div { class: "strata-working", id: "strata-setting-up",
+                div { class: "strata-working-line",
+                    if d.running() {
+                        span { class: "shimmer", "Setting the model up again: {d.step}" }
+                        button { class: "btn small", onclick: move |_| actions::strata_cancel_download(), "Cancel" }
+                    } else if let Some(e) = &d.error {
+                        span { class: "error-text", "Setting the model up again failed: {e}" }
+                        button { class: "btn small", onclick: move |_| actions::strata_set_up_again(app, core_r.clone(), retry_id.clone()), "Retry" }
+                    } else {
+                        span { class: "muted", "Stopped before it finished; the model keeps its settings of before until it is set up again." }
+                    }
+                }
+                if let Some((label, done, total)) = d.file.clone().filter(|f| f.2 > 0 && d.running()) {
+                    div { class: "progress", div { class: "progress-fill", style: "width: {done * 100 / total}%" } }
+                    div { class: "set-desc", "{label}: {done * 100 / total}%" }
+                }
+            }
+        }
+        if let Some(e) = m.remove_error.clone().filter(|_| q.is_empty()) { div { class: "error-text", "{e}" } }
+        Row { title: "Leave RAM for my work", desc: "Leaves {keep} GB of RAM free for other programs. Experts that don't fit beside it are read from the SSD, which is slower. Used from the next start.", q: q.clone(),
+            {
+                let mut f = set.clone();
+                rsx! {
+                    Toggle { on: ms.ram_keep, id: "strata-ram-keep",
+                        onchange: move |v: bool| f(Box::new(move |s| s.ram_keep = v)) }
+                }
+            }
+        }
+        Row { title: "Unload when idle", desc: "Frees the graphics card and the model's RAM when no request came for that long; the next message loads it again.", q: q.clone(),
+            div { class: "segmented", id: "strata-idle",
+                for (secs, label) in [(0u64, "Never"), (600, "10 min"), (1800, "30 min"), (3600, "1 hour")] {
+                    {
+                        let mut f = set.clone();
+                        rsx! {
+                            button { key: "{secs}", class: if idle_now == secs { "on" } else { "" },
+                                onclick: move |_| f(Box::new(move |s| s.idle_unload_s = (secs > 0).then_some(secs))),
+                                "{label}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Row { title: "Engine options", desc: "More options for Strata's engine, added to the model's own at every start, e.g. --pool-workers 6. Strata's log names any it doesn't know.", q: q.clone(),
+            input { class: "input", id: "strata-extra-args", placeholder: "None", initial_value: "{extra}", spellcheck: false,
+                onchange: {
+                    let mut f = set.clone();
+                    move |e: Event<FormData>| {
+                        let v = e.value().trim().to_string();
+                        f(Box::new(move |s| s.extra_args = (!v.is_empty()).then_some(v)));
+                    }
+                }
+            }
+        }
+        Row { title: "Tune for this computer", desc: "{tune_desc}", q: q.clone(),
+            if tuning {
+                button { class: "btn", id: "strata-tune-cancel", onclick: move |_| actions::strata_tune_cancel(), "Stop" }
+            } else if can_tune {
+                button { class: "btn", id: "strata-tune-quick", disabled: locked, title: "{lock_tip}",
+                    onclick: move |_| actions::strata_tune(app, core_q.clone(), "quick"), "Quick" }
+                button { class: "btn", id: "strata-tune-thorough", disabled: locked, title: "{lock_tip}",
+                    onclick: move |_| actions::strata_tune(app, core_t.clone(), "thorough"), "Thorough" }
             }
         }
     }

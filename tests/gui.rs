@@ -8289,6 +8289,7 @@ case "$*" in
     printf '{"schema_version": 1, "event": "phase", "phase": "done", "message": "Engine %s is installed and will be used on the next start", "component": "engine"}\n' "$want"
     echo '{"schema_version": 1, "ok": true, "results": [{"component": "engine", "status": "updated", "changed": true}], "exit_code": 0}' ;;
   serve*) exec "$(dirname "$0")/../python/bin/python3" "$(dirname "$0")/../tools/fake_serve.py" "$@" ;;
+  tune*) exec "$(dirname "$0")/../python/bin/python3" "$(dirname "$0")/../tools/fake_tune.py" "$@" ;;
   "components engine --output json")
     if [ -n "$have" ]; then
       printf '{"schema_version": 1, "ok": true, "usable": true, "problems": [], "engine": {"version": "%s", "backend": "cuda", "variant": "cuda13"}}\n' "$have"
@@ -8339,12 +8340,19 @@ def plan(args):
     for (fid, t, a, sizes) in FAMILIES:
         for (mm, ab, d, mem, fit) in sizes:
             if fid == f and mm == m:
-                ctx = 32768 if f == "inkling-2-mini" else 131072
+                ctx = args.get("context") or (32768 if f == "inkling-2-mini" else 131072)
+                cmd = "./setup.sh --yes --no-start --family %s --model %s --context %d --vision %s" % (f, m, ctx, args.get("vision") or "yes")
+                if f in ("qwen", "unsloth", "gyro") and args.get("kv"):
+                    cmd += " --kv " + args["kv"]
+                if f in ("qwen", "unsloth", "gyro") and args.get("drafter"):
+                    cmd += " --drafter " + args["drafter"]
+                if f in ("qwen", "unsloth", "gyro") and args.get("mtp"):
+                    cmd += " --mtp " + args["mtp"]
                 p = {"title": t + " " + m, "family": f, "model": m, "context": ctx, "images": "yes", "download_gb": d,
                      "download_left_gb": d, "ram": fit, "data_folder": data_dir(), "disk_free_gb": 100.0,
                      "disk_needed_gb": round(d + 8), "already_installed": installed(ident(f, m)),
                      "disk_short": ("not enough free disk space for %s: about %d GB needed, 100 GB free" % (m, round(d + 8))) if d + 8 > 100 else None,
-                     "setup_command": "./setup.sh --yes --no-start --family %s --model %s --context %d --vision yes" % (f, m, ctx)}
+                     "setup_command": cmd}
                 if f == "inkling-2-mini":
                     p["license"] = "Thinking Machines Inkling-2-Mini: https://huggingface.co/thinkingmachines/Inkling-2-Mini"
                 return {"summary": "Plan", "plan": p}
@@ -8413,7 +8421,17 @@ ident = model.lower() if fam == "qwen" else (fam + "-" + model).lower()
 inst = os.environ["STRATA_INSTALL_DIR"]
 os.makedirs(inst, exist_ok=True)
 cfg = os.path.join(inst, "strata-%s.json" % ident)
-json.dump({"context": 32768 if fam == "inkling-2-mini" else 131072, "bytes": 1000000, "file": path}, open(cfg, "w"))
+ctx = int(arg("--context")) if "--context" in a else (32768 if fam == "inkling-2-mini" else 131072)
+args = ["--native", path, "--max-context", str(ctx)]
+vision = arg("--vision") if "--vision" in a else "yes"
+if vision != "no":
+    args += ["--vision", path + ".vision", "--vision-reader", "gpu" if vision == "gpu" else "cpu"]
+old = json.load(open(cfg)) if os.path.exists(cfg) else {}
+new = {"arch": "inkling2_loop" if fam == "inkling-2-mini" else "qwen3next", "args": args, "model_name": ident,
+       "context": ctx, "bytes": 1000000, "file": path}
+if old.get("user_args"):
+    new["user_args"] = old["user_args"]
+json.dump(new, open(cfg, "w"))
 ev(event="step", n=7, title="writing the start script")
 ev(event="done", exit_code=0, run_config=cfg)
 "#;
@@ -8439,7 +8457,8 @@ def out(**k):
 def log(s):
     with open(os.environ["FAKE_STRATA_LOG"], "a") as f:
         f.write(s + "\n")
-log("serve %s port=%d no_acquire=%s" % (model, port, os.environ.get("STRATA_NO_ACQUIRE", "")))
+log("serve %s port=%d no_acquire=%s added=%s" % (model, port, os.environ.get("STRATA_NO_ACQUIRE", ""),
+    json.dumps({"env": cfg.get("env"), "idle_unload_s": cfg.get("idle_unload_s"), "user_args": cfg.get("user_args"), "config": config}, sort_keys=True)))
 out(event="starting", model_id=model, pid=os.getpid())
 print("[strata] starting the engine: reading the model's weights ...", file=sys.stderr, flush=True)
 while os.path.exists(os.environ.get("FAKE_STRATA_SLOW_START", "/nonexistent")):
@@ -8512,6 +8531,35 @@ print("ready: http://127.0.0.1:%d/v1  (context %d tokens, images on)" % (port, c
 srv.serve_forever()
 "#;
 
+/// A stand-in for `strata tune auto <run config> … --output json`: with `--plan`,
+/// Inkling-2-Mini needs none and others up to 20 minutes; else it writes its status
+/// file, waits for `$FAKE_STRATA_TUNE_GO`, and saves a preset; Ctrl+C (SIGINT) stops
+/// it the way Strata's tuner stops.
+const FAKE_STRATA_TUNE: &str = r#"
+import json, os, signal, sys, time
+a = sys.argv[1:]
+def arg(k):
+    return a[a.index(k) + 1]
+cfg = json.load(open(a[2]))
+with open(os.environ["FAKE_STRATA_LOG"], "a") as f:
+    f.write("tune %s\n" % " ".join(a))
+def done(r):
+    print(json.dumps({"schema_version": 1, "ok": True, "result": r}), flush=True)
+    sys.exit(0)
+if "--plan" in a:
+    if cfg.get("arch", "").startswith("inkling"):
+        print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": 2, "message": "Inkling-2-Mini needs no tuning: its speed and memory placement are set automatically by strata-inkling."}}))
+        sys.exit(2)
+    print(json.dumps({"schema_version": 1, "ok": True, "plan": {"mode": arg("--mode"), "minutes": 2, "budget_minutes": 20, "try": [], "left_out": []}}))
+    sys.exit(0)
+signal.signal(signal.SIGINT, lambda *_: done({"outcome": "cancelled", "message": "Stopped. Your settings were not changed.", "preset": None}))
+status = arg("--status-file")
+json.dump({"stage": "rounds", "state": "running", "message": "Measuring your settings", "text": "Finding the fastest settings for your PC… about 14 min left"}, open(status, "w"))
+while not os.path.exists(os.environ["FAKE_STRATA_TUNE_GO"]):
+    time.sleep(0.1)
+done({"outcome": "improved", "message": "Writes 12% faster on this PC.", "preset": {"id": "p1", "name": "Qwen fast"}})
+"#;
+
 /// A fake Control bundle in `dir/bundle`: the `strata` launcher, its Python (the
 /// system's), the tool server and setup.
 fn fake_strata_bundle(dir: &Path) -> PathBuf {
@@ -8529,6 +8577,7 @@ fn fake_strata_bundle(dir: &Path) -> PathBuf {
     std::fs::write(bundle.join("tools/strata_mcp.py"), FAKE_STRATA_MCP).unwrap();
     std::fs::write(bundle.join("setup.py"), FAKE_STRATA_SETUP).unwrap();
     std::fs::write(bundle.join("tools/fake_serve.py"), FAKE_STRATA_SERVE).unwrap();
+    std::fs::write(bundle.join("tools/fake_tune.py"), FAKE_STRATA_TUNE).unwrap();
     std::fs::write(bundle.join("VERSION"), "0.1.99\n").unwrap();
     bundle
 }
@@ -8934,8 +8983,18 @@ fn strata_model_setup(dir: &Path, extra_env: &[(&'static str, String)]) -> (&'st
     std::fs::create_dir_all(strata.join("install")).unwrap();
     std::fs::write(
         strata.join("install/strata-inkling-2-mini-sq-15.json"),
-        serde_json::json!({"arch": "inkling2_loop", "args": ["--native", file, "--max-context", "32768"],
+        serde_json::json!({"arch": "inkling2_loop", "args": ["--native", file, "--max-context", "32768", "--vision", file, "--vision-reader", "cpu"],
             "model_name": "inkling-2-mini-sq-15", "context": 32768, "bytes": 1, "file": file})
+        .to_string(),
+    )
+    .unwrap();
+    // A Qwen3.8-Flash-Next size too (KV format, drafter, tuning).
+    let q2 = models.join("models/q2_0.gguf");
+    std::fs::write(&q2, b"x").unwrap();
+    std::fs::write(
+        strata.join("install/strata-q2_0.json"),
+        serde_json::json!({"arch": "qwen3next", "args": ["--native", q2, "--max-context", "131072"],
+            "model_name": "q2_0", "context": 131072, "bytes": 1, "file": q2})
         .to_string(),
     )
     .unwrap();
@@ -8949,6 +9008,7 @@ fn strata_model_setup(dir: &Path, extra_env: &[(&'static str, String)]) -> (&'st
         ("FAKE_STRATA_REQUESTS", leak(requests.display().to_string())),
         ("FAKE_STRATA_SLOW_START", leak(slow.display().to_string())),
         ("FAKE_STRATA_GO", leak(dir.join("go").display().to_string())),
+        ("FAKE_STRATA_TUNE_GO", leak(dir.join("tune-go").display().to_string())),
     ];
     for (k, v) in extra_env {
         env.push((k, leak(v.clone())));
@@ -9037,7 +9097,7 @@ fn strata_run() {
     h.wait_js("model section", "!!document.getElementById('strata-model')", 10);
     assert_eq!(text("#model-source button.on"), "Strata");
     assert_eq!(text("#strata-model"), "Inkling-2-Mini SQ-15");
-    assert!(text(".settings-content").contains("Inkling-2-Mini SQ-15 · 32768 tokens of context · reads images"), "{}", text(".settings-content"));
+    assert!(text(".settings-content").contains("Inkling-2-Mini SQ-15 · 32K context · reads images"), "{}", text(".settings-content"));
     assert!(!h.js_bool("[...document.querySelectorAll('.settings-nav-item')].some(b => b.textContent.trim() === 'llama.cpp')"));
     h.screenshot("settings");
     h.click(".settings-modal .modal-head .tb-btn[title=Close]");
@@ -9153,4 +9213,113 @@ fn strata_and_llama_take_turns_real() {
     assert_eq!(llama(), 0, "llama-server stopped for Strata");
     assert!(!engines().is_empty());
     h.screenshot("strata-again");
+}
+
+/// Settings → Model's Strata rows (a fake Strata): a new context sets the model up
+/// again through Strata's plan (the controls wait meanwhile); "Leave RAM for my
+/// work", "Unload when idle" and engine options reach Strata with the next start;
+/// Inkling-2-Mini has no KV format, drafter or tuning, a Qwen3.8-Flash-Next size
+/// has all three; a tune shows Strata's status, can be stopped, and saves a preset.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn strata_model_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, top, config, log, _requests, _slow) = strata_model_setup(dir.path(), &[]);
+    let Some(h) = Harness::start("strata-settings", Opts { env, top, config, ..Default::default() }) else {
+        return;
+    };
+    let go = dir.path().join("go");
+    let tune_go = dir.path().join("tune-go");
+    let strata = dir.path().join("strata");
+    let models = dir.path().join("strata-models").display().to_string();
+    let text = |sel: &str| h.js(&format!("return document.querySelector({})?.textContent ?? '';", Value::from(sel))).as_str().unwrap_or_default().to_string();
+    let on = |id: &str| text(&format!("#{id} button.on"));
+    let calls = || std::fs::read_to_string(&log).unwrap_or_default();
+    h.wait_js("model named", "document.querySelector('#model-btn')?.textContent.startsWith('Inkling-2-Mini SQ-15')", 15);
+    h.click_text(".side-item", "Settings");
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js("rows", "!!document.getElementById('strata-context')", 10);
+    assert_eq!(on("strata-context"), "32K");
+    assert_eq!(on("strata-vision"), "CPU");
+    assert_eq!(on("strata-idle"), "Never");
+    assert!(!h.js_bool("!!document.getElementById('strata-kv') || !!document.getElementById('strata-drafter')"), "Inkling has neither");
+    h.wait_js("no tuning", "document.querySelector('.settings-content').textContent.includes('Inkling-2-Mini needs no tuning')", 10);
+    assert!(!h.js_bool("!!document.getElementById('strata-tune-quick')"));
+    h.screenshot("inkling");
+
+    // A new context: Strata's plan, then its setup, while the controls wait.
+    h.click_text("#strata-context button", "64K");
+    h.wait_js("setting up", "document.getElementById('strata-setting-up')?.textContent.includes('Setting the model up again: ')", 15);
+    assert!(h.js_bool("[...document.querySelectorAll('#strata-context button')].every(b => b.disabled)"), "the controls wait");
+    h.screenshot("setting-up");
+    std::fs::write(&go, "").unwrap();
+    h.wait_js("set up", "!document.getElementById('strata-setting-up') && document.querySelector('#strata-context button.on')?.textContent === '64K'", 15);
+    assert_eq!(h.config()["strata"]["models"]["inkling-2-mini-sq-15"]["context"].as_integer(), Some(65536));
+    let setup = calls().lines().find(|l| l.starts_with("setup ")).map(String::from).unwrap_or_else(|| panic!("{}", calls()));
+    assert!(
+        setup.starts_with(&format!("setup --yes --no-start --family inkling-2-mini --model SQ-15 --context 65536 --vision yes --data-dir {models} --output jsonl")),
+        "{setup}"
+    );
+    assert!(calls().contains("mcp strata_install {\"context\": 65536, \"family\": \"inkling-2-mini\", \"model\": \"SQ-15\"}"), "{}", calls());
+
+    // What each start adds: RAM left free, idle unloading, engine options.
+    h.click("#strata-ram-keep");
+    h.click_text("#strata-idle button", "10 min");
+    h.set_field("strata-extra-args", "--pool-workers 6");
+    h.key("Tab");
+    h.wait_js("saved", "true", 1);
+    let ms = &h.config()["strata"]["models"]["inkling-2-mini-sq-15"];
+    assert_eq!(ms["ram_keep"].as_bool(), Some(true));
+    assert_eq!(ms["idle_unload_s"].as_integer(), Some(600));
+    assert_eq!(ms["extra_args"].as_str(), Some("--pool-workers 6"));
+    h.screenshot("serving");
+    h.click(".settings-modal .modal-head .tb-btn[title=Close]");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+    h.send_prompt("List the files here.");
+    h.wait_idle(30);
+    let serve = calls().lines().rfind(|l| l.starts_with("serve inkling")).map(String::from).unwrap_or_else(|| panic!("{}", calls()));
+    let added: Value = serde_json::from_str(serve.split("added=").nth(1).unwrap()).unwrap();
+    assert_eq!(added["env"]["STRATA_RAM_KEEP_GIB"].as_str().map(|s| s.parse::<u64>().unwrap()).map(|g| (5..=8).contains(&g)), Some(true));
+    assert_eq!(added["idle_unload_s"], 600);
+    assert_eq!(added["user_args"], serde_json::json!(["--pool-workers", "6"]));
+    assert_eq!(added["config"], strata.join("serving/strata-inkling-2-mini-sq-15.json").display().to_string(), "a copy; Strata's own run config stays as setup wrote it");
+    let own: Value = serde_json::from_str(&std::fs::read_to_string(strata.join("install/strata-inkling-2-mini-sq-15.json")).unwrap()).unwrap();
+    assert!(own.get("idle_unload_s").is_none() && own.get("env").is_none());
+
+    // A Qwen3.8-Flash-Next size: KV format, drafter and tuning.
+    h.click_text(".side-item", "Settings");
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js("rows", "!!document.getElementById('strata-model')", 10);
+    h.click("#strata-model");
+    h.click_text("[data-menu=strata-model-menu] .menu-item", "Qwen3.8-Flash-Next Q2_0");
+    h.wait_js("flash rows", "!!document.getElementById('strata-kv') && !!document.getElementById('strata-drafter')", 10);
+    assert_eq!(on("strata-context"), "128K");
+    assert_eq!(on("strata-kv"), "8-bit");
+    assert_eq!(on("strata-drafter"), "Auto");
+    h.wait_js("tune offered", "!!document.getElementById('strata-tune-quick')", 10);
+    assert!(text(".settings-content").contains("Quick takes up to 20 minutes"), "{}", text(".settings-content"));
+    std::fs::remove_file(&go).unwrap();
+    h.click_text("#strata-drafter button", "Off");
+    h.wait_js("setting up", "!!document.getElementById('strata-setting-up')", 15);
+    std::fs::write(&go, "").unwrap();
+    h.wait_js("set up", "!document.getElementById('strata-setting-up') && document.querySelector('#strata-drafter button.on')?.textContent === 'Off'", 15);
+    let setup = calls().lines().rfind(|l| l.starts_with("setup ")).map(String::from).unwrap();
+    assert!(setup.contains("--family qwen --model Q2_0 --context 131072 --vision yes --mtp off --data-dir"), "{setup}");
+    h.screenshot("flash-next");
+
+    // Tuning: Strata's status line, Stop, then a tune that saves a preset.
+    h.click("#strata-tune-quick");
+    h.wait_js("tuning", "document.querySelector('.settings-content').textContent.includes('Finding the fastest settings for your PC… about 14 min left')", 15);
+    assert!(h.js_bool("!!document.getElementById('strata-tune-cancel')"));
+    assert!(h.js_bool("[...document.querySelectorAll('#strata-context button')].every(b => b.disabled)"));
+    h.screenshot("tuning");
+    h.click("#strata-tune-cancel");
+    h.wait_js("stopped", "document.querySelector('.settings-content').textContent.includes('Stopped. Your settings were not changed.')", 15);
+    std::fs::write(&tune_go, "").unwrap();
+    h.click("#strata-tune-quick");
+    h.wait_js("tuned", "document.querySelector('.settings-content').textContent.includes('Writes 12% faster on this PC. Saved as “Qwen fast”, used at every start.')", 15);
+    let tune = calls().lines().rfind(|l| l.starts_with("tune ") && !l.contains("--plan")).map(String::from).unwrap();
+    assert!(tune.contains("serving/strata-q2_0.json --mode quick --status-file"), "the served config is tuned: {tune}");
+    assert!(tune.contains("--use coding"), "{tune}");
+    h.screenshot("tuned");
 }

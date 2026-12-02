@@ -1200,6 +1200,12 @@ async fn start_strata(
     let Some(spec) = crate::strata::server::StrataSpec::from_config(cfg) else {
         return Err("No Strata model chosen. Pick one on the Models page (Strata tab).".into());
     };
+    if live.app.strata_models.peek().tune.as_ref().is_some_and(|t| t.running()) {
+        return Err("Strata is tuning the model. Wait for it to finish, or stop it in Settings → Model.".into());
+    }
+    if live.app.strata_models.peek().download.as_ref().is_some_and(|d| d.again && d.running()) {
+        return Err("Strata is setting the model up again. Wait for it to finish (Settings → Model).".into());
+    }
     let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let cancel = cancel.clone();
     let spec2 = spec.clone();
@@ -1646,6 +1652,12 @@ static STRATA_MODEL_CANCEL: std::sync::Mutex<Option<CancellationToken>> = std::s
 /// Download and set up a Strata model by its plan (one at a time), showing setup's
 /// steps and downloads on the Models page. Started again, it resumes.
 pub fn strata_download(app: AppState, plan: crate::strata::catalog::Plan) {
+    strata_run_setup(app, plan, false);
+}
+
+/// Run Strata's setup for `plan`: a download, or with `again` an installed model set
+/// up again with other settings (Settings → Model).
+fn strata_run_setup(app: AppState, plan: crate::strata::catalog::Plan, again: bool) {
     use crate::strata::control::Event;
     use super::state::ModelDownload;
     let mut m = app.strata_models;
@@ -1660,6 +1672,7 @@ pub fn strata_download(app: AppState, plan: crate::strata::catalog::Plan) {
         file: None,
         error: None,
         stopped: false,
+        again,
     });
     let dir = app.config.peek().strata.data_dir();
     spawn_forever(async move {
@@ -1704,6 +1717,7 @@ pub fn strata_download(app: AppState, plan: crate::strata::catalog::Plan) {
                 }
             }
         }
+        m.write().tune_plans.clear();
         strata_load_models(app);
     });
 }
@@ -1712,6 +1726,126 @@ pub fn strata_download(app: AppState, plan: crate::strata::catalog::Plan) {
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Set the installed Strata model `id` up again with its chosen settings (Settings →
+/// Model): Strata's own plan for them, then its setup. Strata lets go of the model
+/// first. The next message starts it with the new settings.
+pub fn strata_set_up_again(app: AppState, core: Arc<Core>, id: String) {
+    let m = app.strata_models;
+    if m.peek().download.as_ref().is_some_and(|d| d.running()) || *app.running.peek() {
+        return;
+    }
+    let Some((family, model)) = m
+        .peek()
+        .catalog
+        .as_ref()
+        .and_then(|c| c.build_of(&id).map(|(f, b)| (f.id.clone(), b.model.clone())))
+    else {
+        return;
+    };
+    let ms = app.config.peek().strata.models.get(&id).cloned().unwrap_or_default();
+    let choices = crate::strata::catalog::Choices {
+        context: ms.context,
+        vision: ms.vision,
+        kv: ms.kv,
+        drafter: ms.drafter,
+    };
+    let dir = app.config.peek().strata.data_dir();
+    let mut models = app.strata_models;
+    models.write().remove_error = None;
+    spawn_forever(async move {
+        // Strata lets go of the model before its run config changes.
+        let c = core.clone();
+        let _ = tokio::spawn(async move { c.strata.stop().await }).await;
+        if app.config.peek().model_source == crate::config::ModelSource::Strata {
+            let mut server = app.server;
+            server.set(ServerStatus::Stopped);
+        }
+        let planned = tokio::spawn(async move { crate::strata::catalog::plan_with(&family, &model, &choices, &dir).await }).await;
+        match planned {
+            Ok(Ok(plan)) if plan.disk_short.is_none() => strata_run_setup(app, plan, true),
+            Ok(Ok(plan)) => models.write().remove_error = plan.disk_short,
+            Ok(Err(e)) => models.write().remove_error = Some(format!("Strata couldn't plan the new settings: {e:#}")),
+            Err(e) => models.write().remove_error = Some(e.to_string()),
+        }
+    });
+}
+
+/// Ask Strata's tuner whether the installed model `id` can be tuned (Settings → Model).
+pub fn strata_tune_plan(app: AppState, id: String) {
+    let mut m = app.strata_models;
+    if m.peek().tune_plans.contains_key(&id) {
+        return;
+    }
+    let mut cfg = app.config.peek().clone();
+    cfg.strata.model = Some(id.clone());
+    let Some(spec) = crate::strata::server::StrataSpec::from_config(&cfg) else { return };
+    spawn_forever(async move {
+        let res = tokio::spawn(async move { crate::strata::tune::plan(&spec).await }).await;
+        let res = match res {
+            Ok(r) => r.map_err(|e| format!("{e:#}")),
+            Err(e) => Err(e.to_string()),
+        };
+        m.write().tune_plans.insert(id, res);
+    });
+}
+
+/// Stops the Strata tune in progress.
+static STRATA_TUNE_CANCEL: std::sync::Mutex<Option<CancellationToken>> = std::sync::Mutex::new(None);
+
+/// Tune the chosen Strata model for this computer (`mode`: quick or thorough) with
+/// Strata's tuner, which saves its result as a preset Strata applies at every start.
+/// Strata and llama-server let go of the GPU first; runs are refused meanwhile.
+pub fn strata_tune(app: AppState, core: Arc<Core>, mode: &'static str) {
+    use super::state::StrataTune;
+    let mut m = app.strata_models;
+    if *app.running.peek() || m.peek().tune.as_ref().is_some_and(|t| t.running()) {
+        return;
+    }
+    let cfg = app.config.peek().clone();
+    let Some(spec) = crate::strata::server::StrataSpec::from_config(&cfg) else { return };
+    let cancel = CancellationToken::new();
+    *STRATA_TUNE_CANCEL.lock().unwrap() = Some(cancel.clone());
+    m.write().tune = Some(StrataTune { id: spec.id.clone(), text: "Freeing the graphics card".into(), result: None });
+    spawn_forever(async move {
+        let c = core.clone();
+        let _ = tokio::spawn(async move {
+            c.strata.stop().await;
+            c.server.stop().await;
+        })
+        .await;
+        let mut server = app.server;
+        server.set(ServerStatus::Stopped);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            crate::strata::tune::run(&spec, mode, move |t| {
+                let _ = tx.send(t);
+            }, &stop)
+            .await
+        });
+        while let Some(t) = rx.recv().await {
+            if let Some(tune) = m.write().tune.as_mut() {
+                tune.text = t;
+            }
+        }
+        let res = match task.await {
+            Ok(r) => r.map_err(|e| format!("{e:#}")),
+            Err(e) => Err(e.to_string()),
+        };
+        *STRATA_TUNE_CANCEL.lock().unwrap() = None;
+        if let Some(tune) = m.write().tune.as_mut() {
+            tune.result = Some(res);
+        }
+    });
+}
+
+/// Stop the Strata tune in progress (its settings stay as they were).
+pub fn strata_tune_cancel() {
+    if let Some(c) = STRATA_TUNE_CANCEL.lock().unwrap().as_ref() {
+        c.cancel();
+    }
 }
 
 /// Stop the Strata model download in progress (it resumes when started again).

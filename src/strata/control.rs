@@ -151,7 +151,7 @@ fn answer(v: Option<Value>, code: Option<i32>, stderr: &str) -> Result<Value> {
 }
 
 /// Run a command to its end within `timeout`; returns (exit code, stdout, stderr).
-async fn output(mut cmd: Command, timeout: Duration) -> Result<(Option<i32>, String, String)> {
+pub async fn output_of(mut cmd: Command, timeout: Duration) -> Result<(Option<i32>, String, String)> {
     let mut child = cmd.spawn().map_err(|e| anyhow!("couldn't start Strata's Control: {e}"))?;
     let mut out = child.stdout.take().expect("piped");
     let mut err = child.stderr.take().expect("piped");
@@ -179,7 +179,7 @@ async fn output(mut cmd: Command, timeout: Duration) -> Result<(Option<i32>, Str
 
 /// Run `strata args…` (downloads forbidden) and return what it printed on stdout.
 pub async fn text(c: &Control, args: &[&str], timeout: Duration) -> Result<String> {
-    let (code, out, err) = output(command(c, args, false), timeout).await?;
+    let (code, out, err) = output_of(command(c, args, false), timeout).await?;
     if code != Some(0) {
         bail!("{}", last_line(&err).unwrap_or_else(|| format!("Strata exited with {code:?}")));
     }
@@ -194,7 +194,7 @@ pub async fn json(c: &Control, args: &[&str], timeout: Duration) -> Result<Value
 
 /// [`json`], allowed to reach the network when `acquire` (an update check).
 pub async fn json_with(c: &Control, args: &[&str], acquire: bool, timeout: Duration) -> Result<Value> {
-    let (code, out, err) = output(command(c, args, acquire), timeout).await?;
+    let (code, out, err) = output_of(command(c, args, acquire), timeout).await?;
     answer(last_object(&out), code, &err)
 }
 

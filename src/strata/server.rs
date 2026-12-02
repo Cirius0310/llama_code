@@ -24,21 +24,98 @@ const LOG_LINES: usize = 400;
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrataSpec {
     pub id: String,
+    /// The model's run config, as Strata's setup wrote it.
     pub config: PathBuf,
+    /// When setup last wrote it: a model set up again is started again.
+    pub written: Option<std::time::SystemTime>,
+    /// What the app adds for each start.
+    pub serving: Serving,
+}
+
+/// What the app adds to a model's run config for each start (Strata's setup isn't
+/// run again for these).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Serving {
+    /// GiB of RAM to leave free (`STRATA_RAM_KEEP_GIB`).
+    pub ram_keep_gib: Option<u64>,
+    /// Unload the engine after this many idle seconds.
+    pub idle_unload_s: Option<u64>,
+    /// More engine options (the run config's `user_args`).
+    pub extra_args: Vec<String>,
+}
+
+/// The RAM Strata's app leaves free with "Leave 20% for my work": a fifth of the
+/// computer's RAM, 5 to 8 GiB.
+pub fn ram_keep_gib(ram_bytes: u64) -> u64 {
+    let gb = ram_bytes as f64 / 1e9;
+    ((gb * 0.2).ceil() as u64).clamp(5, 8)
 }
 
 impl StrataSpec {
     pub fn new(id: &str) -> Self {
+        let config = super::install_dir().join(format!("strata-{id}.json"));
         Self {
             id: id.to_string(),
-            config: super::install_dir().join(format!("strata-{id}.json")),
+            written: std::fs::metadata(&config).and_then(|m| m.modified()).ok(),
+            config,
+            serving: Serving::default(),
         }
     }
 
-    /// The Strata model chosen in the config, if any.
+    /// The Strata model chosen in the config, if any, with its settings.
     pub fn from_config(cfg: &crate::config::Config) -> Option<Self> {
-        cfg.strata.model.as_deref().map(Self::new)
+        let mut spec = Self::new(cfg.strata.model.as_deref()?);
+        let ms = cfg.strata.model_settings();
+        spec.serving = Serving {
+            ram_keep_gib: ms.ram_keep.then(|| crate::models::download::ram_total().map(ram_keep_gib)).flatten(),
+            idle_unload_s: ms.idle_unload_s.filter(|s| *s > 0),
+            extra_args: ms
+                .extra_args
+                .as_deref()
+                .and_then(shlex::split)
+                .unwrap_or_default(),
+        };
+        Some(spec)
     }
+
+    /// Where the run config with the app's additions is written for `strata serve`.
+    pub fn serving_config(&self) -> PathBuf {
+        super::root().join("serving").join(format!("strata-{}.json", self.id))
+    }
+}
+
+/// The run config `cfg` with the app's additions for a start: the RAM to leave
+/// free goes into its `env`, idle unloading into `idle_unload_s`, more engine options
+/// into `user_args` (which Strata's server keeps at every start, after its own).
+pub fn with_serving(mut cfg: Value, s: &Serving) -> Value {
+    let Some(obj) = cfg.as_object_mut() else { return cfg };
+    if let Some(gib) = s.ram_keep_gib {
+        let env = obj.entry("env").or_insert_with(|| Value::Object(Default::default()));
+        if let Some(env) = env.as_object_mut() {
+            env.insert("STRATA_RAM_KEEP_GIB".into(), Value::String(gib.to_string()));
+        }
+    }
+    if let Some(secs) = s.idle_unload_s {
+        obj.insert("idle_unload_s".into(), Value::from(secs));
+    }
+    if !s.extra_args.is_empty() {
+        let mut user: Vec<Value> = obj.get("user_args").and_then(Value::as_array).cloned().unwrap_or_default();
+        user.extend(s.extra_args.iter().map(|a| Value::String(a.clone())));
+        obj.insert("user_args".into(), Value::Array(user));
+    }
+    cfg
+}
+
+/// Write the run config for `strata serve`: the model's own with the app's additions.
+pub fn write_serving_config(spec: &StrataSpec) -> Result<PathBuf> {
+    let text = std::fs::read_to_string(&spec.config)
+        .with_context(|| format!("couldn't read {}", spec.config.display()))?;
+    let cfg: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("{} isn't a run config", spec.config.display()))?;
+    let path = spec.serving_config();
+    let body = serde_json::to_string_pretty(&with_serving(cfg, &spec.serving))?;
+    crate::config::write_atomic(&path, body.as_bytes())?;
+    Ok(path)
 }
 
 /// Where a run on the Strata server `info` (serving `id`) sends its requests.
@@ -152,7 +229,7 @@ impl Running {
             bail!("The Strata model {} isn't installed. Download it on the Models page.", spec.id);
         }
         let port = port_for(port)?;
-        let config = spec.config.display().to_string();
+        let config = write_serving_config(spec)?.display().to_string();
         let mut cmd = super::control::command(
             &c,
             &["serve", "--config", &config, "--port", &port.to_string(), "--output", "jsonl", "--shutdown-timeout", "15"],
@@ -393,6 +470,26 @@ mod tests {
             "build_info": "Strata strata-inkling-0.1.71"});
         assert_eq!(parse_props(&v), (Some(32768), true));
         assert_eq!(parse_props(&json!({})), (None, false));
+    }
+
+    #[test]
+    fn serving_additions() {
+        let cfg = json!({"args": ["--native", "/m", "--max-context", "32768"], "env": {"X": "1"}, "user_args": ["--a", "1"]});
+        let s = Serving { ram_keep_gib: Some(8), idle_unload_s: Some(600), extra_args: vec!["--b".into(), "2".into()] };
+        let out = with_serving(cfg.clone(), &s);
+        assert_eq!(out["env"], json!({"X": "1", "STRATA_RAM_KEEP_GIB": "8"}));
+        assert_eq!(out["idle_unload_s"], 600);
+        assert_eq!(out["user_args"], json!(["--a", "1", "--b", "2"]));
+        assert_eq!(out["args"], cfg["args"], "Strata's own arguments stay");
+        // Nothing added: the run config as it is.
+        assert_eq!(with_serving(cfg.clone(), &Serving::default()), cfg);
+    }
+
+    #[test]
+    fn ram_left_free_like_stratas_app() {
+        assert_eq!(ram_keep_gib(65_757_724 * 1024), 8, "this project's 64 GB test PC");
+        assert_eq!(ram_keep_gib(16_000_000_000), 5);
+        assert_eq!(ram_keep_gib(32_000_000_000), 7);
     }
 
     #[test]

@@ -414,6 +414,26 @@ pub struct StrataModels {
     /// The installed model being deleted, and why the last deletion failed.
     pub removing: Option<String>,
     pub remove_error: Option<String>,
+    /// Strata's tuning plan per installed model (`Err`: it couldn't be asked).
+    pub tune_plans: HashMap<String, Result<crate::strata::tune::TunePlan, String>>,
+    /// The tune in progress, or the last one's outcome.
+    pub tune: Option<StrataTune>,
+}
+
+/// Tuning a Strata model for this computer (Settings → Model).
+#[derive(Clone, PartialEq)]
+pub struct StrataTune {
+    pub id: String,
+    /// The tuner's status line while it runs.
+    pub text: String,
+    /// How it ended (`None` while it runs).
+    pub result: Option<Result<crate::strata::tune::TuneResult, String>>,
+}
+
+impl StrataTune {
+    pub fn running(&self) -> bool {
+        self.result.is_none()
+    }
 }
 
 /// A Strata model being downloaded and set up.
@@ -427,6 +447,8 @@ pub struct ModelDownload {
     pub error: Option<String>,
     /// Stopped by the user (it resumes when downloaded again).
     pub stopped: bool,
+    /// An installed model set up again with other settings (Settings → Model).
+    pub again: bool,
 }
 
 impl ModelDownload {

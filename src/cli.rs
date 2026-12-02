@@ -226,6 +226,32 @@ pub enum StrataCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Set an installed model up again with other settings (Strata's setup; nothing is
+    /// downloaded unless the settings need new files).
+    Setup {
+        id: String,
+        /// Context in tokens, e.g. 65536.
+        #[arg(long)]
+        context: Option<u64>,
+        /// Pictures: yes, gpu, cpu or no.
+        #[arg(long)]
+        vision: Option<String>,
+        /// KV format (Qwen3.8-Flash-Next): int8, q4_0 or k8v4.
+        #[arg(long)]
+        kv: Option<String>,
+        /// Drafter (Qwen3.8-Flash-Next): mtp, dflash2 or off.
+        #[arg(long)]
+        drafter: Option<String>,
+    },
+    /// Tune an installed model for this computer with Strata's tuner (quick: about 20
+    /// minutes; `--thorough`: up to 2 hours); `--plan` only says whether it can.
+    Tune {
+        id: String,
+        #[arg(long)]
+        thorough: bool,
+        #[arg(long)]
+        plan: bool,
+    },
     /// Delete an installed model's own files (by its id, as `strata models` shows it).
     /// Shows what goes and asks first unless --yes.
     Remove {
@@ -1189,6 +1215,55 @@ async fn strata_command(action: StrataCmd) -> Result<()> {
                 }
             }, &cancel).await?;
             println!("{} is installed{}", plan.title, config.map(|c| format!(" ({})", c.display())).unwrap_or_default());
+            Ok(())
+        }
+        StrataCmd::Setup { id, context, vision, kv, drafter } => {
+            let dir = Config::load().strata.data_dir();
+            let (cat, _) = strata::catalog::read_all(&dir).await?;
+            let (family, model) = cat
+                .build_of(&id)
+                .map(|(f, b)| (f.id.clone(), b.model.clone()))
+                .ok_or_else(|| anyhow!("no installed model {id} in Strata's catalog"))?;
+            let choices = strata::catalog::Choices { context, vision, kv, drafter };
+            let plan = strata::catalog::plan_with(&family, &model, &choices, &dir).await?;
+            if let Some(short) = &plan.disk_short {
+                bail!("{short}");
+            }
+            println!("setup {}", plan.args.join(" "));
+            let cancel = CancellationToken::new();
+            let config = strata::download::install(&plan, &dir, |e: Event| {
+                if let Event::Phase(m) = e {
+                    println!("{m}");
+                }
+            }, &cancel)
+            .await?;
+            println!("{} is set up{}", plan.title, config.map(|c| format!(" ({})", c.display())).unwrap_or_default());
+            Ok(())
+        }
+        StrataCmd::Tune { id, thorough, plan } => {
+            let mut cfg = Config::load();
+            cfg.strata.model = Some(id);
+            let spec = strata::server::StrataSpec::from_config(&cfg).ok_or_else(|| anyhow!("no model"))?;
+            match strata::tune::plan(&spec).await? {
+                strata::tune::TunePlan::NotNeeded(why) => {
+                    println!("{why}");
+                    return Ok(());
+                }
+                strata::tune::TunePlan::Possible { minutes } => println!("Strata's tuner: up to {minutes} minutes for a quick tune."),
+            }
+            if plan {
+                return Ok(());
+            }
+            let cancel = CancellationToken::new();
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    c.cancel();
+                }
+            });
+            let mode = if thorough { "thorough" } else { "quick" };
+            let r = strata::tune::run(&spec, mode, |t| println!("{t}"), &cancel).await?;
+            println!("{} ({}){}", r.message, r.outcome, r.preset.map(|p| format!("; preset “{p}”")).unwrap_or_default());
             Ok(())
         }
         StrataCmd::Remove { id, yes } => {

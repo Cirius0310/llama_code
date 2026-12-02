@@ -25,6 +25,7 @@ pub mod download;
 pub mod install;
 pub mod mcp;
 pub mod server;
+pub mod tune;
 
 use std::path::{Path, PathBuf};
 
@@ -164,6 +165,21 @@ pub fn model_context(id: &str) -> Option<u64> {
     let args = v.get("args")?.as_array()?;
     let i = args.iter().position(|a| a.as_str() == Some("--max-context"))?;
     args.get(i + 1)?.as_str()?.parse().ok()
+}
+
+/// How an installed model reads pictures, from its run config: `no` (no picture
+/// reader), `cpu` or `gpu` (the reader it names), else `yes`.
+pub fn model_vision(id: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(install_dir().join(format!("strata-{id}.json"))).ok()?).ok()?;
+    let args: Vec<&str> = v.get("args")?.as_array()?.iter().filter_map(Value::as_str).collect();
+    if !args.iter().any(|a| *a == "--vision" || *a == "--mmproj") {
+        return Some("no".into());
+    }
+    let reader = args.iter().position(|a| *a == "--vision-reader").and_then(|i| args.get(i + 1)).copied();
+    Some(match reader {
+        Some(r @ ("cpu" | "gpu")) => r.to_string(),
+        _ => "yes".into(),
+    })
 }
 
 /// The thinking levels Strata takes for a model of `arch`, in Strata's names, and

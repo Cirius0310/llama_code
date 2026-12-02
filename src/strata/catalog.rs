@@ -441,9 +441,54 @@ pub async fn installed(data_dir: &std::path::Path) -> Result<Vec<Installed>> {
 
 /// Strata's plan for installing `model` of `family` into `data_dir`.
 pub async fn plan(family: &str, model: &str, data_dir: &std::path::Path) -> Result<Plan> {
+    plan_with(family, model, &Choices::default(), data_dir).await
+}
+
+/// How a model is set up, where the user chose (`None`: Strata's choice).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Choices {
+    pub context: Option<u64>,
+    /// `yes`, `gpu`, `cpu` or `no`.
+    pub vision: Option<String>,
+    /// `int8`, `q4_0` or `k8v4` (Qwen3.8-Flash-Next).
+    pub kv: Option<String>,
+    /// `mtp`, `dflash2` or `off` (Qwen3.8-Flash-Next).
+    pub drafter: Option<String>,
+}
+
+impl Choices {
+    /// `strata_install`'s arguments for them.
+    pub fn args(&self, family: &str, model: &str) -> Value {
+        let mut a = json!({ "family": family, "model": model });
+        if let Some(c) = self.context {
+            a["context"] = json!(c);
+        }
+        if let Some(v) = &self.vision {
+            a["vision"] = json!(v);
+        }
+        if let Some(k) = &self.kv {
+            a["kv"] = json!(k);
+        }
+        match self.drafter.as_deref() {
+            Some("off") => a["mtp"] = json!("off"),
+            Some(d @ ("mtp" | "dflash2")) => a["drafter"] = json!(d),
+            _ => {}
+        }
+        a
+    }
+}
+
+/// Strata's plan for setting `model` of `family` up with `choices` (an installed one
+/// is set up again: files it has are kept, new ones downloaded).
+pub async fn plan_with(family: &str, model: &str, choices: &Choices, data_dir: &std::path::Path) -> Result<Plan> {
     share_data_dir(data_dir)?;
-    let v = super::mcp::call_once("strata_install", json!({ "family": family, "model": model }), TIMEOUT).await?;
+    let v = super::mcp::call_once("strata_install", choices.args(family, model), TIMEOUT).await?;
     parse_plan(&v)
+}
+
+/// Qwen3.8-Flash-Next's families: their KV format and drafter can be chosen.
+pub fn is_flash_next(family: &str) -> bool {
+    matches!(family, "qwen" | "coder" | "unsloth" | "gyro" | "swift" | "nvfp4")
 }
 
 /// What deleting the installed model `id` would remove.
@@ -513,6 +558,19 @@ mod tests {
             [("ISTA-DASLab", "qwen"), ("ISTA-DASLab · Coder", "coder"), ("Unsloth", "unsloth"), ("Swift 1.5 (UkisAI)", "swift")]
         );
         assert_eq!(g[1].families[0].0, None);
+    }
+
+    #[test]
+    fn set_up_choices_as_strata_takes_them() {
+        let c = Choices { context: Some(65536), vision: Some("cpu".into()), kv: Some("q4_0".into()), drafter: Some("off".into()) };
+        assert_eq!(
+            c.args("qwen", "Q2_0"),
+            json!({"family": "qwen", "model": "Q2_0", "context": 65536, "vision": "cpu", "kv": "q4_0", "mtp": "off"})
+        );
+        let d = Choices { drafter: Some("dflash2".into()), ..Default::default() };
+        assert_eq!(d.args("qwen", "Q2_0"), json!({"family": "qwen", "model": "Q2_0", "drafter": "dflash2"}));
+        assert_eq!(Choices::default().args("inkling-2-mini", "SQ-15"), json!({"family": "inkling-2-mini", "model": "SQ-15"}));
+        assert!(is_flash_next("unsloth") && !is_flash_next("qwen36") && !is_flash_next("inkling-2-mini"));
     }
 
     #[test]

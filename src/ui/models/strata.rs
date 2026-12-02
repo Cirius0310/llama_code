@@ -165,7 +165,7 @@ fn DownloadRow() -> Element {
     };
     let plan = d.plan.clone();
     rsx! {
-        SectionHead { title: "Downloading" }
+        SectionHead { title: if d.again { "Setting up" } else { "Downloading" } }
         div { class: "mp-box rows", id: "strata-download",
             div { class: "row",
                 div { class: "row-main",
