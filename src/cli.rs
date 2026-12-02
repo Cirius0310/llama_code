@@ -151,6 +151,12 @@ pub enum Command {
         #[command(subcommand)]
         action: ComfyCmd,
     },
+    /// Strata, the app's own install of it: Control (Strata's tools) and the engine for
+    /// this computer's graphics card.
+    Strata {
+        #[command(subcommand)]
+        action: StrataCmd,
+    },
     /// OpenRouter as the model source: the API key and the model list.
     Openrouter {
         #[command(subcommand)]
@@ -189,6 +195,23 @@ pub enum ComfyCmd {
     Update,
     /// Show the installed and latest ComfyUI commits and the model files.
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StrataCmd {
+    /// Install Strata: its Control (about 95 MB) and the engine for this graphics card.
+    Install,
+    /// Update Strata's Control and engine to what its signed update feed offers.
+    Update,
+    /// Show what an update would change (reads Strata's signed feed, downloads nothing).
+    Check,
+    /// Show what is installed and where.
+    Status,
+    /// Remove Strata's programs (Control and engines); models and their settings stay.
+    Uninstall,
+    /// Show the folder Strata's model files go to, or set it (while the app isn't running:
+    /// the app would write its own setting back).
+    Folder { path: Option<PathBuf> },
 }
 
 #[derive(Subcommand, Debug)]
@@ -378,6 +401,7 @@ pub async fn main(cmd: Command) -> Result<()> {
             Ok(())
         }
         Command::Comfy { action } => comfy_command(action).await,
+        Command::Strata { action } => strata_command(action).await,
         Command::Openrouter { action } => openrouter_command(action).await,
         Command::Image {
             prompt,
@@ -990,6 +1014,72 @@ async fn openrouter_command(action: OpenRouterCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn strata_command(action: StrataCmd) -> Result<()> {
+    use crate::strata::{self, control::Event, install};
+    match action {
+        StrataCmd::Status => {
+            let s = strata::status().await;
+            println!("folder:   {}", strata::root().display());
+            println!("models:   {}", Config::load().strata.data_dir().display());
+            println!("strata:   {}", s.summary());
+            if let Some(p) = &s.engine_problem {
+                println!("engine:   {p}");
+            }
+            Ok(())
+        }
+        StrataCmd::Check => {
+            println!("{}", install::check().await?.summary());
+            Ok(())
+        }
+        StrataCmd::Folder { path } => {
+            let mut cfg = Config::load();
+            if let Some(path) = path {
+                let path = std::path::absolute(&path)?;
+                std::fs::create_dir_all(&path)?;
+                cfg.strata.data_dir = Some(path);
+                cfg.save()?;
+            }
+            let dir = cfg.strata.data_dir();
+            let free = download::disk_free(&dir).map(|b| format!(" ({} free)", download::human_size(b))).unwrap_or_default();
+            println!("{}{free}", dir.display());
+            Ok(())
+        }
+        StrataCmd::Uninstall => {
+            install::uninstall().await?;
+            println!("Strata's programs are removed; models and their settings stay.");
+            Ok(())
+        }
+        StrataCmd::Install | StrataCmd::Update => {
+            let cancel = CancellationToken::new();
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    c.cancel();
+                }
+            });
+            let mut shown = (String::new(), u64::MAX);
+            let on = move |e: Event| match e {
+                Event::Phase(m) => println!("{m}"),
+                Event::Log(l) => eprintln!("  {l}"),
+                Event::Progress { label, done, total } => {
+                    let pct = done * 100 / total.max(1);
+                    if (label.as_str(), pct / 10) != (shown.0.as_str(), shown.1) {
+                        shown = (label.clone(), pct / 10);
+                        println!("  {label}: {pct}% ({} of {})", download::human_size(done), download::human_size(total));
+                    }
+                }
+            };
+            if matches!(action, StrataCmd::Install) {
+                install::install(on, &cancel).await?;
+            } else {
+                install::update(on, &cancel).await?;
+            }
+            println!("{}", strata::status().await.summary());
+            Ok(())
+        }
+    }
 }
 
 async fn comfy_command(action: ComfyCmd) -> Result<()> {

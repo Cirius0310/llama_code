@@ -354,6 +354,42 @@ impl ComfyState {
     }
 }
 
+/// Settings → Strata: what is installed, and what an install or update is doing.
+#[derive(Clone, Default, PartialEq)]
+pub struct StrataState {
+    /// What is installed (`None` until it was read once after launch).
+    pub status: Option<crate::strata::Status>,
+    /// What an update would change, from the last check.
+    pub check: Option<crate::strata::UpdateCheck>,
+    pub checking: bool,
+    /// The step in progress ("Downloading engine 0.1.69 … (593 MB)").
+    pub working: Option<String>,
+    /// The download in progress: (label, bytes done, total).
+    pub progress: Option<(String, u64, u64)>,
+    pub log: Vec<String>,
+    pub error: Option<String>,
+    /// What happened last that isn't an error ("Strata's update was stopped.").
+    pub note: Option<String>,
+    pub show_log: bool,
+}
+
+impl StrataState {
+    /// A copy with an empty log.
+    pub fn clone_without_log(&self) -> StrataState {
+        StrataState {
+            log: Vec::new(),
+            status: self.status.clone(),
+            check: self.check.clone(),
+            checking: self.checking,
+            working: self.working.clone(),
+            progress: self.progress.clone(),
+            error: self.error.clone(),
+            note: self.note.clone(),
+            show_log: self.show_log,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct DownloadState {
     pub key: String,
@@ -451,6 +487,7 @@ pub struct AppState {
     pub server: Signal<ServerStatus>,
     pub build: Signal<BuildState>,
     pub comfy: Signal<ComfyState>,
+    pub strata: Signal<StrataState>,
     pub tune: Signal<TuneState>,
     pub view: Signal<View>,
     pub downloads: Signal<Vec<DownloadState>>,

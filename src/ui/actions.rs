@@ -1381,6 +1381,193 @@ pub fn comfy_auto_update(app: AppState) {
     });
 }
 
+/// Read what is installed of Strata again (Settings → Strata), in the background.
+pub fn strata_refresh(app: AppState) {
+    let mut st = app.strata;
+    spawn_forever(async move {
+        let s = tokio::spawn(crate::strata::status()).await.unwrap_or_default();
+        st.write().status = Some(s);
+    });
+}
+
+/// Ask Strata's signed feed what an update would change (Settings → Strata).
+pub fn strata_check(app: AppState) {
+    let mut st = app.strata;
+    if st.read().checking {
+        return;
+    }
+    {
+        let mut w = st.write();
+        w.checking = true;
+        w.error = None;
+    }
+    spawn_forever(async move {
+        let res = tokio::spawn(crate::strata::install::check()).await;
+        let mut w = st.write();
+        w.checking = false;
+        match res {
+            Ok(Ok(c)) => w.check = Some(c),
+            Ok(Err(e)) => w.error = Some(format!("Update check failed: {e:#}")),
+            Err(e) => w.error = Some(format!("Update check failed: {e}")),
+        }
+    });
+}
+
+/// Stops the Strata install or update in progress.
+static STRATA_CANCEL: std::sync::Mutex<Option<CancellationToken>> = std::sync::Mutex::new(None);
+
+/// Install Strata (or with `update`, update it), showing the steps, the download
+/// and the log in Settings → Strata.
+pub fn strata_setup(app: AppState, update: bool) {
+    use crate::strata::control::Event;
+    let mut st = app.strata;
+    if st.read().working.is_some() {
+        return;
+    }
+    let cancel = CancellationToken::new();
+    *STRATA_CANCEL.lock().unwrap() = Some(cancel.clone());
+    {
+        let mut w = st.write();
+        w.working = Some(if update { "Updating Strata" } else { "Installing Strata" }.into());
+        w.error = None;
+        w.note = None;
+        w.log.clear();
+        w.progress = None;
+    }
+    spawn_forever(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            let on = move |e| {
+                let _ = tx.send(e);
+            };
+            if update {
+                crate::strata::install::update(on, &stop).await
+            } else {
+                crate::strata::install::install(on, &stop).await
+            }
+        });
+        while let Some(e) = rx.recv().await {
+            let mut w = st.write();
+            match e {
+                Event::Phase(m) => {
+                    w.log.push(m.clone());
+                    w.working = Some(m);
+                    w.progress = None;
+                }
+                Event::Progress { label, done, total } => w.progress = Some((label, done, total)),
+                Event::Log(line) => w.log.push(line),
+            }
+            let n = w.log.len();
+            if n > 2000 {
+                w.log.drain(..n - 2000);
+            }
+        }
+        let result = task.await;
+        *STRATA_CANCEL.lock().unwrap() = None;
+        let status = tokio::spawn(crate::strata::status()).await.unwrap_or_default();
+        let mut w = st.write();
+        w.working = None;
+        w.progress = None;
+        w.status = Some(status);
+        let what = if update { "Strata's update" } else { "Strata's install" };
+        match result {
+            Ok(Ok(())) => w.check = None,
+            Ok(Err(_)) if cancel.is_cancelled() => w.note = Some(format!("{what} was stopped.")),
+            Ok(Err(e)) => {
+                w.error = Some(format!("{what} failed: {e:#}"));
+                w.show_log = true;
+            }
+            Err(e) => w.error = Some(format!("{what} failed: {e}")),
+        }
+    });
+}
+
+/// Stop the Strata install or update in progress.
+pub fn strata_cancel() {
+    if let Some(c) = STRATA_CANCEL.lock().unwrap().as_ref() {
+        c.cancel();
+    }
+}
+
+/// Remove Strata's programs (models and their settings stay).
+pub fn strata_uninstall(app: AppState) {
+    let mut st = app.strata;
+    if st.read().working.is_some() {
+        return;
+    }
+    {
+        let mut w = st.write();
+        w.working = Some("Removing Strata".into());
+        w.error = None;
+        w.note = None;
+    }
+    spawn_forever(async move {
+        let res = crate::strata::install::uninstall().await;
+        let status = tokio::spawn(crate::strata::status()).await.unwrap_or_default();
+        let mut w = st.write();
+        w.working = None;
+        w.check = None;
+        w.status = Some(status);
+        if let Err(e) = res {
+            w.error = Some(format!("Couldn't remove Strata: {e:#}"));
+        }
+    });
+}
+
+/// Ask the OS for the folder Strata's models go to.
+pub fn strata_pick_folder(app: AppState) {
+    spawn_forever(async move {
+        let mut start = app.config.peek().strata.data_dir();
+        while !start.is_dir() {
+            match start.parent() {
+                Some(p) => start = p.to_path_buf(),
+                None => break,
+            }
+        }
+        let picked = rfd::AsyncFileDialog::new()
+            .set_title("Choose the folder for Strata's models")
+            .set_directory(&start)
+            .pick_folder()
+            .await;
+        if let Some(folder) = picked {
+            strata_set_folder(app, folder.path().to_path_buf());
+        }
+    });
+}
+
+/// Put Strata's models in `path` from now on.
+pub fn strata_set_folder(app: AppState, path: PathBuf) {
+    let mut config = app.config;
+    let default = crate::strata::default_data_dir();
+    config.write().strata.data_dir = (path != default).then_some(path);
+    app.save_config();
+}
+
+/// With "Update Strata automatically": at launch and once a day, install a newer
+/// Strata engine or Control when its signed feed offers one.
+pub fn strata_auto_update(app: AppState) {
+    spawn_forever(async move {
+        strata_refresh(app);
+        loop {
+            let on = app.config.peek().strata.auto_update;
+            if on
+                && crate::strata::control().is_some()
+                && app.strata.peek().working.is_none()
+                && let Ok(Ok(c)) = tokio::spawn(crate::strata::install::check()).await
+            {
+                let wanted = c.wanted();
+                let mut st = app.strata;
+                st.write().check = Some(c);
+                if wanted {
+                    strata_setup(app, true);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+        }
+    });
+}
+
 pub fn start_download(app: AppState, variant: Variant) {
     let key = format!("{}/{}", variant.repo, variant.label);
     let mut downloads = app.downloads;

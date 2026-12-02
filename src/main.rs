@@ -11,6 +11,7 @@ mod pty;
 mod scratch;
 mod session;
 mod single;
+mod strata;
 mod tools;
 mod ui;
 

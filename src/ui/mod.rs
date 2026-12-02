@@ -152,6 +152,7 @@ fn App() -> Element {
                 installed: crate::comfy::installed_sha(),
                 ..Default::default()
             }),
+            strata: Signal::new(Default::default()),
             tune: Signal::new(Default::default()),
             view: Signal::new(View::Chat),
             downloads: Signal::new(Vec::new()),
@@ -192,6 +193,7 @@ fn App() -> Element {
             actions::check_updates(app);
         }
         actions::comfy_auto_update(app);
+        actions::strata_auto_update(app);
         // Dev aid: send a prompt on startup (used for smoke-testing the GUI).
         if let Ok(prompt) = std::env::var("LLAMA_CODE_AUTOPROMPT") {
             actions::send_message(

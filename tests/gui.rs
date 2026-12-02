@@ -462,6 +462,11 @@ impl Harness {
         ]
     }
 
+    /// The test's Strata folder (`LLAMA_CODE_STRATA_DIR`), empty unless a test installs there.
+    fn strata_dir(&self) -> PathBuf {
+        self.sessions.parent().unwrap().join("strata")
+    }
+
     /// Run the app's CLI with this test's config, browser folders and display.
     fn cli(&self, args: &[&str]) -> String {
         self.cli_with(args, &[])
@@ -471,6 +476,7 @@ impl Harness {
         let out = Command::new(env!("CARGO_BIN_EXE_llama_code"))
             .args(args)
             .envs(self.web_env())
+            .env("LLAMA_CODE_STRATA_DIR", self.strata_dir())
             .envs(env.iter().copied())
             .env_remove("WAYLAND_DISPLAY")
             .env("DISPLAY", &self.display)
@@ -492,6 +498,8 @@ impl Harness {
             .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
             // WebFetch's browsers: never the user's Chrome folders or its extension's socket.
             .envs(self.web_env())
+            // Strata: a folder of the test's own, never the user's install.
+            .env("LLAMA_CODE_STRATA_DIR", self.strata_dir())
             // A free port, written to a file (no race over a port picked here).
             .env("LLAMA_CODE_AUTOMATION_PORT", "0")
             .env("LLAMA_CODE_AUTOMATION_PORT_FILE", self.port_file())
@@ -8251,4 +8259,275 @@ fn folder_menu_and_new_session_from_sidebar() {
     );
     assert_eq!(git(&["branch", "--show-current"]), "feature");
     h.screenshot("refused");
+}
+
+// ---------------------------------------------------------------- Strata
+
+/// A stand-in for Strata's Control `strata` launcher: answers the commands the app
+/// runs, keeps "the engine" in a file, and logs each call with what it was given.
+/// An engine download waits at 50% until `$FAKE_STRATA_GO` exists; the version a
+/// check offers is in `$FAKE_STRATA_OFFER`.
+const FAKE_STRATA: &str = r#"#!/bin/sh
+comp="$STRATA_COMPONENTS_DIR"
+echo "$* | no_acquire=${STRATA_NO_ACQUIRE:-} config=$XDG_CONFIG_HOME state=$XDG_STATE_HOME install=$STRATA_INSTALL_DIR settings=$STRATA_SETTINGS_FILE docs=$STRATA_DOCUMENTS_DIR" >> "$FAKE_STRATA_LOG"
+have=$(cat "$comp/engine/current" 2>/dev/null)
+want=$(cat "$FAKE_STRATA_OFFER" 2>/dev/null || echo 0.1.69)
+case "$*" in
+  "--version") echo "strata 0.2.99 (build 0.1.99; python fake)" ;;
+  "update --check --no-engine --output json") echo '{"schema_version": 1, "ok": true}' ;;
+  "update --check --output json")
+    if [ -z "$have" ]; then st=install; inst=null; elif [ "$have" = "$want" ]; then st=current; inst="{\"version\": \"$have\"}"; else st=available; inst="{\"version\": \"$have\"}"; fi
+    printf '{"schema_version": 1, "ok": true, "engine": {"installed": %s, "offered": {"version": "%s", "variant": "cuda13"}, "status": "%s", "download_bytes": 5000000}, "control": {"installed": "0.1.99", "offered": "0.1.99", "status": "current", "download_bytes": 1000}}\n' "$inst" "$want" "$st" ;;
+  "update --output jsonl --yes"*)
+    echo '{"schema_version": 1, "event": "phase", "phase": "feed", "message": "Reading the signed update feed"}'
+    printf '{"schema_version": 1, "event": "phase", "phase": "download", "message": "Downloading engine %s linux-x86_64-cuda-cuda13 (4.8 MB)", "component": "engine"}\n' "$want"
+    printf '{"schema_version": 1, "event": "progress", "phase": "download", "component": "engine", "label": "engine %s linux-x86_64-cuda-cuda13", "done": 2500000, "total": 5000000}\n' "$want"
+    echo "a line on stderr" >&2
+    while [ ! -e "$FAKE_STRATA_GO" ]; do sleep 0.1; done
+    printf '{"schema_version": 1, "event": "progress", "phase": "download", "component": "engine", "label": "engine %s linux-x86_64-cuda-cuda13", "done": 5000000, "total": 5000000}\n' "$want"
+    mkdir -p "$comp/engine" && echo "$want" > "$comp/engine/current"
+    printf '{"schema_version": 1, "event": "phase", "phase": "done", "message": "Engine %s is installed and will be used on the next start", "component": "engine"}\n' "$want"
+    echo '{"schema_version": 1, "ok": true, "results": [{"component": "engine", "status": "updated", "changed": true}], "exit_code": 0}' ;;
+  "components engine --output json")
+    if [ -n "$have" ]; then
+      printf '{"schema_version": 1, "ok": true, "usable": true, "problems": [], "engine": {"version": "%s", "backend": "cuda", "variant": "cuda13"}}\n' "$have"
+    else
+      echo '{"schema_version": 1, "ok": true, "usable": false, "engine": null, "problems": [], "notice": "No engine for this PC was found."}'
+    fi ;;
+  *) echo "fake strata: unknown command: $*" >&2; exit 2 ;;
+esac
+"#;
+
+/// Serve files (path → bytes) that the test can change while the app runs.
+fn serve_files(files: std::sync::Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_string();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = files.lock().unwrap().get(&path).cloned();
+            let (status, body) = match body {
+                Some(b) => ("200 OK", b),
+                None => ("404 Not Found", Vec::new()),
+            };
+            let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    port
+}
+
+/// Settings → Strata: installing from Strata's release (a stand-in with a fake
+/// Control bundle): a download that doesn't match the release's checksum is
+/// refused; the install shows its steps and download, verifies the feed with the
+/// new bundle, and runs Control in the app's own folders; updates come from the
+/// update check, by hand and by themselves at launch; an update can be stopped;
+/// "Remove" takes the programs away.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn strata_install_update_and_remove() {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // The Control bundle: bin/strata in a .tar.gz, as Strata's release has it.
+    let bundle = dir.path().join("bundle");
+    std::fs::create_dir_all(bundle.join("bin")).unwrap();
+    std::fs::write(bundle.join("bin/strata"), FAKE_STRATA).unwrap();
+    std::fs::set_permissions(bundle.join("bin/strata"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(bundle.join("VERSION"), "0.1.99\n").unwrap();
+    let archive = dir.path().join("control.tar.gz");
+    let ok = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&bundle).arg(".").status().unwrap();
+    assert!(ok.success());
+    let bytes = std::fs::read(&archive).unwrap();
+    let sha: String = sha2::Sha256::digest(&bytes).iter().map(|x| format!("{x:02x}")).collect();
+    let file = "strata-control-0.1.99-linux-x86_64.tar.gz";
+    let manifest = |sha: &str| format!("macos-arm64 0.1.99 other.tar.gz {} 1\nlinux-x86_64 0.1.99 {file} {sha} {}\n", "a".repeat(64), bytes.len()).into_bytes();
+    let files = std::sync::Arc::new(Mutex::new(std::collections::HashMap::from([
+        // First a manifest whose checksum the download won't match.
+        ("/install-manifest.txt".to_string(), manifest(&"0".repeat(64))),
+        (format!("/{file}"), bytes.clone()),
+    ])));
+    let port = serve_files(files.clone());
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let offer = dir.path().join("offer");
+    let go = dir.path().join("go");
+    let log = dir.path().join("fake-strata.log");
+    std::fs::write(&offer, "0.1.69").unwrap();
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_STRATA_RELEASE_URL", leak(format!("http://127.0.0.1:{port}"))),
+        ("FAKE_STRATA_OFFER", leak(offer.display().to_string())),
+        ("FAKE_STRATA_GO", leak(go.display().to_string())),
+        ("FAKE_STRATA_LOG", leak(log.display().to_string())),
+    ]));
+    let Some(mut h) = Harness::start("strata", Opts { env, ..Default::default() }) else {
+        return;
+    };
+    let strata = h.strata_dir();
+    let open_section = |h: &Harness| {
+        h.click_text(".side-item", "Settings");
+        h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+        h.click_text(".settings-nav-item", "Strata");
+        h.wait_js("strata section", "!!document.getElementById('strata-auto-update')", 5);
+    };
+    let content = |text: &str| format!("document.querySelector('.settings-content').textContent.includes({})", Value::from(text));
+    let summary = |h: &Harness| h.js("return document.querySelector('.settings-content .set-row .set-desc').textContent;").as_str().unwrap_or_default().to_string();
+    open_section(&h);
+    h.wait_js("not installed", "!!document.getElementById('strata-install')", 10);
+    assert_eq!(summary(&h), "Not installed");
+    assert!(!h.js_bool("!!document.getElementById('strata-remove')"), "nothing to remove");
+    let default_folder = strata.join("data").display().to_string();
+    assert!(h.js_bool(&content(&default_folder)), "the default model folder is shown");
+    assert!(h.js_bool(&content(" free.")), "with its free space");
+    assert!(h.js_bool("document.getElementById('strata-auto-update').classList.contains('on')"), "auto-update is on by default");
+    h.screenshot("not-installed");
+
+    // A download that doesn't match the release's checksum installs nothing.
+    std::fs::write(&go, "").unwrap();
+    h.click("#strata-install");
+    h.wait_js("refused", "document.getElementById('strata-error')?.textContent.includes(\"doesn't match Strata's release\")", 20);
+    assert!(!strata.join("components/control/active.json").exists());
+    assert!(h.js_bool("!!document.querySelector('.strata-log')"), "the log opens on a failure");
+    assert_eq!(summary(&h), "Not installed");
+    h.screenshot("bad-checksum");
+
+    // With the right checksum: the steps and the engine's download show while it runs.
+    files.lock().unwrap().insert("/install-manifest.txt".into(), manifest(&sha));
+    std::fs::remove_file(&go).unwrap();
+    h.click("#strata-install");
+    h.wait_js(
+        "engine download shown",
+        "document.getElementById('strata-progress')?.textContent === 'engine 0.1.69 linux-x86_64-cuda-cuda13: 50% (2.4 MB of 4.8 MB)'",
+        30,
+    );
+    assert!(h.js_bool("document.querySelector('#strata-working .shimmer').textContent.startsWith('Downloading engine 0.1.69')"));
+    assert!(!h.js_bool("!!document.getElementById('strata-error')"), "the earlier error is gone");
+    h.screenshot("installing");
+    std::fs::write(&go, "").unwrap();
+    h.wait_js("installed", &content("Strata 0.2.99 (Control 0.1.99) · engine 0.1.69 (CUDA 13)"), 20);
+    assert!(!h.js_bool("!!document.getElementById('strata-working')"));
+    assert!(h.js_bool("!!document.getElementById('strata-check') && !document.getElementById('strata-install')"));
+    let active: Value = serde_json::from_str(&std::fs::read_to_string(strata.join("components/control/active.json")).unwrap()).unwrap();
+    assert_eq!(active["folder"], "0.1.99");
+    assert_eq!(active["sha256"].as_str(), Some(sha.as_str()));
+    assert!(strata.join("components/control/0.1.99/bin/strata").is_file());
+    assert!(!strata.join("downloads").join(format!("{file}.part")).exists(), "the archive is removed");
+    // Control ran in the app's folders: the feed check and the engine install may
+    // download, the status reads may not.
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let call = |cmd: &str| calls.lines().find(|l| l.starts_with(&format!("{cmd} |"))).unwrap_or_else(|| panic!("no `{cmd}` in\n{calls}")).to_string();
+    let s = strata.display().to_string();
+    assert!(call("update --check --no-engine --output json").contains("no_acquire= "), "{calls}");
+    assert!(call("update --output jsonl --yes --no-control").contains("no_acquire= "), "{calls}");
+    let status_call = call("components engine --output json");
+    assert!(status_call.contains("no_acquire=1"), "{status_call}");
+    for part in ["config=", "state=", "install=", "settings=", "docs="] {
+        assert!(status_call.contains(&format!("{part}{s}/")), "{part} outside the app's Strata folder: {status_call}");
+    }
+    h.screenshot("installed");
+
+    // An update, found by "Check for updates" and installed with "Update now".
+    std::fs::write(&offer, "0.1.70").unwrap();
+    h.click("#strata-check");
+    h.wait_js("update offered", "!!document.getElementById('strata-update')", 10);
+    assert!(h.js_bool(&content("Available: Engine 0.1.70 (4.8 MB)")));
+    assert!(summary(&h).ends_with(" · update available"), "{}", summary(&h));
+    h.screenshot("update-available");
+    h.click("#strata-update");
+    h.wait_js("updated", &content("engine 0.1.70 (CUDA 13)"), 20);
+    h.wait_js("update row gone", "!document.getElementById('strata-update')", 5);
+
+    // With "Update Strata automatically", a newer engine installs by itself at launch.
+    std::fs::write(&offer, "0.1.71").unwrap();
+    h.stop_app();
+    h.launch_app();
+    open_section(&h);
+    h.wait_js("updated at launch", &content("engine 0.1.71 (CUDA 13)"), 30);
+
+    // An update can be stopped; what was installed stays.
+    std::fs::write(&offer, "0.1.72").unwrap();
+    std::fs::remove_file(&go).unwrap();
+    h.click("#strata-check");
+    h.wait_js("update offered", "!!document.getElementById('strata-update')", 10);
+    h.click("#strata-update");
+    h.wait_js("downloading", "document.getElementById('strata-progress')?.textContent.startsWith('engine 0.1.72')", 20);
+    h.click("#strata-cancel");
+    h.wait_js("stopped", "document.getElementById('strata-note')?.textContent === \"Strata's update was stopped.\"", 15);
+    assert!(!h.js_bool("!!document.getElementById('strata-error')"), "stopping isn't an error");
+    assert!(h.js_bool(&content("engine 0.1.71 (CUDA 13)")), "still the engine from before");
+    let t = Instant::now();
+    loop {
+        let left = Command::new("pgrep").args(["-f", &s]).output().unwrap();
+        if left.stdout.is_empty() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "Control's processes are left: {}", String::from_utf8_lossy(&left.stdout));
+        sleep(Duration::from_millis(100));
+    }
+    h.screenshot("stopped");
+
+    // "Update Strata automatically" off is saved.
+    h.click("#strata-auto-update");
+    h.wait_js("off", "!document.getElementById('strata-auto-update').classList.contains('on')", 5);
+    assert_eq!(h.config()["strata"]["auto_update"].as_bool(), Some(false));
+
+    // Remove: asks first, then takes the programs away.
+    h.click("#strata-remove");
+    h.wait_js("asks", "!!document.getElementById('strata-remove-confirm')", 5);
+    assert!(h.js_bool("!document.getElementById('strata-remove-confirm').disabled"));
+    h.move_to((5, 5));
+    h.screenshot("remove");
+    h.click("#strata-remove-confirm");
+    h.wait_js("removed", "!!document.getElementById('strata-install')", 15);
+    assert_eq!(summary(&h), "Not installed");
+    assert!(!strata.join("components").exists());
+}
+
+/// Settings → Strata with Strata's real release: Control and the engine for this
+/// computer's graphics card install into the test's folder (about 700 MB of
+/// downloads), and Control runs from there. Only with `LLAMA_CODE_TEST_STRATA=1`.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn strata_install_real() {
+    if std::env::var("LLAMA_CODE_TEST_STRATA").ok().as_deref() != Some("1") {
+        eprintln!("skipping strata_install_real: set LLAMA_CODE_TEST_STRATA=1 (downloads about 700 MB)");
+        return;
+    }
+    let Some(h) = Harness::start("strata-real", Opts::default()) else {
+        return;
+    };
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Strata");
+    h.wait_js("not installed", "!!document.getElementById('strata-install')", 10);
+    h.click("#strata-install");
+    h.wait_js("engine downloading", "document.getElementById('strata-progress')?.textContent.startsWith('engine ')", 120);
+    h.screenshot("installing");
+    h.wait_js(
+        "installed",
+        "!document.getElementById('strata-working') && !!document.getElementById('strata-check')",
+        600,
+    );
+    let summary = h.js("return document.querySelector('.settings-content .set-row .set-desc').textContent;");
+    let summary = summary.as_str().unwrap_or_default();
+    assert!(summary.starts_with("Strata 0.") && summary.contains(" · engine 0."), "{summary}");
+    assert!(!h.js_bool("!!document.getElementById('strata-error')"));
+    let out = h.cli(&["strata", "status"]);
+    assert!(out.contains(summary), "the CLI sees the same install:\n{out}");
+    h.click("#strata-check");
+    h.wait_js("checked", "document.querySelector('.settings-content .set-row .set-desc').textContent.endsWith(' · up to date')", 60);
+    h.screenshot("installed");
+    // Nothing of it outside the test's folder.
+    let home = PathBuf::from(std::env::var("HOME").unwrap());
+    for d in [".config/strata", ".local/share/strata", ".local/state/strata"] {
+        assert!(!home.join(d).exists(), "{d} was created");
+    }
 }

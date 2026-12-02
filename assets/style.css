@@ -790,6 +790,8 @@ select.input { appearance: none; -webkit-appearance: none; }
 .set-heading:not(:first-child) { margin-top: 30px; }
 .set-note { color: var(--muted); font-size: 13.5px; margin: 0 0 6px; }
 .set-note.err { color: var(--red); margin-top: 8px; }
+.strata-working { margin: 2px 0 10px; }
+.strata-working-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 14px; min-height: 28px; }
 .set-subheading { font-size: 14px; font-weight: 500; color: var(--text-2); margin: 18px 0 0; overflow-wrap: anywhere; }
 .ext-status { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; color: var(--text-2); }
 .set-steps { margin: 10px 0 4px; padding: 12px 16px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--raised); font-size: 13.5px; color: var(--text-2); line-height: 1.5; }
@@ -810,6 +812,9 @@ select.input { appearance: none; -webkit-appearance: none; }
 .settings-content .btn:hover:not(:disabled) { background: #4f4f4f; }
 .theme-light .settings-content .btn:hover:not(:disabled) { background: var(--hover); }
 .settings-content .btn.primary { background: var(--btn-primary); color: var(--btn-primary-text); font-weight: 400; }
+.settings-content .btn.danger-fill { background: var(--btn-primary); color: var(--btn-primary-text); font-weight: 400; }
+.settings-content .btn.danger-fill:hover:not(:disabled) { background: var(--btn-primary-hover); }
+.set-control > .btn + .btn { margin-left: 8px; }
 .settings-content .segmented { background: var(--control); border: none; border-radius: 8px; padding: 0; }
 .settings-content .segmented button { height: 28px; padding: 0 12px; border-radius: 7px; font-size: 15px; color: var(--text); }
 .settings-content .segmented button.on { background: var(--control-on); box-shadow: inset 0 0 0 1px #585858; }

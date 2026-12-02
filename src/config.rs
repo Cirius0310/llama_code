@@ -81,6 +81,8 @@ pub struct Config {
     /// Where the model runs: the app's own llama-server, or OpenRouter.
     pub model_source: ModelSource,
     pub openrouter: OpenRouterSettings,
+    /// Strata, the app's own install of it (`crate::strata`, Settings → Strata).
+    pub strata: StrataSettings,
 }
 
 /// Settings → Model → Model source.
@@ -174,6 +176,33 @@ impl Default for ImageSettings {
             auto_update: true,
             quality: ImageQuality::Best,
         }
+    }
+}
+
+/// Settings → Strata (`crate::strata`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StrataSettings {
+    /// Where Strata's model files go (`None`: [`crate::strata::default_data_dir`]).
+    /// They are large (tens of GB each) and read while the model writes.
+    pub data_dir: Option<PathBuf>,
+    /// Install a newer Strata engine or Control by itself (checked at launch and daily).
+    pub auto_update: bool,
+}
+
+impl Default for StrataSettings {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            auto_update: true,
+        }
+    }
+}
+
+impl StrataSettings {
+    /// The folder model files go to.
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone().unwrap_or_else(crate::strata::default_data_dir)
     }
 }
 
@@ -445,6 +474,7 @@ impl Default for Config {
             images: ImageSettings::default(),
             model_source: ModelSource::Local,
             openrouter: OpenRouterSettings::default(),
+            strata: StrataSettings::default(),
         }
     }
 }

@@ -24,6 +24,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("model", "Model", "box"),
     ("sampling", "Sampling", "list"),
     ("llama", "llama.cpp", "server"),
+    ("strata", "Strata", "layers"),
     ("web", "Web", "globe"),
     ("images", "Images", "image"),
     ("permissions", "Permissions", "shield"),
@@ -76,6 +77,7 @@ pub fn SettingsDialog() -> Element {
                         if searching || section == "model" { ModelSection { q: q.clone() } }
                         if searching || section == "sampling" { SamplingSection { q: q.clone() } }
                         if local && (searching || section == "llama") { LlamaSection { q: q.clone() } }
+                        if searching || section == "strata" { StrataSection { q: q.clone() } }
                         if searching || section == "web" { WebSection { q: q.clone() } }
                         if searching || section == "images" { ImagesSection { q: q.clone() } }
                         if searching || section == "permissions" { PermissionsSection { q: q.clone() } }
@@ -894,6 +896,134 @@ fn ImagesSection(q: String) -> Element {
         }
         if !comfy_logs.read().is_empty() && q.is_empty() {
             div { class: "log", pre { "{comfy_logs.read().join(\"\\n\")}" } }
+        }
+    }
+}
+
+/// The free space where `dir` is (or would be: its nearest existing folder).
+fn free_space_at(dir: &std::path::Path) -> Option<u64> {
+    let mut d = dir.to_path_buf();
+    while !d.is_dir() {
+        d = d.parent()?.to_path_buf();
+    }
+    crate::models::download::disk_free(&d)
+}
+
+/// Strata, the app's own install of it: install, updates, the model folder.
+#[component]
+fn StrataSection(q: String) -> Element {
+    use crate::models::download::human_size;
+    let app = use_app();
+    let mut config = app.config;
+    let cfg = config.read().strata.clone();
+    let (st, log_tail) = {
+        let r = app.strata.read();
+        let n = r.log.len();
+        let tail = if r.show_log { r.log[n.saturating_sub(300)..].join("\n") } else { String::new() };
+        (r.clone_without_log(), tail)
+    };
+    let mut strata = app.strata;
+    let mut confirm_remove = use_signal(|| false);
+    let installed = st.status.as_ref().is_some_and(|s| s.installed());
+    let working = st.working.is_some();
+    let summary = match &st.status {
+        None => "Reading…".to_string(),
+        Some(s) => {
+            let state = match &st.check {
+                Some(c) if c.wanted() => " · update available",
+                Some(_) if s.installed() => " · up to date",
+                _ => "",
+            };
+            let problem = match (&s.engine, &s.engine_problem) {
+                (None, Some(p)) if s.installed() => format!(". {p}"),
+                _ => String::new(),
+            };
+            format!("{}{state}{problem}", s.summary())
+        }
+    };
+    let folder = cfg.data_dir();
+    let free = free_space_at(&folder).map(|b| format!(" · {} free", human_size(b))).unwrap_or_default();
+    let folder_desc = format!(
+        "{}{free}. Each model takes tens of GB, and parts of it are read from this disk while the model writes, so an SSD with room to spare is best.",
+        folder.display()
+    );
+    let progress = st.progress.clone().filter(|p| p.2 > 0);
+    rsx! {
+        Heading { title: "Strata", q: q.clone() }
+        if q.is_empty() {
+            p { class: "set-note",
+                "Strata runs large mixture-of-experts models, such as Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Inkling-2-Mini and Tencent Hy4-Flash, by sharing them between the graphics card, RAM and SSD. The app installs its own copy: Strata's tools and the engine for your graphics card (up to about 700 MB to download)."
+            }
+        }
+        Row { title: "Version", desc: "{summary}", q: q.clone(),
+            if installed {
+                button { class: "btn", id: "strata-check", disabled: st.checking || working,
+                    onclick: move |_| actions::strata_check(app),
+                    if st.checking { "Checking…" } else { "Check for updates" }
+                }
+            } else if st.status.is_some() {
+                button { class: "btn primary", id: "strata-install", disabled: working,
+                    onclick: move |_| actions::strata_setup(app, false),
+                    "Install"
+                }
+            }
+        }
+        if let Some(c) = st.check.as_ref().filter(|c| c.wanted()) {
+            Row { title: "Update available", desc: "{c.summary()}", q: q.clone(),
+                button { class: "btn primary", id: "strata-update", disabled: working,
+                    onclick: move |_| actions::strata_setup(app, true),
+                    "Update now"
+                }
+            }
+        }
+        if let Some(w) = st.working.clone().filter(|_| q.is_empty()) {
+            div { class: "strata-working", id: "strata-working",
+                div { class: "strata-working-line",
+                    span { class: "shimmer", "{w}" }
+                    if st.status.is_some() && w != "Removing Strata" {
+                        button { class: "btn small", id: "strata-cancel", onclick: move |_| actions::strata_cancel(), "Cancel" }
+                    }
+                }
+                if let Some((label, done, total)) = progress {
+                    div { class: "progress", div { class: "progress-fill", style: "width: {done * 100 / total}%" } }
+                    div { class: "set-desc", id: "strata-progress",
+                        "{label}: {done * 100 / total}% ({human_size(done)} of {human_size(total)})"
+                    }
+                }
+            }
+        }
+        Row { title: "Update Strata automatically",
+            desc: "Checks Strata's signed update feed at launch and once a day, and installs a newer engine or tools in the background.",
+            q: q.clone(),
+            Toggle { on: cfg.auto_update, id: "strata-auto-update",
+                onchange: move |v: bool| { config.write().strata.auto_update = v; app.save_config(); }
+            }
+        }
+        Row { title: "Model folder", desc: "{folder_desc}", q: q.clone(),
+            button { class: "btn", id: "strata-folder", onclick: move |_| actions::strata_pick_folder(app), "Change…" }
+        }
+        Row { title: "Setup log", desc: "Output of the last install or update.", q: q.clone(),
+            button { class: "btn", id: "strata-log-toggle", onclick: move |_| { let v = !strata.read().show_log; strata.write().show_log = v; },
+                if st.show_log { "Hide" } else { "Show" }
+            }
+        }
+        if let Some(e) = &st.error { div { class: "error-text", id: "strata-error", "{e}" } }
+        if let Some(n) = &st.note { p { class: "set-note", id: "strata-note", "{n}" } }
+        if st.show_log && q.is_empty() { div { class: "log strata-log", pre { "{log_tail}" } } }
+        if installed {
+            Row { title: "Remove Strata",
+                desc: "Removes Strata's tools and engines from this computer. Models in the model folder and their settings stay, and a reinstall finds them again.",
+                q: q.clone(),
+                if confirm_remove() {
+                    button { class: "btn", onclick: move |_| confirm_remove.set(false), "Cancel" }
+                    button { class: "btn danger-fill", id: "strata-remove-confirm", disabled: working,
+                        onclick: move |_| { confirm_remove.set(false); actions::strata_uninstall(app); },
+                        "Remove"
+                    }
+                } else {
+                    button { class: "btn", id: "strata-remove", disabled: working, onclick: move |_| confirm_remove.set(true), "Remove…" }
+                }
+            }
         }
     }
 }

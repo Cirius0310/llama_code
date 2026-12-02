@@ -135,6 +135,24 @@ with an NVIDIA GPU.
   "Update ComfyUI automatically" the app updates it at launch and daily (`actions::comfy_auto_update`).
   Never use the user's own ComfyUI. `llama_code comfy install|update|status` and
   `llama_code image <prompt>` (stop llama-server first) for trying it by hand.
+- Strata (`src/strata/`, Settings → Strata, `llama_code strata install|update|check|status|uninstall|folder`):
+  the app's own install of Strata (github.com/niko1221/strata), an engine for large MoE models
+  split across GPU, RAM and SSD; never a Strata installed elsewhere. The app drives Strata's own
+  Control bundle (private Python, `setup.py`, `strata` CLI, `tools/strata_mcp.py`) as Strata's
+  desktop app does. `install.rs`: the release's `install-manifest.txt` names the Control archive
+  (size, SHA-256, checked while downloading, not through `download_file`, which sends the HF
+  token); unpacked under `components/control/<ver>`, then `strata update --check --no-engine`
+  with the new bundle verifies Strata's signed feed before `components/control/active.json`
+  (the pointer `strata update` writes for its own Control updates) names it; the engine for
+  the card comes from `strata update --output jsonl` (signature, test start). `control.rs`
+  runs the CLI (JSON / JSON lines, `control::Event`) in the app's folders under `<data>/strata`
+  (`LLAMA_CODE_STRATA_DIR`): `STRATA_COMPONENTS_DIR`, `STRATA_INSTALL_DIR`,
+  `STRATA_SETTINGS_FILE` and XDG homes under `xdg/`, so nothing lands in `~/.config`,
+  `~/.local` or `~/Documents`; downloads only for install/update/check (`STRATA_NO_ACQUIRE`
+  otherwise); its own process group, stopped on Cancel. Model files go to
+  `StrataSettings::data_dir` (the user's: the 2 TB SSD). "Update Strata automatically"
+  (`actions::strata_auto_update`) at launch and daily. Remove deletes the programs
+  (`components/`), never models. Serving and the Models tab come later.
 - `src/models/`: Hugging Face search/downloads, GGUF metadata. A model used for the first time
   (`Config::set_up_selected_model`) copies the server settings of a model already set up with
   the same base model (`download::same_base_model`: same `gguf::ModelShape` and size within 5%,
@@ -282,6 +300,11 @@ reinstall the release build so the KDE menu launcher runs the new version.
   (size given, default 2 MP, two in a row, Stop then continue), only with
   `LLAMA_CODE_TEST_COMFY=1` (after `llama_code comfy install`); run them with
   `--test-threads=1 --nocapture` and look at the PNGs they print.
+- Strata tests: every test's app and CLI get their own `LLAMA_CODE_STRATA_DIR`
+  (`Harness::strata_dir`), never the user's install. `strata_install_update_and_remove` serves a
+  stand-in release (`LLAMA_CODE_STRATA_RELEASE_URL`, `serve_files`) with a fake Control
+  (`FAKE_STRATA`, a shell script that logs each call and its environment); `strata_install_real`
+  installs the real release (about 700 MB) only with `LLAMA_CODE_TEST_STRATA=1`.
 - Auto-tune tests: `fake_tune_server` (Python; context and speeds follow how many layers its
   `-ot` names, slow while `$FAKE_TUNE_SLOW` exists) with the real model's layout;
   `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with
