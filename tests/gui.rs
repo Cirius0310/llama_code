@@ -4739,6 +4739,94 @@ fn relaunch_focuses_window_and_restores_session() {
     }
 }
 
+/// A narrow window: a pane takes the room the sidebar had, so nothing is cut off at
+/// the window's edge. The sidebar's button then shows it over the content, picking
+/// a session puts it away, and it comes back in its column when there is room again.
+/// A pane and the background tasks in the smallest window shrink to fit.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn narrow_window_fits_the_panes() {
+    let Some(mut h) = Harness::start("narrow", Opts::default()) else {
+        return;
+    };
+    for (id, title, at) in [("nw-a", "First narrow chat", "10:00"), ("nw-b", "Second narrow chat", "11:00")] {
+        let session = serde_json::json!({
+            "id": id, "title": title, "project": h.project,
+            "created": format!("2026-11-24T{at}:00+00:00"), "updated": format!("2026-11-24T{at}:00+00:00"),
+            "messages": [{"role": "user", "content": format!("hello {id}")}, {"role": "assistant", "content": "Hi."}]
+        });
+        std::fs::write(h.sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+    }
+    h.stop_app();
+    h.launch_app();
+    h.wait_js("sessions listed", "document.querySelectorAll('.side-session').length == 2", 10);
+    h.click_text(".side-session", "Second narrow chat");
+    h.wait_js("session open", "document.querySelector('.tb-title-text')?.textContent === 'Second narrow chat'", 5);
+    // Everything inside the window: the right edge of the last column.
+    let inside = "(() => { const b = document.querySelector('.body'); const last = b.lastElementChild.getBoundingClientRect(); return last.right <= innerWidth + 1 && b.scrollWidth <= innerWidth + 1; })()";
+    let inline = "!!document.querySelector('.body > .sidebar')";
+
+    // Session details beside the sidebar in a wide window.
+    h.click(".tb-btn[title='Session details']");
+    h.wait_js("details", "!!document.querySelector('.info-pane')", 5);
+    assert!(h.js_bool(inline) && h.js_bool(inside));
+
+    // The smallest window: the sidebar steps aside, the pane stays whole.
+    if h.window("state")["maximized"] == true {
+        h.window("unmaximize");
+        h.wait_window("unmaximized", |s| s["maximized"] == false, 10);
+    }
+    h.xdo(&["windowsize", "--sync", &h.wid(), "860", "640"]);
+    h.wait_js("narrow", "innerWidth <= 870", 5);
+    h.wait_js("sidebar aside", &format!("!{inline}"), 5);
+    assert!(h.js_bool(inside), "{}", h.js("return [document.querySelector('.info-pane').getBoundingClientRect().right, innerWidth];"));
+    assert!(h.js_bool("document.querySelector('.tb-left').classList.contains('collapsed')"));
+    assert!(h.js_bool("document.querySelector('.main').getBoundingClientRect().width >= 440"));
+    // Xvfb shows the new layout a moment after the page has it.
+    sleep(Duration::from_millis(400));
+    h.screenshot("details-narrow");
+
+    // Its button shows it over the content; picking a session puts it away.
+    h.click(".tb-btn[title='Toggle sidebar']");
+    h.wait_js("over the content", "!!document.querySelector('.sidebar-float .sidebar')", 5);
+    assert!(h.js_bool("!!document.querySelector('.info-pane')"), "the pane stays");
+    h.screenshot("sidebar-over");
+    h.click_text(".sidebar-float .side-session", "First narrow chat");
+    h.wait_js("session picked", "document.querySelector('.tb-title-text')?.textContent === 'First narrow chat'", 5);
+    h.wait_js("put away", "!document.querySelector('.sidebar-float')", 5);
+    // Its button again, then a click beside it, puts it away too.
+    h.click(".tb-btn[title='Toggle sidebar']");
+    h.wait_js("over again", "!!document.querySelector('.sidebar-float')", 5);
+    h.click(".sidebar-scrim");
+    h.wait_js("put away by the scrim", "!document.querySelector('.sidebar-float')", 5);
+
+    // Without the pane there is room: back in its column.
+    h.click(".tb-btn[title='Session details']");
+    h.wait_js("sidebar back", inline, 5);
+    assert!(h.js_bool(inside));
+
+    // The terminal and the background tasks in the smallest window: both narrower
+    // than usual, still inside.
+    h.click(".tb-btn[title='Terminal']");
+    h.wait_js("terminal", "!!document.querySelector('.pane .term') || !!document.querySelector('.pane')", 5);
+    h.click(".tb-btn[title=More]");
+    h.wait_js("more menu", "!!document.querySelector('[data-menu=more-menu]')", 5);
+    h.click_text("[data-menu=more-menu] .menu-item", "Background tasks");
+    h.wait_js("tasks", "!!document.querySelector('.tasks-pane')", 5);
+    h.wait_js("tight", "document.querySelector('.body').classList.contains('tight')", 5);
+    assert!(h.js_bool(inside), "{}", h.js("return [document.querySelector('.body').lastElementChild.getBoundingClientRect().right, innerWidth];"));
+    assert!(!h.js_bool(inline));
+    h.screenshot("terminal-tasks-narrow");
+
+    // A wide window again: the sidebar is back beside them.
+    h.xdo(&["windowsize", "--sync", &h.wid(), "1500", "900"]);
+    h.wait_js("wide", "innerWidth >= 1490", 5);
+    h.wait_js("sidebar back beside the panes", inline, 5);
+    assert!(h.js_bool(inside));
+    assert!(!h.js_bool("document.querySelector('.body').classList.contains('tight')"));
+    h.screenshot("wide-again");
+}
+
 #[test]
 #[ignore]
 fn sidebar_session_menu() {

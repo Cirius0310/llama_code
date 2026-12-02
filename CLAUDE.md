@@ -230,7 +230,11 @@ with an NVIDIA GPU.
   Branch) open to the right, to the left when the window has no room
   (`widgets::SUBMENU_SIDE_JS`), and stay 0.35 s after the pointer leaves so a diagonal move
   across other rows reaches them (hidden by visibility, not display: tests wait for
-  `visibility === 'visible'`). Styles: `assets/style.css` (palette in CSS variables at the top).
+  `visibility === 'visible'`). Narrow windows: when the sidebar, the 440px main column and the
+  open panes' least widths don't fit (`state::sidebar_fits`, the window's width reported by the
+  page in `AppState::width`), the sidebar steps aside and its button shows it over the content
+  (`sidebar_overlay`, put away when a session or page is picked); a pane and the background
+  tasks that don't fit even then shrink (`.body.tight`). Styles: `assets/style.css` (palette in CSS variables at the top).
   Icons: `ui/icons.rs` (Lucide paths; `Spinner` is the clay working indicator, a 3×3 dot grid
   whose `kind` picks its motion in `style.css`: work, think, build; `.shimmer` sweeps the status
   text beside it; keep the dots' sizes whole pixels, WebKit cuts off composited layers at

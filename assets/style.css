@@ -38,7 +38,13 @@ input, textarea, select { font: inherit; color: inherit; }
 }
 
 .app { position: relative; display: flex; flex-direction: column; height: 100vh; background: var(--bg); color: var(--text); }
-.body { flex: 1; display: flex; min-height: 0; }
+.body { position: relative; flex: 1; display: flex; min-height: 0; }
+/* No room for the sidebar beside the panes (`state::sidebar_fits`): its button shows it
+   over the content, above the menus' backdrop so its own menus work. */
+.sidebar-scrim { position: absolute; inset: 0; z-index: 34; background: rgba(0, 0, 0, .28); }
+.sidebar-float { position: absolute; left: 0; top: 0; bottom: 0; z-index: 35; display: flex; box-shadow: var(--shadow); }
+/* A pane and the background tasks in a small window: narrower than their usual least. */
+.body.tight > .pane, .body.tight > .tasks-pane { min-width: 0; }
 .main { flex: 1; display: flex; flex-direction: column; min-width: 440px; background: var(--bg); }
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }

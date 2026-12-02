@@ -19,7 +19,8 @@ pub fn TitleBar() -> Element {
     let w_max = window.clone();
     let w_close = window.clone();
     let w_quit = window.clone();
-    let sidebar_open = *app.sidebar_open.read();
+    // The sidebar in its column (else hidden, or with no room beside the panes).
+    let sidebar_open = app.sidebar_inline();
     let view = *app.view.read();
     let pane = app.shown_pane();
     // No session details on the New page (Claude hides the button there too).
@@ -100,7 +101,7 @@ pub fn TitleBar() -> Element {
                     MenuItem { label: "Quit", onclick: move |_| w_quit.close() }
                 }
                 button { class: "tb-btn", title: "Toggle sidebar",
-                    onclick: move |_| { let v = !sidebar_open; app.sidebar_open.set(v); },
+                    onclick: move |_| app.toggle_sidebar(),
                     Icon { name: "sidebar", size: 19 }
                 }
                 button { class: "tb-btn", title: "Back", disabled: !can_back, onclick: move |_| actions::nav_step(app, -1), Icon { name: "back", size: 19 } }

@@ -166,6 +166,8 @@ fn App() -> Element {
                 _ => Some(Pane::Info),
             }),
             sidebar_open: Signal::new(true),
+            sidebar_overlay: Signal::new(false),
+            width: Signal::new(Config::load().window.map_or(1400.0, |w| w.width)),
             queue: Signal::new(Vec::new()),
             diff_focus: Signal::new(None),
             terminal: Signal::new(Default::default()),
@@ -233,6 +235,39 @@ fn App() -> Element {
             }
         });
     });
+    // The window's width, as the page sees it (for what fits beside the panes).
+    use_hook(move || {
+        spawn(async move {
+            let mut ev = document::eval(
+                "const send = () => dioxus.send(window.innerWidth);
+                 send();
+                 window.addEventListener('resize', send);
+                 await new Promise(() => {});",
+            );
+            while let Ok(w) = ev.recv::<f64>().await {
+                let mut width = app.width;
+                if *width.peek() != w {
+                    width.set(w);
+                }
+            }
+        });
+    });
+    // Whether the sidebar has room beside the panes, and whether even the panes
+    // alone don't (memos: the root re-renders only when these change, not with
+    // every change to the session).
+    let fits = use_memo(move || app.sidebar_fits());
+    let tight = use_memo(move || state::panes_tight(*app.width.read(), app.shown_pane(), *app.tasks_open.read()));
+    // The sidebar shown over the content goes away when a session or page is
+    // picked, and when the window has room for it again.
+    use_effect(move || {
+        let _ = (app.session_id)();
+        let _ = app.view.read();
+        let _ = fits();
+        let mut overlay = app.sidebar_overlay;
+        if *overlay.peek() {
+            overlay.set(false);
+        }
+    });
     // Once-a-second tick while the agent runs, for elapsed timers.
     use_future(move || async move {
         loop {
@@ -277,7 +312,10 @@ fn App() -> Element {
 
     let theme = app.config.read().theme.clone();
     let view = *app.view.read();
-    let sidebar_open = *app.sidebar_open.read();
+    let open = *app.sidebar_open.read();
+    let sidebar_inline = open && fits();
+    let sidebar_over = open && !fits() && *app.sidebar_overlay.read();
+    let tight = tight();
     let menu_open = app.menu.read().is_some();
     rsx! {
         style { {CSS} }
@@ -291,8 +329,12 @@ fn App() -> Element {
             },
             titlebar::ResizeHandles {}
             titlebar::TitleBar {}
-            div { class: "body",
-                if sidebar_open { sidebar::Sidebar {} }
+            div { class: if tight { "body tight" } else { "body" },
+                if sidebar_inline { sidebar::Sidebar {} }
+                if sidebar_over {
+                    div { class: "sidebar-scrim", onclick: move |_| app.sidebar_overlay.set(false) }
+                    div { class: "sidebar-float", sidebar::Sidebar {} }
+                }
                 main { class: "main",
                     Banner {}
                     match view {

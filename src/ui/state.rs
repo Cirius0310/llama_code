@@ -563,6 +563,11 @@ pub struct AppState {
     pub models_rev: Signal<u64>,
     pub pane: Signal<Option<Pane>>,
     pub sidebar_open: Signal<bool>,
+    /// The sidebar shown over the content, opened with its button while the window
+    /// has no room for it beside the panes ([`sidebar_fits`]).
+    pub sidebar_overlay: Signal<bool>,
+    /// The window's width in CSS pixels (the page reports it as it changes).
+    pub width: Signal<f64>,
     /// Messages typed while the agent was busy; sent in order afterwards.
     pub queue: Signal<Vec<Draft>>,
     /// File to focus in the Diff pane.
@@ -588,6 +593,37 @@ pub struct AppState {
     pub nav: Signal<(Vec<String>, usize)>,
     /// Full-screen image viewer: images to page through and the one shown.
     pub viewer: Signal<Option<(Vec<super::blocks::ViewImage>, usize)>>,
+}
+
+/// Widths of the window's columns, in CSS pixels (as in `style.css`): the sidebar,
+/// the narrowest main column, and the narrowest of each right-hand pane.
+pub const SIDEBAR_WIDTH: f64 = 288.0;
+pub const MAIN_MIN: f64 = 440.0;
+const INFO_MIN: f64 = 290.0;
+const PANE_MIN: f64 = 360.0;
+const TASKS_MIN: f64 = 330.0;
+
+/// The narrowest the open panes get beside the main column.
+fn panes_min(pane: Option<Pane>, tasks: bool) -> f64 {
+    let pane = match pane {
+        Some(Pane::Info) => INFO_MIN,
+        Some(_) => PANE_MIN,
+        None => 0.0,
+    };
+    pane + if tasks { TASKS_MIN } else { 0.0 }
+}
+
+/// The sidebar fits in a window `width` wide beside the main column and the open
+/// panes. Where it doesn't, it steps aside (its button shows it over the content)
+/// rather than pushing the panes past the window's edge.
+pub fn sidebar_fits(width: f64, pane: Option<Pane>, tasks: bool) -> bool {
+    width >= SIDEBAR_WIDTH + MAIN_MIN + panes_min(pane, tasks)
+}
+
+/// Even without the sidebar the panes don't fit at their narrowest (a pane and the
+/// background tasks in a small window): they shrink further.
+pub fn panes_tight(width: f64, pane: Option<Pane>, tasks: bool) -> bool {
+    width < MAIN_MIN + panes_min(pane, tasks)
 }
 
 impl AppState {
@@ -672,6 +708,29 @@ impl AppState {
         }
     }
 
+    /// Whether the sidebar has room beside the panes shown now.
+    pub fn sidebar_fits(&self) -> bool {
+        sidebar_fits(*self.width.read(), self.shown_pane(), *self.tasks_open.read())
+    }
+
+    /// The sidebar is in its column: open, and with room for it.
+    pub fn sidebar_inline(&self) -> bool {
+        *self.sidebar_open.read() && self.sidebar_fits()
+    }
+
+    /// The sidebar's button: shows or hides it, or with no room for it beside the
+    /// panes, shows it over the content (and hides it again).
+    pub fn toggle_sidebar(&mut self) {
+        if *self.sidebar_open.peek() && !self.sidebar_fits() {
+            let v = !*self.sidebar_overlay.peek();
+            self.sidebar_overlay.set(v);
+        } else {
+            let v = !*self.sidebar_open.peek();
+            self.sidebar_open.set(v);
+            self.sidebar_overlay.set(false);
+        }
+    }
+
     pub fn toggle_pane(&mut self, p: Pane) {
         let cur = self.shown_pane();
         self.pane.set(if cur == Some(p) { None } else { Some(p) });
@@ -688,6 +747,24 @@ pub fn use_core() -> Arc<Core> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Pane, panes_tight, sidebar_fits};
+
+    #[test]
+    fn sidebar_steps_aside_when_panes_need_the_room() {
+        // The smallest window (860): the sidebar fits alone, not beside a pane.
+        assert!(sidebar_fits(860.0, None, false));
+        assert!(!sidebar_fits(860.0, Some(Pane::Info), false));
+        assert!(!panes_tight(860.0, Some(Pane::Info), false));
+        // 1400 (the default size): Session details or the diff beside it, but not
+        // the terminal and the background tasks too.
+        assert!(sidebar_fits(1400.0, Some(Pane::Info), true));
+        assert!(sidebar_fits(1400.0, Some(Pane::Diff), false));
+        assert!(!sidebar_fits(1400.0, Some(Pane::Terminal), true));
+        // A pane and the tasks in the smallest window shrink further.
+        assert!(panes_tight(860.0, Some(Pane::Terminal), true));
+        assert!(!panes_tight(1200.0, Some(Pane::Terminal), true));
+    }
+
     use super::*;
 
     fn core() -> Core {
