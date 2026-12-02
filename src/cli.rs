@@ -212,6 +212,24 @@ pub enum StrataCmd {
     /// Show the folder Strata's model files go to, or set it (while the app isn't running:
     /// the app would write its own setting back).
     Folder { path: Option<PathBuf> },
+    /// List the models Strata offers, with whether each fits this computer, and the
+    /// installed ones.
+    Models,
+    /// Download and set up a model, e.g. `strata download inkling-2-mini SQ-15`. Shows
+    /// Strata's plan and asks first unless --yes.
+    Download {
+        family: String,
+        model: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Delete an installed model's own files (by its id, as `strata models` shows it).
+    /// Shows what goes and asks first unless --yes.
+    Remove {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1044,6 +1062,116 @@ async fn strata_command(action: StrataCmd) -> Result<()> {
             let dir = cfg.strata.data_dir();
             let free = download::disk_free(&dir).map(|b| format!(" ({} free)", download::human_size(b))).unwrap_or_default();
             println!("{}{free}", dir.display());
+            Ok(())
+        }
+        StrataCmd::Models => {
+            let dir = Config::load().strata.data_dir();
+            let cat = strata::catalog::catalog(&dir).await?;
+            println!("This computer: {}", cat.this_pc());
+            if let Some(r) = &cat.recommendation {
+                println!("Recommended:   {} ({})", r.title, r.why);
+            }
+            for g in cat.groups() {
+                println!("\n{}: {}", g.title, g.about);
+                for (provider, f) in &g.families {
+                    if let Some(p) = provider {
+                        println!("  {p} ({}): {}", f.id, f.about);
+                    }
+                    for b in &f.builds {
+                        let fit = match b.fits {
+                            Some(true) => "fits",
+                            Some(false) => "may run slower",
+                            None => "",
+                        };
+                        let mem = b.memory_gb.map(|m| format!("{m:.0} GB memory")).unwrap_or_default();
+                        println!(
+                            "    {:<16} {:>6.1} GB download  {:>14}  {:<14} {}",
+                            format!("{} {}", f.id, b.model),
+                            b.download_gb,
+                            mem,
+                            fit,
+                            if b.installed { "installed" } else { "" }
+                        );
+                    }
+                }
+            }
+            let installed = strata::catalog::installed(&dir).await?;
+            if !installed.is_empty() {
+                println!("\nInstalled in {}:", dir.display());
+                for m in installed {
+                    println!("  {:<28} {}  {}", m.id, download::human_size(m.bytes), cat.title_of(&m.id));
+                }
+            }
+            Ok(())
+        }
+        StrataCmd::Download { family, model, yes } => {
+            let dir = Config::load().strata.data_dir();
+            let plan = strata::catalog::plan(&family, &model, &dir).await?;
+            let left = plan.download_left_gb.unwrap_or(plan.download_gb);
+            println!("{}: {left:.1} GB to download into {}", plan.title, dir.display());
+            println!("  disk: about {:.0} GB needed, {} free", plan.disk_needed_gb,
+                plan.disk_free_gb.map(|f| format!("{f:.0} GB")).unwrap_or_else(|| "? GB".into()));
+            if let Some(l) = &plan.license {
+                println!("  license: {l}");
+            }
+            if plan.fits == Some(false) {
+                println!("  Strata says it may run slower on this computer (part of it read from the SSD).");
+            }
+            if let Some(short) = &plan.disk_short {
+                bail!("{short}");
+            }
+            if !yes {
+                print!("Download it? [y/N] ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    return Ok(());
+                }
+            }
+            let cancel = CancellationToken::new();
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    c.cancel();
+                }
+            });
+            let mut shown = (String::new(), u64::MAX);
+            let config = strata::download::install(&plan, &dir, move |e: Event| match e {
+                Event::Phase(m) => println!("{m}"),
+                Event::Log(l) => println!("  {l}"),
+                Event::Progress { label, done, total } => {
+                    let pct = done * 100 / total.max(1);
+                    if (label.as_str(), pct / 5) != (shown.0.as_str(), shown.1) {
+                        shown = (label.clone(), pct / 5);
+                        println!("  {label}: {pct}% ({} of {})", download::human_size(done), download::human_size(total));
+                    }
+                }
+            }, &cancel).await?;
+            println!("{} is installed{}", plan.title, config.map(|c| format!(" ({})", c.display())).unwrap_or_default());
+            Ok(())
+        }
+        StrataCmd::Remove { id, yes } => {
+            let dir = Config::load().strata.data_dir();
+            let plan = strata::catalog::remove_plan(&id, &dir).await?;
+            println!("Deleting {id} removes {}:", download::human_size(plan.bytes()));
+            for (p, b) in &plan.remove {
+                println!("  {p} ({})", download::human_size(*b));
+            }
+            for k in &plan.keep {
+                println!("  keeps {k} (another model uses it)");
+            }
+            if !yes {
+                print!("Delete it? [y/N] ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    return Ok(());
+                }
+            }
+            strata::catalog::remove(&id, &dir).await?;
+            println!("Deleted {id}.");
             Ok(())
         }
         StrataCmd::Uninstall => {

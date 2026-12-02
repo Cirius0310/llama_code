@@ -153,6 +153,7 @@ fn App() -> Element {
                 ..Default::default()
             }),
             strata: Signal::new(Default::default()),
+            strata_models: Signal::new(Default::default()),
             tune: Signal::new(Default::default()),
             view: Signal::new(View::Chat),
             downloads: Signal::new(Vec::new()),

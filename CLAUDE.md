@@ -150,9 +150,20 @@ with an NVIDIA GPU.
   `STRATA_SETTINGS_FILE` and XDG homes under `xdg/`, so nothing lands in `~/.config`,
   `~/.local` or `~/Documents`; downloads only for install/update/check (`STRATA_NO_ACQUIRE`
   otherwise); its own process group, stopped on Cancel. Model files go to
-  `StrataSettings::data_dir` (the user's: the 2 TB SSD). "Update Strata automatically"
-  (`actions::strata_auto_update`) at launch and daily. Remove deletes the programs
-  (`components/`), never models. Serving and the Models tab come later.
+  `StrataSettings::data_dir` (the user's: the 2 TB SSD), which `catalog::share_data_dir` also
+  writes into Strata's settings file (`data_dir` in `app-settings.json`), where its tools read it.
+  "Update Strata automatically" (`actions::strata_auto_update`) at launch and daily. Remove
+  deletes the programs (`components/`), never models. Models (the Models page's Strata tab,
+  `ui/models/strata.rs`; `llama_code strata models|download|remove`): `mcp.rs` asks Control's
+  own tool server (`tools/strata_mcp.py`, MCP over stdio, started per question, as Strata's
+  desktop app does) for the catalog (`strata_models`: every family and size with Strata's fit,
+  "fits" or "may run slower"), install plans (`strata_install` without `confirm`: disk needed,
+  license, setup's arguments in `setup_command`), the installed models (`strata_status`) and
+  removals (`strata_remove`, plan first); `catalog::Catalog::groups` puts Qwen3.8-Flash-Next's
+  families together (providers in Strata's order: ISTA-DASLab, Coder, Unsloth, Gyro, Swift,
+  NVFP4). `download.rs` runs `setup.py` with the plan's arguments, `--data-dir` and
+  `--output jsonl` (one download at a time, Cancel stops its process group, a new start
+  resumes). Serving comes later.
 - `src/models/`: Hugging Face search/downloads, GGUF metadata. A model used for the first time
   (`Config::set_up_selected_model`) copies the server settings of a model already set up with
   the same base model (`download::same_base_model`: same `gguf::ModelShape` and size within 5%,
@@ -303,8 +314,10 @@ reinstall the release build so the KDE menu launcher runs the new version.
 - Strata tests: every test's app and CLI get their own `LLAMA_CODE_STRATA_DIR`
   (`Harness::strata_dir`), never the user's install. `strata_install_update_and_remove` serves a
   stand-in release (`LLAMA_CODE_STRATA_RELEASE_URL`, `serve_files`) with a fake Control
-  (`FAKE_STRATA`, a shell script that logs each call and its environment); `strata_install_real`
-  installs the real release (about 700 MB) only with `LLAMA_CODE_TEST_STRATA=1`.
+  (`FAKE_STRATA`, a shell script that logs each call and its environment);
+  `strata_models_tab` installs a fake bundle directly (`install_fake_strata`: the launcher, the
+  system Python, `FAKE_STRATA_MCP` and `FAKE_STRATA_SETUP`). `strata_install_real` installs the
+  real release (about 700 MB) and reads its catalog only with `LLAMA_CODE_TEST_STRATA=1`.
 - Auto-tune tests: `fake_tune_server` (Python; context and speeds follow how many layers its
   `-ot` names, slow while `$FAKE_TUNE_SLOW` exists) with the real model's layout;
   `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with

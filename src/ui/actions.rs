@@ -1544,6 +1544,140 @@ pub fn strata_set_folder(app: AppState, path: PathBuf) {
     app.save_config();
 }
 
+/// Read Strata's catalog and installed models (the Models page's Strata tab).
+pub fn strata_load_models(app: AppState) {
+    let mut m = app.strata_models;
+    if m.peek().loading {
+        return;
+    }
+    let dir = app.config.peek().strata.data_dir();
+    m.write().loading = true;
+    spawn_forever(async move {
+        let d = dir.clone();
+        let res = tokio::spawn(async move { crate::strata::catalog::read_all(&d).await }).await;
+        let mut w = m.write();
+        w.loading = false;
+        w.dir = Some(dir);
+        match res {
+            Ok(Ok((catalog, installed))) => {
+                w.catalog = Some(catalog);
+                w.installed = installed;
+                w.error = None;
+            }
+            Ok(Err(e)) => w.error = Some(format!("{e:#}")),
+            Err(e) => w.error = Some(e.to_string()),
+        }
+    });
+}
+
+/// Stops the Strata model download in progress.
+static STRATA_MODEL_CANCEL: std::sync::Mutex<Option<CancellationToken>> = std::sync::Mutex::new(None);
+
+/// Download and set up a Strata model by its plan (one at a time), showing setup's
+/// steps and downloads on the Models page. Started again, it resumes.
+pub fn strata_download(app: AppState, plan: crate::strata::catalog::Plan) {
+    use crate::strata::control::Event;
+    use super::state::ModelDownload;
+    let mut m = app.strata_models;
+    if m.peek().download.as_ref().is_some_and(|d| d.running()) {
+        return;
+    }
+    let cancel = CancellationToken::new();
+    *STRATA_MODEL_CANCEL.lock().unwrap() = Some(cancel.clone());
+    m.write().download = Some(ModelDownload {
+        plan: plan.clone(),
+        step: "Starting Strata's setup".into(),
+        file: None,
+        error: None,
+        stopped: false,
+    });
+    let dir = app.config.peek().strata.data_dir();
+    spawn_forever(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            let on = move |e| {
+                let _ = tx.send(e);
+            };
+            crate::strata::download::install(&plan, &dir, on, &stop).await
+        });
+        while let Some(e) = rx.recv().await {
+            let mut w = m.write();
+            let Some(d) = w.download.as_mut() else { continue };
+            match e {
+                // setup's steps are lower case ("downloading Inkling-2-Mini SQ-15").
+                Event::Phase(s) => d.step = capitalized(&s),
+                Event::Progress { label, done, total } => d.file = Some((label, done, total)),
+                Event::Log(_) => {}
+            }
+        }
+        let result = task.await;
+        *STRATA_MODEL_CANCEL.lock().unwrap() = None;
+        {
+            let mut w = m.write();
+            match result {
+                Ok(Ok(_)) => w.download = None,
+                Ok(Err(_)) if cancel.is_cancelled() => {
+                    if let Some(d) = w.download.as_mut() {
+                        d.stopped = true;
+                    }
+                }
+                Ok(Err(e)) => {
+                    if let Some(d) = w.download.as_mut() {
+                        d.error = Some(format!("{e:#}"));
+                    }
+                }
+                Err(e) => {
+                    if let Some(d) = w.download.as_mut() {
+                        d.error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        strata_load_models(app);
+    });
+}
+
+/// `s` with its first letter in upper case.
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Stop the Strata model download in progress (it resumes when started again).
+pub fn strata_cancel_download() {
+    if let Some(c) = STRATA_MODEL_CANCEL.lock().unwrap().as_ref() {
+        c.cancel();
+    }
+}
+
+/// Delete an installed Strata model (its own files), then list the models again.
+pub fn strata_remove_model(app: AppState, id: String) {
+    let mut m = app.strata_models;
+    if m.peek().removing.is_some() {
+        return;
+    }
+    {
+        let mut w = m.write();
+        w.removing = Some(id.clone());
+        w.remove_error = None;
+    }
+    let dir = app.config.peek().strata.data_dir();
+    spawn_forever(async move {
+        let res = tokio::spawn(async move { crate::strata::catalog::remove(&id, &dir).await }).await;
+        {
+            let mut w = m.write();
+            w.removing = None;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => w.remove_error = Some(format!("Couldn't delete the model: {e:#}")),
+                Err(e) => w.remove_error = Some(format!("Couldn't delete the model: {e}")),
+            }
+        }
+        strata_load_models(app);
+    });
+}
+
 /// With "Update Strata automatically": at launch and once a day, install a newer
 /// Strata engine or Control when its signed feed offers one.
 pub fn strata_auto_update(app: AppState) {

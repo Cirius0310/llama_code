@@ -81,7 +81,7 @@ pub fn command(c: &Control, args: &[&str], acquire: bool) -> Command {
 }
 
 /// Stop `child` and everything in its process group.
-fn stop_group(child: &Child) {
+pub fn stop_group(child: &Child) {
     if let Some(pid) = child.id() {
         // SAFETY: kill(2) on our own child's process group.
         unsafe {

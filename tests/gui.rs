@@ -8298,6 +8298,157 @@ case "$*" in
 esac
 "#;
 
+/// A stand-in for Strata's tool server (`tools/strata_mcp.py`): a small catalog,
+/// install plans, the installed models (run configs in `$STRATA_INSTALL_DIR`) and
+/// removals. Logs each call with the model folder Strata's settings file names.
+const FAKE_STRATA_MCP: &str = r#"
+import json, os, sys
+inst = os.environ["STRATA_INSTALL_DIR"]
+def log(msg):
+    with open(os.environ["FAKE_STRATA_LOG"], "a") as f:
+        f.write(msg + "\n")
+def data_dir():
+    try:
+        return json.load(open(os.environ["STRATA_SETTINGS_FILE"]))["data_dir"]
+    except Exception:
+        return ""
+FAMILIES = [
+    ("qwen", "Qwen3.8-Flash-Next", "the original model",
+     [("Q2_0", "2-bit, the fastest", 66.4, 35.0, "fits"), ("IQ3_S", "3.5-bit i-quant, the best quality", 83.6, 51.3, "fits")]),
+    ("unsloth", "Qwen3.8-Flash-Next (Unsloth)", "Unsloth's 1- to 8-bit files",
+     [("Q8_0", "8-bit, the reference quality", 188.2, 129.3, "may run slower")]),
+    ("gyro", "Qwen3.8-Flash-Next (Gyro)", "the smallest sizes", [("Gyro-S", "the smallest option", 58.5, 27.6, "fits")]),
+    ("inkling-2-mini", "Inkling-2-Mini", "a fast multimodal MoE",
+     [("SQ-15", "flagship quality", 15.5, 14.35, "fits"), ("SQ-10", "compact high-speed build", 11.7, 10.47, "fits")]),
+    ("hy4-flash", "Tencent Hy4-Flash", "a very large 220B-A12B MoE", [("SQ-64", "flagship size", 130.5, 61.84, "fits")]),
+]
+def ident(f, m):
+    return m.lower() if f == "qwen" else (f + "-" + m).lower()
+def installed(i):
+    return os.path.exists(os.path.join(inst, "strata-%s.json" % i))
+def models(_):
+    return {"families": [{"family": f, "title": t, "about": a, "experimental": False, "images": True, "sizes": [
+                {"model": m, "id": ident(f, m), "about": ab, "download_gb": d, "memory_gb": mem, "on_this_pc": fit,
+                 "installed": installed(ident(f, m)), "experimental": False, "images": True} for (m, ab, d, mem, fit) in sizes]}
+                for (f, t, a, sizes) in FAMILIES],
+            "recommendation": {"family": "qwen", "model": "IQ3_S", "title": "Qwen3.8-Flash-Next IQ3_S", "context": 131072, "why": "the 64 GB tier"},
+            "this_pc": {"ram_gb": 62.7, "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 4080 SUPER", "vram_gb": 16.0, "usable": True}]}}
+def plan(args):
+    f, m = args["family"], args["model"]
+    for (fid, t, a, sizes) in FAMILIES:
+        for (mm, ab, d, mem, fit) in sizes:
+            if fid == f and mm == m:
+                ctx = 32768 if f == "inkling-2-mini" else 131072
+                p = {"title": t + " " + m, "family": f, "model": m, "context": ctx, "images": "yes", "download_gb": d,
+                     "download_left_gb": d, "ram": fit, "data_folder": data_dir(), "disk_free_gb": 100.0,
+                     "disk_needed_gb": round(d + 8), "already_installed": installed(ident(f, m)),
+                     "disk_short": ("not enough free disk space for %s: about %d GB needed, 100 GB free" % (m, round(d + 8))) if d + 8 > 100 else None,
+                     "setup_command": "./setup.sh --yes --no-start --family %s --model %s --context %d --vision yes" % (f, m, ctx)}
+                if f == "inkling-2-mini":
+                    p["license"] = "Thinking Machines Inkling-2-Mini: https://huggingface.co/thinkingmachines/Inkling-2-Mini"
+                return {"summary": "Plan", "plan": p}
+    raise ValueError("unknown size %s of %s" % (m, f))
+def status(_):
+    ms = []
+    for n in sorted(os.listdir(inst)) if os.path.isdir(inst) else []:
+        if n.startswith("strata-") and n.endswith(".json"):
+            c = json.load(open(os.path.join(inst, n)))
+            ms.append({"model": n[7:-5], "config": n, "context": c["context"], "images": "on", "ready": True,
+                       "missing_files": [], "disk_bytes": c["bytes"], "last_used": None})
+    return {"installed": {"models": ms, "data_folder": data_dir()}}
+def remove(args):
+    i = args["model"]
+    cfg = os.path.join(inst, "strata-%s.json" % i)
+    if not os.path.exists(cfg):
+        raise ValueError("no installed model " + i)
+    c = json.load(open(cfg))
+    files = [{"path": c["file"], "kind": "file", "bytes": c["bytes"]}, {"path": cfg, "kind": "file", "bytes": 300}]
+    if args.get("confirm"):
+        for f in files:
+            os.remove(f["path"])
+    return {"plan": {"model": i, "remove": files, "keep": [], "bytes": sum(f["bytes"] for f in files)}}
+TOOLS = {"strata_models": models, "strata_install": plan, "strata_status": status, "strata_remove": remove}
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("id") is None:
+        continue
+    if msg["method"] == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake-strata", "version": "0"}}
+    else:
+        name, args = msg["params"]["name"], msg["params"].get("arguments") or {}
+        log("mcp %s %s | data_dir=%s" % (name, json.dumps(args, sort_keys=True), data_dir()))
+        try:
+            sc = TOOLS[name](args)
+            result = {"content": [{"type": "text", "text": json.dumps(sc)}], "isError": False, "structuredContent": sc}
+        except Exception as e:
+            result = {"content": [{"type": "text", "text": str(e)}], "isError": True}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+/// A stand-in for Strata's `setup.py --output jsonl`: steps and a download that
+/// waits at 50% until `$FAKE_STRATA_GO` exists, then the model file and its run config.
+const FAKE_STRATA_SETUP: &str = r#"
+import json, os, sys, time
+a = sys.argv[1:]
+def arg(k):
+    return a[a.index(k) + 1]
+fam, model, data = arg("--family"), arg("--model"), arg("--data-dir")
+with open(os.environ["FAKE_STRATA_LOG"], "a") as f:
+    f.write("setup %s | control_install=%s no_acquire=%s\n" % (" ".join(a), os.environ.get("STRATA_CONTROL_INSTALL", ""), os.environ.get("STRATA_NO_ACQUIRE", "")))
+def ev(**k):
+    print(json.dumps(dict(schema_version=1, **k)), flush=True)
+ev(event="step", n=1, title="checking your PC")
+ev(event="ok", message="RAM: 63 GB")
+ev(event="step", n=5, title="downloading %s %s" % (fam, model))
+name = "%s-%s.strata" % (fam, model)
+ev(event="progress", label=name, done_bytes=500000, total_bytes=1000000)
+while not os.path.exists(os.environ["FAKE_STRATA_GO"]):
+    time.sleep(0.1)
+ev(event="progress", label=name, done_bytes=1000000, total_bytes=1000000)
+os.makedirs(os.path.join(data, "models"), exist_ok=True)
+path = os.path.join(data, "models", name)
+open(path, "wb").write(b"x" * 1000000)
+ident = model.lower() if fam == "qwen" else (fam + "-" + model).lower()
+inst = os.environ["STRATA_INSTALL_DIR"]
+os.makedirs(inst, exist_ok=True)
+cfg = os.path.join(inst, "strata-%s.json" % ident)
+json.dump({"context": 32768 if fam == "inkling-2-mini" else 131072, "bytes": 1000000, "file": path}, open(cfg, "w"))
+ev(event="step", n=7, title="writing the start script")
+ev(event="done", exit_code=0, run_config=cfg)
+"#;
+
+/// A fake Control bundle in `dir/bundle`: the `strata` launcher, its Python (the
+/// system's), the tool server and setup.
+fn fake_strata_bundle(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bundle = dir.join("bundle");
+    for d in ["bin", "python/bin", "tools"] {
+        std::fs::create_dir_all(bundle.join(d)).unwrap();
+    }
+    std::fs::write(bundle.join("bin/strata"), FAKE_STRATA).unwrap();
+    std::fs::set_permissions(bundle.join("bin/strata"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let python = Command::new("sh").args(["-c", "command -v python3"]).output().unwrap();
+    let python = String::from_utf8_lossy(&python.stdout).trim().to_string();
+    assert!(!python.is_empty(), "python3 is needed for the fake Strata");
+    std::os::unix::fs::symlink(std::fs::canonicalize(&python).unwrap(), bundle.join("python/bin/python3")).unwrap();
+    std::fs::write(bundle.join("tools/strata_mcp.py"), FAKE_STRATA_MCP).unwrap();
+    std::fs::write(bundle.join("setup.py"), FAKE_STRATA_SETUP).unwrap();
+    std::fs::write(bundle.join("VERSION"), "0.1.99\n").unwrap();
+    bundle
+}
+
+/// Strata installed in `strata` as the app installs it: the fake bundle as Control
+/// 0.1.99, and an engine.
+fn install_fake_strata(dir: &Path, strata: &Path) {
+    let bundle = fake_strata_bundle(dir);
+    let control = strata.join("components/control");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::rename(&bundle, control.join("0.1.99")).unwrap();
+    std::fs::write(control.join("active.json"), r#"{"version": "0.1.99", "folder": "0.1.99", "sha256": "x"}"#).unwrap();
+    std::fs::create_dir_all(strata.join("components/engine")).unwrap();
+    std::fs::write(strata.join("components/engine/current"), "0.1.69").unwrap();
+}
+
 /// Serve files (path → bytes) that the test can change while the app runs.
 fn serve_files(files: std::sync::Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8336,14 +8487,9 @@ fn serve_files(files: std::sync::Arc<Mutex<std::collections::HashMap<String, Vec
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
 fn strata_install_update_and_remove() {
     use sha2::Digest;
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    // The Control bundle: bin/strata in a .tar.gz, as Strata's release has it.
-    let bundle = dir.path().join("bundle");
-    std::fs::create_dir_all(bundle.join("bin")).unwrap();
-    std::fs::write(bundle.join("bin/strata"), FAKE_STRATA).unwrap();
-    std::fs::set_permissions(bundle.join("bin/strata"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(bundle.join("VERSION"), "0.1.99\n").unwrap();
+    // The Control bundle in a .tar.gz, as Strata's release has it.
+    let bundle = fake_strata_bundle(dir.path());
     let archive = dir.path().join("control.tar.gz");
     let ok = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&bundle).arg(".").status().unwrap();
     assert!(ok.success());
@@ -8489,6 +8635,14 @@ fn strata_install_update_and_remove() {
     h.wait_js("removed", "!!document.getElementById('strata-install')", 15);
     assert_eq!(summary(&h), "Not installed");
     assert!(!strata.join("components").exists());
+
+    // The Models page's Strata tab offers the install too.
+    h.click(".settings-modal .modal-head .tb-btn[title=Close]");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+    h.click_text(".side-item", "Models");
+    h.click_text("#models-tab button", "Strata");
+    h.wait_js("install offered", "!!document.getElementById('strata-tab-install')", 10);
+    assert!(h.js_bool("document.getElementById('strata-missing').textContent.includes(\"Strata isn't installed\")"));
 }
 
 /// Settings → Strata with Strata's real release: Control and the engine for this
@@ -8525,9 +8679,143 @@ fn strata_install_real() {
     h.click("#strata-check");
     h.wait_js("checked", "document.querySelector('.settings-content .set-row .set-desc').textContent.endsWith(' · up to date')", 60);
     h.screenshot("installed");
+    // The Models page's Strata tab reads Strata's real catalog (nothing is downloaded).
+    h.click(".settings-modal .modal-head .tb-btn[title=Close]");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+    h.click_text(".side-item", "Models");
+    h.click_text("#models-tab button", "Strata");
+    h.wait_js("catalog", "document.querySelectorAll('#strata-catalog .sv-group').length >= 5", 60);
+    let groups = h.js("return [...document.querySelectorAll('#strata-catalog .sv-title')].map(e => e.textContent);");
+    let groups: Vec<String> = serde_json::from_value(groups).unwrap();
+    assert_eq!(groups[0], "Qwen3.8-Flash-Next", "{groups:?}");
+    for g in ["Qwen3.6-35B-A3B", "Inkling-2-Mini", "Tencent Hy4-Flash"] {
+        assert!(groups.iter().any(|t| t == g), "{g} in {groups:?}");
+    }
+    assert!(h.js_bool("document.getElementById('strata-pc').textContent.startsWith('This computer: ')"));
+    h.screenshot("catalog");
     // Nothing of it outside the test's folder.
     let home = PathBuf::from(std::env::var("HOME").unwrap());
     for d in [".config/strata", ".local/share/strata", ".local/state/strata"] {
         assert!(!home.join(d).exists(), "{d} was created");
     }
+}
+
+/// The Models page's Strata tab (a fake Strata): Strata's catalog by model, Qwen3.8-
+/// Flash-Next's providers together and the recommended group open, with Strata's fit;
+/// a download asks first with Strata's plan (license, disk), shows setup's steps and
+/// download, can be stopped and resumed, and the model is listed as installed; a size
+/// that doesn't fit on the disk can't be downloaded; an installed model is deleted
+/// after its files are shown.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn strata_models_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let strata = dir.path().join("strata");
+    install_fake_strata(dir.path(), &strata);
+    let models = dir.path().join("strata-models");
+    let go = dir.path().join("go");
+    let log = dir.path().join("fake-strata.log");
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_STRATA_DIR", leak(strata.display().to_string())),
+        ("FAKE_STRATA_GO", leak(go.display().to_string())),
+        ("FAKE_STRATA_LOG", leak(log.display().to_string())),
+    ]));
+    let config = leak(format!("[strata]\ndata_dir = {:?}\nauto_update = false\n", models.display().to_string()));
+    let Some(h) = Harness::start("strata-models", Opts { env, config, ..Default::default() }) else {
+        return;
+    };
+    h.click_text(".side-item", "Models");
+    h.wait_js("models page", "!!document.querySelector('#models-tab')", 10);
+    h.click_text("#models-tab button", "Strata");
+    h.wait_js("catalog", "document.querySelectorAll('#strata-catalog .sv-group').length === 3", 15);
+    let text = |sel: &str| h.js(&format!("return document.querySelector({})?.textContent ?? '';", Value::from(sel))).as_str().unwrap_or_default().to_string();
+    assert!(text("#strata-summary").contains("No Strata models yet"), "{}", text("#strata-summary"));
+    assert_eq!(text("#strata-pc"), "This computer: NVIDIA GeForce RTX 4080 SUPER (16 GB) · 63 GB of RAM. Strata recommends Qwen3.8-Flash-Next IQ3_S.");
+    let groups = h.js("return [...document.querySelectorAll('#strata-catalog .sv-title')].map(e => e.textContent);");
+    assert_eq!(groups, serde_json::json!(["Qwen3.8-Flash-Next", "Inkling-2-Mini", "Tencent Hy4-Flash"]));
+    // The recommended model's group is open: its providers in Strata's order.
+    let providers = h.js("return [...document.querySelectorAll('.sv-provider-name')].map(e => e.textContent);");
+    assert_eq!(providers, serde_json::json!(["ISTA-DASLab", "Unsloth", "Gyro (agentionai)"]));
+    let row = |family: &str, model: &str| format!("#strata-catalog .sv-row[data-family='{family}'][data-model='{model}']");
+    assert!(text(&row("qwen", "IQ3_S")).contains("Recommended"));
+    assert!(text(&row("unsloth", "Q8_0")).contains("May run slower"));
+    assert!(text(&row("qwen", "Q2_0")).contains("66.4 GB") && text(&row("qwen", "Q2_0")).contains("Fits"));
+    assert!(!h.js_bool(&format!("!!document.querySelector(\"{}\")", row("inkling-2-mini", "SQ-15"))), "Inkling's group is closed");
+    h.screenshot("catalog");
+
+    // Inkling-2-Mini: open its group, download SQ-15 after Strata's plan.
+    h.click_text("#strata-catalog .sv-head", "Inkling-2-Mini");
+    h.wait_js("inkling open", &format!("!!document.querySelector(\"{}\")", row("inkling-2-mini", "SQ-15")), 5);
+    h.click(&format!("{} .strata-download", row("inkling-2-mini", "SQ-15")));
+    h.wait_js("plan", "!!document.getElementById('strata-plan')", 10);
+    assert_eq!(text(".confirm-title"), "Download Inkling-2-Mini SQ-15?");
+    let models_s = models.display().to_string();
+    assert_eq!(
+        text("#strata-plan"),
+        format!("15.5 GB to download into {models_s} (100 GB free). Setting it up needs about 24 GB of disk. 32K context · reads images.")
+    );
+    assert_eq!(text("#strata-license"), "License: Thinking Machines Inkling-2-Mini");
+    h.screenshot("plan");
+    h.click("#strata-confirm-download");
+    h.wait_js("downloading", "document.getElementById('strata-download-sub')?.textContent.includes('inkling-2-mini-SQ-15.strata: 488.3 KB of 976.6 KB (50%)')", 15);
+    assert!(text("#strata-download-sub").starts_with("Downloading inkling-2-mini SQ-15 · "), "{}", text("#strata-download-sub"));
+    assert!(text(&row("inkling-2-mini", "SQ-15")).contains("Downloading 50%"));
+    assert!(h.js_bool(&format!("document.querySelector(\"{} .strata-download\").disabled", row("inkling-2-mini", "SQ-10"))), "one download at a time");
+    h.screenshot("downloading");
+    std::fs::write(&go, "").unwrap();
+    h.wait_js("installed", "!!document.querySelector(\"#strata-installed .row[data-id='inkling-2-mini-sq-15']\")", 15);
+    h.wait_js("download row gone", "!document.getElementById('strata-download')", 5);
+    assert!(text("#strata-installed").contains("Inkling-2-Mini SQ-15"));
+    assert!(text("#strata-installed").contains("976.6 KB · 32K context"));
+    assert!(text("#strata-summary").contains("1 model · 976.6 KB"));
+    assert!(text(&row("inkling-2-mini", "SQ-15")).contains("Installed"));
+    // setup ran with Strata's plan, into the model folder, allowed to download; the
+    // model folder went into Strata's settings file for its tools.
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let setup = calls.lines().find(|l| l.starts_with("setup ")).unwrap_or_else(|| panic!("{calls}"));
+    assert_eq!(
+        setup,
+        format!("setup --yes --no-start --family inkling-2-mini --model SQ-15 --context 32768 --vision yes --data-dir {models_s} --output jsonl | control_install=1 no_acquire=")
+    );
+    assert!(calls.lines().filter(|l| l.starts_with("mcp ")).all(|l| l.ends_with(&format!("data_dir={models_s}"))), "{calls}");
+    h.screenshot("installed");
+
+    // A download can be stopped, and resumed.
+    std::fs::remove_file(&go).unwrap();
+    h.click(&format!("{} .strata-download", row("qwen", "Q2_0")));
+    h.wait_js("plan", "!!document.getElementById('strata-plan') && !document.getElementById('strata-confirm-download').disabled", 10);
+    h.click("#strata-confirm-download");
+    h.wait_js("downloading", "document.getElementById('strata-download-sub')?.textContent.includes('50%')", 15);
+    h.click("#strata-download-cancel");
+    h.wait_js("stopped", "document.getElementById('strata-download-sub')?.textContent === 'Stopped. Download it again to go on where it stopped.'", 15);
+    let t = Instant::now();
+    while Command::new("pgrep").args(["-f", "strata/components/control/0.1.99/setup.py"]).output().unwrap().status.success() {
+        assert!(t.elapsed() < Duration::from_secs(5), "setup is still running");
+        sleep(Duration::from_millis(100));
+    }
+    h.screenshot("stopped");
+    std::fs::write(&go, "").unwrap();
+    h.click("#strata-download-resume");
+    h.wait_js("resumed and installed", "!!document.querySelector(\"#strata-installed .row[data-id='q2_0']\")", 15);
+
+    // A size the disk can't hold: Strata's reason, and no Download.
+    h.click(&format!("{} .strata-download", row("unsloth", "Q8_0")));
+    h.wait_js("disk short", "!!document.getElementById('strata-disk-short')", 10);
+    assert!(text("#strata-disk-short").starts_with("not enough free disk space for Q8_0"));
+    assert!(h.js_bool("document.getElementById('strata-confirm-download').disabled"));
+    h.key("Escape");
+    h.wait_js("closed", "!document.getElementById('strata-confirm')", 5);
+
+    // Delete: what goes is shown first.
+    h.click("#strata-installed .row[data-id='inkling-2-mini-sq-15'] .strata-delete");
+    h.wait_js("remove plan", "!!document.querySelector('#strata-confirm .mp-files')", 10);
+    assert_eq!(text(".confirm-title"), "Delete Inkling-2-Mini SQ-15?");
+    let files = h.js("return [...document.querySelectorAll('#strata-confirm .mp-file .ellipsis')].map(e => e.textContent);");
+    assert_eq!(files, serde_json::json!(["inkling-2-mini-SQ-15.strata", "strata-inkling-2-mini-sq-15.json"]));
+    h.screenshot("delete");
+    h.click("#strata-confirm-delete");
+    h.wait_js("deleted", "!document.querySelector(\"#strata-installed .row[data-id='inkling-2-mini-sq-15']\")", 15);
+    assert!(!models.join("models/inkling-2-mini-SQ-15.strata").exists());
+    assert!(text("#strata-summary").contains("1 model"), "Q2_0 stays");
 }

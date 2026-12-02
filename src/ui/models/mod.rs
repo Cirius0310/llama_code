@@ -4,17 +4,29 @@
 mod huggingface;
 mod local;
 mod openrouter;
+mod strata;
 
 use dioxus::prelude::*;
 
 use super::state::use_app;
 use crate::config::ModelSource;
 
+/// The page's tabs: the model sources.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Local,
+    Strata,
+    OpenRouter,
+}
+
 #[component]
 pub fn ModelsView() -> Element {
     let app = use_app();
     // Opens on the source in use.
-    let start = app.config.peek().model_source;
+    let start = match app.config.peek().model_source {
+        ModelSource::Local => Tab::Local,
+        ModelSource::OpenRouter => Tab::OpenRouter,
+    };
     let mut tab = use_signal(move || start);
     let t = tab();
     rsx! {
@@ -23,17 +35,21 @@ pub fn ModelsView() -> Element {
                 div { class: "page-head",
                     h1 { "Models" }
                     div { class: "segmented", id: "models-tab",
-                        for (s, label) in [(ModelSource::Local, "On this computer"), (ModelSource::OpenRouter, "OpenRouter")] {
+                        for (s, label) in [(Tab::Local, "On this computer"), (Tab::Strata, "Strata"), (Tab::OpenRouter, "OpenRouter")] {
                             button { key: "{label}", class: if t == s { "on" } else { "" }, onclick: move |_| tab.set(s), "{label}" }
                         }
                     }
                 }
                 match t {
-                    ModelSource::Local => rsx! {
+                    Tab::Local => rsx! {
                         p { class: "muted page-lede", "GGUF models that llama.cpp runs on this computer, and more to download from Hugging Face." }
                         local::LocalTab {}
                     },
-                    ModelSource::OpenRouter => rsx! {
+                    Tab::Strata => rsx! {
+                        p { class: "muted page-lede", "Large mixture-of-experts models that Strata runs on this computer, sharing each one between the graphics card, RAM and SSD." }
+                        strata::StrataTab {}
+                    },
+                    Tab::OpenRouter => rsx! {
                         p { class: "muted page-lede", "Models on OpenRouter's servers, paid per token (some are free). Only models that can use tools are listed: the agent needs them." }
                         openrouter::OpenRouterTab {}
                     },

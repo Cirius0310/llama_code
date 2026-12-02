@@ -390,6 +390,42 @@ impl StrataState {
     }
 }
 
+/// The Models page's Strata tab: Strata's catalog, the installed models, and the
+/// model download in progress (one at a time).
+#[derive(Clone, Default, PartialEq)]
+pub struct StrataModels {
+    pub catalog: Option<crate::strata::catalog::Catalog>,
+    pub installed: Vec<crate::strata::catalog::Installed>,
+    pub loading: bool,
+    /// Why the catalog couldn't be read.
+    pub error: Option<String>,
+    /// The model folder they were read for: read again when it changes.
+    pub dir: Option<PathBuf>,
+    pub download: Option<ModelDownload>,
+    /// The installed model being deleted, and why the last deletion failed.
+    pub removing: Option<String>,
+    pub remove_error: Option<String>,
+}
+
+/// A Strata model being downloaded and set up.
+#[derive(Clone, PartialEq)]
+pub struct ModelDownload {
+    pub plan: crate::strata::catalog::Plan,
+    /// Setup's step in progress ("downloading Inkling-2-Mini SQ-15").
+    pub step: String,
+    /// The file downloading: (name, bytes done, total).
+    pub file: Option<(String, u64, u64)>,
+    pub error: Option<String>,
+    /// Stopped by the user (it resumes when downloaded again).
+    pub stopped: bool,
+}
+
+impl ModelDownload {
+    pub fn running(&self) -> bool {
+        self.error.is_none() && !self.stopped
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct DownloadState {
     pub key: String,
@@ -488,6 +524,7 @@ pub struct AppState {
     pub build: Signal<BuildState>,
     pub comfy: Signal<ComfyState>,
     pub strata: Signal<StrataState>,
+    pub strata_models: Signal<StrataModels>,
     pub tune: Signal<TuneState>,
     pub view: Signal<View>,
     pub downloads: Signal<Vec<DownloadState>>,

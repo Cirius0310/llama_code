@@ -791,6 +791,30 @@ select.input { appearance: none; -webkit-appearance: none; }
 .set-note { color: var(--muted); font-size: 13.5px; margin: 0 0 6px; }
 .set-note.err { color: var(--red); margin-top: 8px; }
 .strata-working { margin: 2px 0 10px; }
+.strata-pc { margin: 10px 2px 0; font-size: 13.5px; }
+.sv-group { margin-bottom: 8px; }
+.sv-head { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 52px; padding: 8px 14px; text-align: left; background: none; border: none; color: var(--text); cursor: pointer; font: inherit; }
+.sv-head:hover { background: var(--hover); }
+.sv-head > .icon { color: var(--muted); flex-shrink: 0; }
+.sv-head-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.sv-title { font-size: 15px; }
+.sv-about { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.sv-provider { display: flex; align-items: baseline; gap: 10px; padding: 12px 14px 6px 38px; border-top: 1px solid var(--line); font-size: 13.5px; }
+.sv-provider-name { color: var(--text-2); white-space: nowrap; font-weight: 500; }
+.sv-provider .sv-about { flex: 1; }
+.sv-row { display: grid; grid-template-columns: minmax(0, 1fr) 76px 64px 120px 132px; align-items: center; column-gap: 12px; min-height: 50px; padding: 6px 14px 6px 38px; border-top: 1px solid var(--line); font-size: 14px; }
+.sv-provider + .sv-row { border-top: none; }
+.sv-row.sv-cols { min-height: 30px; padding-top: 8px; padding-bottom: 0; font-size: 12px; color: var(--muted); }
+.sv-row.sv-cols .sv-num { color: var(--muted); }
+.sv-row.sv-cols:hover { background: none; }
+.sv-cols + .sv-provider { border-top: none; }
+.sv-row:hover { background: var(--hover); }
+.sv-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sv-name-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sv-num { text-align: right; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sv-fit { white-space: nowrap; }
+.sv-act { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.mp-box .row .mp-x.strata-delete { opacity: 1; }
 .strata-working-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 14px; min-height: 28px; }
 .set-subheading { font-size: 14px; font-weight: 500; color: var(--text-2); margin: 18px 0 0; overflow-wrap: anywhere; }
 .ext-status { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; color: var(--text-2); }

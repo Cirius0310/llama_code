@@ -19,8 +19,11 @@
 //! Model files go to the Strata data folder (`StrataSettings::data_dir`, Settings →
 //! Strata), by default `<data>/strata/data`.
 
+pub mod catalog;
 pub mod control;
+pub mod download;
 pub mod install;
+pub mod mcp;
 
 use std::path::{Path, PathBuf};
 
