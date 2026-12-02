@@ -53,6 +53,62 @@ vt100 = "0.18"
 [dev-dependencies]
 tempfile = "3"
 
+# Distribution packages (packaging/README.md): `cargo deb` and `cargo generate-rpm`
+# after `cargo build --release`. The binary is `llama-code` in /usr/bin, beside
+# the launcher and icons `llama_code install` writes for a single user.
+[package.metadata.deb]
+name = "llama-code"
+maintainer = "Cirius0310"
+copyright = "Llama Code authors"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+A coding agent for the Linux desktop that runs open models on your own machine. \
+It gets llama.cpp for your graphics card, downloads GGUF models from Hugging Face, \
+and gives the model tools to work in a project folder."""
+section = "devel"
+priority = "optional"
+depends = "$auto"
+recommends = "git, xdg-utils, poppler-utils"
+suggests = "chromium | google-chrome-stable, python3-venv, cmake, build-essential, ninja-build"
+assets = [
+    ["target/release/llama_code", "usr/bin/llama-code", "755"],
+    ["packaging/llama-code.desktop", "usr/share/applications/llama-code.desktop", "644"],
+    ["assets/icons/llama-code-16.png", "usr/share/icons/hicolor/16x16/apps/llama-code.png", "644"],
+    ["assets/icons/llama-code-32.png", "usr/share/icons/hicolor/32x32/apps/llama-code.png", "644"],
+    ["assets/icons/llama-code-48.png", "usr/share/icons/hicolor/48x48/apps/llama-code.png", "644"],
+    ["assets/icons/llama-code-64.png", "usr/share/icons/hicolor/64x64/apps/llama-code.png", "644"],
+    ["assets/icons/llama-code-128.png", "usr/share/icons/hicolor/128x128/apps/llama-code.png", "644"],
+    ["assets/icons/llama-code-256.png", "usr/share/icons/hicolor/256x256/apps/llama-code.png", "644"],
+    ["assets/icons/llama-code-512.png", "usr/share/icons/hicolor/512x512/apps/llama-code.png", "644"],
+    ["assets/icons/llama-code.svg", "usr/share/icons/hicolor/scalable/apps/llama-code.svg", "644"],
+    ["README.md", "usr/share/doc/llama-code/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "llama-code"
+summary = "Local coding agent desktop app powered by llama.cpp"
+license = "MIT"
+url = "https://github.com/Cirius0310/llama_code"
+assets = [
+    { source = "target/release/llama_code", dest = "/usr/bin/llama-code", mode = "755" },
+    { source = "packaging/llama-code.desktop", dest = "/usr/share/applications/llama-code.desktop", mode = "644" },
+    { source = "assets/icons/llama-code-16.png", dest = "/usr/share/icons/hicolor/16x16/apps/llama-code.png", mode = "644" },
+    { source = "assets/icons/llama-code-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/llama-code.png", mode = "644" },
+    { source = "assets/icons/llama-code-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/llama-code.png", mode = "644" },
+    { source = "assets/icons/llama-code-64.png", dest = "/usr/share/icons/hicolor/64x64/apps/llama-code.png", mode = "644" },
+    { source = "assets/icons/llama-code-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/llama-code.png", mode = "644" },
+    { source = "assets/icons/llama-code-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/llama-code.png", mode = "644" },
+    { source = "assets/icons/llama-code-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/llama-code.png", mode = "644" },
+    { source = "assets/icons/llama-code.svg", dest = "/usr/share/icons/hicolor/scalable/apps/llama-code.svg", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/llama-code/README.md", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/llama-code/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.recommends]
+git = "*"
+xdg-utils = "*"
+poppler-utils = "*"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

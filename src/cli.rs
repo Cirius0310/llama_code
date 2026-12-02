@@ -59,10 +59,22 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["model", "openrouter"])]
         strata: Option<String>,
     },
-    /// Fetch and build the latest llama.cpp commit.
-    Build,
-    /// Show installed vs latest llama.cpp commit.
+    /// Get the latest llama.cpp the way Settings → llama.cpp says: the official build
+    /// for this computer's graphics card, or compiled here from master.
+    Build {
+        /// Download the official build, whatever the setting says.
+        #[arg(long, conflicts_with = "source")]
+        official: bool,
+        /// Build from source (needs Git, CMake and a C/C++ compiler), whatever the
+        /// setting says.
+        #[arg(long)]
+        source: bool,
+    },
+    /// Show the installed llama.cpp and the latest one.
     Status,
+    /// Check what the app needs from this system, and print the command that
+    /// installs what is missing.
+    Doctor,
     /// List local GGUF models.
     Models,
     /// Search Hugging Face for GGUF repos.
@@ -301,25 +313,54 @@ pub async fn main(cmd: Command) -> Result<()> {
             };
             run_headless(prompt, cwd, model, &mode, image, effort, remote).await
         }
-        Command::Build => {
+        Command::Build { official, source } => {
+            use crate::config::LlamaFrom;
+            let from = match (official, source) {
+                (true, _) => LlamaFrom::Release,
+                (_, true) => LlamaFrom::Source,
+                _ => build::method(Config::load().llama_cpp_from),
+            };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let printer = tokio::spawn(async move {
                 while let Some(line) = rx.recv().await {
                     println!("{line}");
                 }
             });
-            let sha = build::build_latest(tx, CancellationToken::new()).await;
+            let sha = build::get_latest(from, tx, CancellationToken::new()).await;
             let _ = printer.await;
             println!("installed {}", sha?);
             Ok(())
         }
         Command::Status => {
+            use crate::config::LlamaFrom;
+            let from = build::method(Config::load().llama_cpp_from);
             println!(
                 "installed: {}",
-                build::installed_sha().unwrap_or_else(|| "none".into())
+                build::installed_info().map(|i| i.describe()).unwrap_or_else(|| "none".into())
             );
-            println!("latest:    {}", build::remote_head().await?);
-            println!("backend:   {}", build::detect_backend().label());
+            match from {
+                LlamaFrom::Release => {
+                    let (r, c) = crate::llama::release::latest().await?;
+                    println!(
+                        "latest:    {} · {} · official build (commit {}, {} MB to download)",
+                        r.tag_name,
+                        c.flavor.label(),
+                        build::short(&r.commit()),
+                        c.size() / 1_000_000
+                    );
+                }
+                LlamaFrom::Source => {
+                    println!("latest:    commit {} on master", build::short(&build::remote_head().await?));
+                    println!("backend:   {}", build::detect_backend().label());
+                }
+            }
+            Ok(())
+        }
+        Command::Doctor => {
+            let ok = crate::doctor::print_report(build::method(Config::load().llama_cpp_from));
+            if !ok {
+                std::process::exit(1);
+            }
             Ok(())
         }
         Command::Models => {

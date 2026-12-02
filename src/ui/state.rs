@@ -291,25 +291,52 @@ pub struct StreamState {
 #[derive(Default, Clone, PartialEq)]
 pub struct BuildState {
     pub installed: Option<String>,
+    /// The installed build's `BUILD_INFO` (official build or built here, backend).
+    pub info: Option<crate::llama::build::BuildInfo>,
+    /// The latest commit: on master, or of the latest official build.
     pub remote: Option<String>,
+    /// The latest official build's tag and what it is ("CUDA 13.5", MB to download).
+    pub remote_tag: Option<String>,
+    pub remote_what: Option<String>,
     pub checking: bool,
+    /// Building or downloading (`job` says which).
     pub building: bool,
+    /// What the running or last job did: download an official build, or build.
+    pub job: Option<crate::config::LlamaFrom>,
     pub log: Vec<String>,
     pub error: Option<String>,
+    /// The build from source failed for want of tools: the error offers the
+    /// official build.
+    pub offer_official: bool,
     pub dismissed: bool,
     pub show_log: bool,
 }
 
 impl BuildState {
+    /// The installed build, for footers: its tag for an official build, else the
+    /// commit; `None` when there is none.
+    pub fn installed_label(&self) -> Option<String> {
+        let sha = self.installed.as_ref()?;
+        Some(match &self.info {
+            Some(i) if i.release && i.tag.is_some() => i.tag.clone().unwrap_or_default(),
+            _ => crate::llama::build::short(sha).to_string(),
+        })
+    }
+
     /// A copy with an empty log (the log can be thousands of lines).
     pub fn clone_without_log(&self) -> BuildState {
         BuildState {
             installed: self.installed.clone(),
+            info: self.info.clone(),
             remote: self.remote.clone(),
+            remote_tag: self.remote_tag.clone(),
+            remote_what: self.remote_what.clone(),
             checking: self.checking,
             building: self.building,
+            job: self.job,
             log: Vec::new(),
             error: self.error.clone(),
+            offer_official: self.offer_official,
             dismissed: self.dismissed,
             show_log: self.show_log,
         }

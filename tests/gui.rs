@@ -7428,6 +7428,9 @@ fn build_banner_shows_build_indicator() {
     h.click_text(".side-item", "Settings");
     h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
     h.click_text(".settings-nav-item", "llama.cpp");
+    // Nothing installed: official builds, until building from source is chosen.
+    h.wait_js("official builds", "document.querySelector('#llama-from .on')?.textContent === 'Official build'", 5);
+    h.click_text("#llama-from button", "Build from source");
     // The temporary data dir is in use: nothing is built there.
     h.wait_js(
         "llama.cpp section",
@@ -7457,6 +7460,211 @@ fn build_banner_shows_build_indicator() {
     h.wait_js("build failed", "!!document.querySelector('.strip.error')", 20);
     assert!(h.js_bool("!document.querySelector('.strip .clay-spinner')"));
     assert!(!dir.path().join("data/builds").exists());
+}
+
+/// llama.cpp's official builds: a new install offers the build for this graphics
+/// card (a stand-in release list with small archives; `LLAMA_CODE_GPU` a driver
+/// for CUDA 13.0, so the CUDA 12.8 build rather than 13.5), the banner shows the
+/// download and goes away, the footer and Settings → llama.cpp name it; an update
+/// comes from the update check and keeps the CUDA runtime (its archive isn't
+/// served the second time), with the previous build kept as a fallback.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn llama_cpp_official_build_from_banner() {
+    use serde_json::json;
+    use sha2::Digest;
+    let dir = tempfile::tempdir().unwrap();
+    let files = std::sync::Arc::new(Mutex::new(std::collections::HashMap::<String, Vec<u8>>::new()));
+    let port = serve_files(files.clone());
+    // An archive as the release has it: one top folder with the files in it.
+    let pack = |name: &str, top: &str, contents: &[(&str, String)]| -> Vec<u8> {
+        let root = dir.path().join("pack").join(name);
+        std::fs::create_dir_all(root.join(top)).unwrap();
+        for (f, body) in contents {
+            let p = root.join(top).join(f);
+            std::fs::write(&p, body).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = dir.path().join(name);
+        assert!(Command::new("tar").arg("-czf").arg(&out).arg("-C").arg(&root).arg(top).status().unwrap().success());
+        std::fs::read(&out).unwrap()
+    };
+    let sha = |tag: &str| if tag == "b99998" { "1".repeat(40) } else { "2".repeat(40) };
+    // A release: CUDA 12.8 and 13.5 builds with their runtimes and the CPU build
+    // in the list; only the 12.8 ones are served (and the runtime only if asked).
+    let release = |tag: &str, serve_runtime: bool| -> Value {
+        let mut map = files.lock().unwrap();
+        let mut assets = Vec::new();
+        let mut add = |name: String, bytes: Vec<u8>, serve: bool| {
+            let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            assets.push(json!({"name": name, "browser_download_url": format!("http://127.0.0.1:{port}/dl/{name}"), "size": bytes.len(), "digest": format!("sha256:{digest}")}));
+            if serve {
+                map.insert(format!("/dl/{name}"), bytes);
+            }
+        };
+        // `--version` takes a moment, so the banner can be seen while it runs.
+        let server = format!("#!/bin/sh\nsleep 2\necho 'version: 1.1.0-dev (build {}, commit 1111111)'\n", &tag[1..]);
+        let main = format!("llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz");
+        add(main.clone(), pack(&main, &format!("llama-{tag}"), &[("llama-server", server), ("libggml-cuda.so", "cuda".into())]), true);
+        let rt = format!("cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz");
+        let rt_top = rt.trim_end_matches(".tar.gz").to_string();
+        add(rt.clone(), pack(&rt, &rt_top, &[("libcudart.so.12", "runtime".into()), ("libcublas.so.12", "blas".into())]), serve_runtime);
+        for other in [format!("llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"), format!("cudart-llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"), format!("llama-{tag}-bin-ubuntu-x64.tar.gz")] {
+            add(other, b"not served".to_vec(), false);
+        }
+        json!({"tag_name": tag, "target_commitish": sha(tag), "draft": false, "prerelease": true, "assets": assets})
+    };
+    let first = release("b99998", true);
+    files.lock().unwrap().insert("/releases".into(), serde_json::to_vec(&json!([first])).unwrap());
+    let data = dir.path().join("data");
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_DATA_DIR", leak(data.display().to_string())),
+        ("LLAMA_CODE_LLAMA_RELEASES_URL", leak(format!("http://127.0.0.1:{port}/releases"))),
+        ("LLAMA_CODE_GPU", "nvidia:13.0:8.9"),
+    ]));
+    let Some(h) = Harness::start("official-build", Opts { env, check_updates: true, ..Default::default() }) else {
+        return;
+    };
+
+    // The check at launch says what the download is.
+    h.wait_js(
+        "offer",
+        "document.querySelector('.strip')?.textContent.includes(\"isn't installed yet\") && document.querySelector('.strip').textContent.includes('CUDA 12.8')",
+        15,
+    );
+    assert!(h.js_bool("document.querySelector('.side-footer-sub')?.textContent.includes('not installed')"));
+    h.screenshot("offer");
+    h.click_text(".strip .btn", "Download");
+    h.wait_js(
+        "downloading",
+        "document.querySelector('.strip .shimmer')?.textContent === 'Downloading llama.cpp' && !!document.querySelector('.strip .clay-spinner.build')",
+        10,
+    );
+    h.screenshot("downloading");
+    h.wait_js("installed", "!document.querySelector('.strip')", 30);
+    let first_dir = data.join("builds").join(sha("b99998"));
+    assert!(first_dir.join("llama-server").is_file());
+    assert_eq!(std::fs::read_to_string(first_dir.join("libcudart.so.12")).unwrap(), "runtime");
+    let info = std::fs::read_to_string(first_dir.join("BUILD_INFO")).unwrap();
+    assert!(info.contains("source=release") && info.contains("tag=b99998") && info.contains("backend=CUDA 12.8"), "{info}");
+    assert_eq!(std::fs::read_link(data.join("builds/current")).unwrap(), PathBuf::from(sha("b99998")));
+    assert!(!data.join("builds/.download-b99998").exists(), "the download folder is cleaned up");
+    h.wait_js("footer", "document.querySelector('.side-footer-sub')?.textContent.includes('b99998')", 5);
+
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "llama.cpp");
+    h.wait_js("official", "document.querySelector('#llama-from .on')?.textContent === 'Official build'", 5);
+    h.wait_js(
+        "installed build",
+        "document.querySelector('.settings-content').textContent.includes('b99998 · CUDA 12.8 · official build')",
+        5,
+    );
+    h.screenshot("settings");
+
+    // A newer release; its CUDA runtime archive isn't served: the update must
+    // keep the installed one.
+    let second = release("b99999", false);
+    files.lock().unwrap().insert("/releases".into(), serde_json::to_vec(&json!([second, first])).unwrap());
+    h.click_text(".settings-content .btn", "Check for updates");
+    h.wait_js(
+        "latest release",
+        "[...document.querySelectorAll('.set-row')].find(r => r.textContent.includes('Latest release'))?.textContent.includes('b99999 · CUDA 12.8, 1 MB')",
+        10,
+    );
+    h.click(".settings-modal .tb-btn[title='Close']");
+    h.wait_js("update offered", "document.querySelector('.strip')?.textContent.includes('update available')", 5);
+    assert!(h.js_bool("document.querySelector('.strip').textContent.includes('b99998 → b99999')"));
+    h.screenshot("update");
+    h.click_text(".strip .btn", "Download update");
+    h.wait_js("updated", "!document.querySelector('.strip')", 30);
+    let second_dir = data.join("builds").join(sha("b99999"));
+    assert_eq!(std::fs::read_to_string(second_dir.join("libcublas.so.12")).unwrap(), "blas");
+    assert!(first_dir.join("llama-server").is_file(), "previous build kept as fallback");
+    h.wait_js("footer", "document.querySelector('.side-footer-sub')?.textContent.includes('b99999')", 5);
+}
+
+/// Building llama.cpp from source without CMake or a compiler: the build stops
+/// before cloning and says what to install; Settings → System marks them missing
+/// with the command for this distribution, and not needed once official builds
+/// are chosen.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn source_build_names_missing_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    // A PATH with a few tools, and no CMake or compiler.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["bash", "sh", "git", "tar", "env", "cat", "ls"] {
+        let real = String::from_utf8(Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().unwrap().stdout).unwrap();
+        if !real.trim().is_empty() {
+            std::os::unix::fs::symlink(real.trim(), bin.join(tool)).unwrap();
+        }
+    }
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("PATH", leak(bin.display().to_string())),
+        ("LLAMA_CODE_DATA_DIR", leak(dir.path().join("data").display().to_string())),
+        ("LLAMA_CODE_GPU", "none"),
+        // Nothing listens there: the download is refused.
+        ("LLAMA_CODE_LLAMA_RELEASES_URL", "http://127.0.0.1:9/releases"),
+    ]));
+    let Some(h) = Harness::start("missing-tools", Opts { env, top: "llama_cpp_from = \"source\"", ..Default::default() }) else {
+        return;
+    };
+    h.wait_js("build offer", "document.querySelector('.strip')?.textContent.includes(\"isn't built yet\")", 10);
+    h.click_text(".strip .btn", "Build now");
+    h.wait_js("refused", "!!document.querySelector('.strip.error')", 10);
+    let text = h.js("return document.querySelector('.strip.error').textContent");
+    let text = text.as_str().unwrap_or_default();
+    assert!(text.contains("Build failed: building llama.cpp needs CMake and a C/C++ compiler"), "{text}");
+    assert!(h.js_bool("[...document.querySelectorAll('.strip.error .btn')].some(b => b.textContent === 'Use official build')"));
+    if std::fs::read_to_string("/etc/os-release").unwrap_or_default().contains("ID=debian") {
+        assert!(text.contains("sudo apt install cmake build-essential"), "{text}");
+    }
+    assert!(!dir.path().join("data/llama.cpp").exists(), "nothing cloned");
+    h.screenshot("refused");
+
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "System");
+    h.wait_js("missing", "document.querySelector('#system-missing .set-cmd')?.textContent.includes('cmake')", 15);
+    let badge = |name: &str| format!(
+        "[...document.querySelectorAll('.set-row')].find(r => r.querySelector('.set-title')?.textContent === {name:?})?.querySelector('.badge')?.textContent"
+    );
+    assert!(h.js_bool(&format!("{} === 'Missing'", badge("CMake"))));
+    assert!(h.js_bool(&format!("{} === 'Found'", badge("Bash"))));
+    assert!(h.js_bool(&format!("{} === 'Not installed'", badge("pdftotext"))));
+    h.screenshot("system");
+
+    h.click_text(".settings-nav-item", "llama.cpp");
+    h.click_text("#llama-from button", "Official build");
+    h.wait_js("official", "document.querySelector('#llama-from .on')?.textContent === 'Official build'", 5);
+    h.click_text(".settings-nav-item", "System");
+    h.wait_js("not needed", &format!("{} === 'Not installed'", badge("CMake")), 15);
+    assert!(h.js_bool("!document.querySelector('#system-missing')"));
+    assert!(h.js_bool("[...document.querySelectorAll('.set-heading')].some(e => e.textContent.includes('(not in use)'))"));
+    h.click(".settings-modal .tb-btn[title='Close']");
+    h.wait_js("download offered", "document.querySelector('.strip')?.textContent.includes(\"isn't installed yet\")", 5);
+
+    // Back to building from source: the error's own button switches.
+    h.click_text(".side-item", "Settings");
+    h.click_text(".settings-nav-item", "llama.cpp");
+    h.click_text("#llama-from button", "Build from source");
+    h.wait_js("source", "document.querySelector('#llama-from .on')?.textContent === 'Build from source'", 5);
+    h.click(".settings-modal .tb-btn[title='Close']");
+    h.click_text(".strip .btn", "Build now");
+    h.wait_js("refused again", "!!document.querySelector('.strip.error')", 10);
+    // The release list can't be reached here: the download fails, but was tried.
+    h.click_text(".strip.error .btn", "Use official build");
+    h.wait_js(
+        "switched",
+        "document.querySelector('.strip')?.textContent.includes('Download failed') || document.querySelector('.strip .shimmer')?.textContent === 'Downloading llama.cpp'",
+        20,
+    );
+    assert_eq!(h.config().get("llama_cpp_from").and_then(|v| v.as_str()), Some("release"));
 }
 
 // ---- Image generation (GenerateImage, Settings → Images)

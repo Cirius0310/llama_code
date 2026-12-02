@@ -3,7 +3,8 @@
 //! Layout under the data dir:
 //!   llama.cpp/        git checkout of ggml-org/llama.cpp
 //!   build/            incremental CMake build directory
-//!   builds/<sha>/     installed llama-server for a given commit
+//!   builds/<sha>/     installed llama-server for a given commit (built here, or an
+//!                     official build from `release.rs` with its libraries)
 //!   builds/current -> <sha>
 
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::data_dir;
+use crate::config::{LlamaFrom, data_dir};
 use crate::llama::server::for_each_line;
 
 pub const REPO_URL: &str = "https://github.com/ggml-org/llama.cpp";
@@ -27,8 +28,73 @@ fn checkout_dir() -> PathBuf {
 fn build_dir() -> PathBuf {
     data_dir().join("build")
 }
-fn builds_dir() -> PathBuf {
+pub(crate) fn builds_dir() -> PathBuf {
     data_dir().join("builds")
+}
+
+/// What `BUILD_INFO` in a build's folder says.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BuildInfo {
+    pub commit: String,
+    /// "CUDA (sm_89)" for a build from source, "CUDA 13.5" for an official build.
+    pub backend: String,
+    /// An official build (`release.rs`), not built here.
+    pub release: bool,
+    /// The release's tag (`b12927`), for official builds.
+    pub tag: Option<String>,
+}
+
+impl BuildInfo {
+    /// For people: "b12927 · CUDA 13.5 · official build", or "commit 1a2b3c4 ·
+    /// CUDA (sm_89) · built here".
+    pub fn describe(&self) -> String {
+        match (&self.tag, self.release) {
+            (Some(tag), true) => format!("{tag} · {} · official build", self.backend),
+            _ => format!("commit {} · {} · built here", short(&self.commit), self.backend),
+        }
+    }
+}
+
+pub(crate) fn parse_build_info(commit: &str, text: &str) -> BuildInfo {
+    let mut info = BuildInfo { commit: commit.to_string(), ..Default::default() };
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("backend", v)) => info.backend = v.trim().to_string(),
+            Some(("source", v)) => info.release = v.trim() == "release",
+            Some(("tag", v)) => info.tag = Some(v.trim().to_string()),
+            _ => {}
+        }
+    }
+    info
+}
+
+/// The installed build's `BUILD_INFO` (`builds/current`).
+pub fn installed_info() -> Option<BuildInfo> {
+    let sha = installed_sha()?;
+    let text = std::fs::read_to_string(builds_dir().join(&sha).join("BUILD_INFO")).unwrap_or_default();
+    Some(parse_build_info(&sha, &text))
+}
+
+/// How llama.cpp is got: the setting, else an official build unless the installed
+/// one was built here (installs from before official builds keep building).
+pub fn method(setting: Option<LlamaFrom>) -> LlamaFrom {
+    method_with(setting, installed_info().as_ref())
+}
+
+/// [`method`] with the installed build's info at hand.
+pub fn method_with(setting: Option<LlamaFrom>, installed: Option<&BuildInfo>) -> LlamaFrom {
+    setting.unwrap_or(match installed {
+        Some(i) if !i.release => LlamaFrom::Source,
+        _ => LlamaFrom::Release,
+    })
+}
+
+/// Get the latest llama.cpp the chosen way. Returns the installed commit.
+pub async fn get_latest(from: LlamaFrom, log: UnboundedSender<String>, cancel: CancellationToken) -> Result<String> {
+    match from {
+        LlamaFrom::Release => super::release::install_latest(log, cancel).await,
+        LlamaFrom::Source => build_latest(log, cancel).await,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -274,7 +340,7 @@ fn build_jobs(cpus: usize, mem_gib: Option<u64>, cuda: bool) -> usize {
 }
 
 /// Total memory in GiB, from /proc/meminfo.
-fn mem_total_gib() -> Option<u64> {
+pub(crate) fn mem_total_gib() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb: u64 = text
         .lines()
@@ -307,6 +373,17 @@ pub async fn build_latest(
     cancel: CancellationToken,
 ) -> Result<String> {
     let src = checkout_dir();
+    let missing = crate::doctor::missing_for_source_build();
+    if !missing.is_empty() {
+        let names: Vec<&str> = missing
+            .iter()
+            .map(|c| if c.pkg == crate::doctor::Pkg::Compiler { "a C/C++ compiler" } else { c.name })
+            .collect();
+        let how = crate::doctor::install_command(&crate::doctor::Distro::detect(), &missing)
+            .map(|c| format!(" (install with `{c}`)"))
+            .unwrap_or_default();
+        bail!("building llama.cpp needs {}{how}", crate::doctor::list(&names));
+    }
     std::fs::create_dir_all(data_dir())?;
 
     if !src.join(".git").is_dir() {
@@ -430,30 +507,48 @@ pub async fn build_latest(
     }
 
     // Install into builds/<sha>/ and atomically repoint `current`.
-    let dest = builds_dir().join(&sha);
-    std::fs::create_dir_all(&dest)?;
-    let tmp = dest.join("llama-server.tmp");
-    std::fs::copy(&built, &tmp)?;
-    std::fs::rename(&tmp, dest.join("llama-server"))?;
+    let staging = builds_dir().join(format!(".staging-{sha}"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    std::fs::create_dir_all(&staging)?;
+    std::fs::copy(&built, staging.join("llama-server"))?;
     std::fs::write(
-        dest.join("BUILD_INFO"),
+        staging.join("BUILD_INFO"),
         format!(
             "commit={sha}\nbackend={label}\nbuilt_at={}\n",
             chrono::Local::now().to_rfc3339()
         ),
     )?;
-    let previous = installed_sha();
-    let link_tmp = builds_dir().join(".current.tmp");
-    let _ = std::fs::remove_file(&link_tmp);
-    std::os::unix::fs::symlink(&sha, &link_tmp)?;
-    std::fs::rename(&link_tmp, builds_dir().join("current"))?;
+    put_build(&sha, &staging)?;
     let _ = log.send(format!(
         "Installed llama-server {}",
         &sha[..sha.len().min(10)]
     ));
-
-    prune_builds(&sha, previous.as_deref());
     Ok(sha)
+}
+
+/// Make the folder `files` (llama-server, BUILD_INFO, libraries) the build for
+/// `sha`: moved to `builds/<sha>` (replacing one there), `current` repointed to it
+/// atomically, and older builds pruned (the previous one is kept as a fallback).
+pub(crate) fn put_build(sha: &str, files: &Path) -> Result<()> {
+    let builds = builds_dir();
+    let dest = builds.join(sha);
+    let previous = installed_sha();
+    if dest.exists() {
+        // A running llama-server keeps its open files; the folder can go.
+        let old = builds.join(format!(".old-{sha}"));
+        let _ = std::fs::remove_dir_all(&old);
+        std::fs::rename(&dest, &old)?;
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    std::fs::rename(files, &dest).with_context(|| format!("moving the build to {}", dest.display()))?;
+    let link_tmp = builds.join(".current.tmp");
+    let _ = std::fs::remove_file(&link_tmp);
+    std::os::unix::fs::symlink(sha, &link_tmp)?;
+    std::fs::rename(&link_tmp, builds.join("current"))?;
+    prune_builds(sha, previous.as_deref().filter(|p| *p != sha));
+    Ok(())
 }
 
 /// Whether the build dir (whose marker holds the label of the backend it was
@@ -508,6 +603,22 @@ mod tests {
         assert!(backend_changed(Some("CPU"), &cuda(Some("86"))));
         assert!(!backend_changed(Some("Vulkan"), &Backend::Vulkan));
         assert!(backend_changed(None, &Backend::Cpu));
+    }
+
+    #[test]
+    fn build_info_and_method() {
+        let official = parse_build_info("abc", "commit=abc\nbackend=CUDA 13.5\nsource=release\ntag=b12927\nbuilt_at=x\n");
+        assert!(official.release);
+        assert_eq!(official.describe(), "b12927 · CUDA 13.5 · official build");
+        let here = parse_build_info("1a2b3c4d5e", "commit=1a2b3c4d5e\nbackend=CUDA (sm_89)\nbuilt_at=x\n");
+        assert!(!here.release);
+        assert_eq!(here.describe(), "commit 1a2b3c4 · CUDA (sm_89) · built here");
+        // Unset: whatever is installed decides, official builds for new installs.
+        assert_eq!(method_with(None, Some(&here)), LlamaFrom::Source);
+        assert_eq!(method_with(None, Some(&official)), LlamaFrom::Release);
+        assert_eq!(method_with(None, None), LlamaFrom::Release);
+        assert_eq!(method_with(Some(LlamaFrom::Source), Some(&official)), LlamaFrom::Source);
+        assert_eq!(method_with(Some(LlamaFrom::Release), Some(&here)), LlamaFrom::Release);
     }
 
     #[test]

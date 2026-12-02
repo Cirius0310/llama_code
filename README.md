@@ -1,7 +1,7 @@
 # Llama Code
 
 A coding agent for the Linux desktop, written in Rust, that runs open models on your own
-machine. It builds [llama.cpp](https://github.com/ggml-org/llama.cpp) for your GPU,
+machine. It gets [llama.cpp](https://github.com/ggml-org/llama.cpp) for your GPU,
 downloads GGUF models from Hugging Face, and gives the model tools to work in a project
 folder. The window is laid out like the Claude Code desktop app.
 
@@ -29,16 +29,19 @@ with three quarters of the drafted tokens accepted.*
 
 ## Quick start
 
-Install the build tools and webview libraries listed in [docs/install.md](docs/install.md),
-then:
+Install the `.deb` or `.rpm` from a release (or the tarball on other distributions), or
+build it yourself; [docs/install.md](docs/install.md) has both, and the packages each
+distribution needs. From source:
 
 ```bash
 cargo build --release
 ./target/release/llama_code install
 ```
 
-Open **Llama Code** from the application menu (Development). Build llama.cpp from the
-banner, download a model on the **Models** page, pick a folder, and describe a task.
+Open **Llama Code** from the application menu (Development). Download llama.cpp from the
+banner (the official build for your graphics card; building it from source is a setting),
+download a model on the **Models** page, pick a folder, and describe a task.
+`llama-code doctor` checks what the app needs from your system.
 
 ## Docs
 

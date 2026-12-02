@@ -21,8 +21,8 @@ is a temporary folder.
 
 | Command | What it does |
 |---|---|
-| `status` | Installed and latest llama.cpp commit |
-| `build` | Fetch and build the latest llama.cpp |
+| `status` | Installed and latest llama.cpp (release or commit) |
+| `build [--official \| --source]` | Get the latest llama.cpp the way Settings → llama.cpp says, or download the official build / build from source |
 | `models` | List local GGUF models |
 | `search <query>` | Search Hugging Face for GGUF repositories |
 | `download <repo>` | List a repository's quantizations |
@@ -66,6 +66,7 @@ is a temporary folder.
 
 | Command | What it does |
 |---|---|
-| `install` | Binary in `~/.local/bin`, icon, menu launcher, Chrome extension files |
+| `doctor` | What the app needs from this system, what it found, and the command that installs what is missing |
+| `install` | Binary in `~/.local/bin`, icon, menu launcher, Chrome extension files (nothing when installed from a package) |
 | `uninstall` | Remove them; settings, sessions and models stay |
 | `native-host` | Chrome's helper for the extension; Chrome starts it |

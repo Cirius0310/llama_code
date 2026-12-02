@@ -83,7 +83,16 @@ with an NVIDIA GPU.
   judged in the page (the probe in both), since normal pages carry the checks' scripts too. `wreq` statically links BoringSSL with prefixed
   symbols, and `build.rs` names the system `libssl.so`/`libcrypto.so` so Dioxus's OpenSSL
   doesn't resolve to BoringSSL's archives; building needs libclang.
-- `src/llama/`: `build.rs` (clone/build llama.cpp), `server.rs` (spawn llama-server; `tuning_args`:
+- `src/llama/`: `build.rs` (clone/build llama.cpp; `builds/<commit>/` with `BUILD_INFO`, `put_build`
+  switches `current`; `method` picks how llama.cpp is got: `Config::llama_cpp_from`, else official builds
+  unless the installed build was made here, so installs from before keep building; a source build first
+  checks Git/CMake/compiler (`doctor::missing_for_source_build`) and the banner then offers "Use official
+  build"), `release.rs` (official builds from ggml-org's GitHub releases: `choose` picks CUDA (newest
+  version ≤ the driver's, CUDA 13 only for compute ≥ 7.5) with its cudart archive, else Vulkan (AMD/Intel
+  with a Vulkan loader), else CPU; `best` takes the newest release with the best build (releases appear
+  while assets upload); SHA-256 from GitHub's `digest`, `--version` must run, cudart reused from the
+  installed build (`CUDART_FILES`); `LLAMA_CODE_LLAMA_RELEASES_URL` for a stand-in), `gpu.rs` (NVIDIA via
+  `nvidia-smi`, AMD/Intel via sysfs vendor ids, Vulkan loader; `LLAMA_CODE_GPU` stands in), `server.rs` (spawn llama-server; `tuning_args`:
   `-c` or automatic context via `--fit` (ctx 0), `-np 1` (one slot: hybrid models keep a recurrent
   state per slot), KV cache type, `--spec-type draft-mtp` plus `--spec-draft-n-ubatch 64` for GGUFs
   with an MTP head, detected in `models/gguf.rs`; `--slot-save-path <data>/slots`;
@@ -284,6 +293,14 @@ with an NVIDIA GPU.
 - Always-allow rules for commands, sites and web searches are saved per project folder
   (`Config::allowed`, `permissions::kept_per_project`; Settings → Permissions removes them);
   "Allow all edits" stays in the session (`Session::always_allow`).
+- `src/doctor.rs`: requirements (`checks`: Needed / for source builds / Optional), distro from
+  os-release and per-distro package names (`packages`, `install_command`); `llama_code doctor` and
+  Settings → System (`settings::SystemSection`).
+- Packaging: `[package.metadata.deb]`/`[package.metadata.generate-rpm]` in Cargo.toml,
+  `packaging/` (the packages' `llama-code.desktop`, kept equal to `install::desktop_entry` by a test;
+  `smoke.sh`: doctor + the window on Xvfb via the automation bridge), `.github/workflows/release.yml`
+  (build on ubuntu:22.04 → glibc 2.35, smoke on Ubuntu/Debian/Fedora/openSUSE/Arch containers, GitHub
+  release on `v*` tags). `install` does nothing for the packaged `/usr/bin/llama-code`.
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
   `src/cli.rs` (`llama_code run|serve|build|download|install|tune|...`; `serve` runs llama-server
   with the app's arguments, `server::command`).
@@ -370,6 +387,9 @@ reinstall the release build so the KDE menu launcher runs the new version.
   llama_code strata install`, then `strata folder …/models` and `strata download inkling-2-mini SQ-15`
   (15 GB; Qwen3.6-35B-A3B UD-Q4_K_XL, 23 GB, also exercises tuning and Strata's Qwen engine). The
   user's own Strata (in their app, models on the 2 TB SSD) has Inkling-2-Mini SQ-15.
+- llama.cpp downloads: `llama_cpp_official_build_from_banner` serves a stand-in release list and small
+  archives (`serve_files`, `LLAMA_CODE_LLAMA_RELEASES_URL`) with `LLAMA_CODE_GPU` set; never the real
+  GitHub list in tests (`source_build_names_missing_tools` points it at a closed port).
 - Auto-tune tests: `fake_tune_server` (Python; context and speeds follow how many layers its
   `-ot` names, slow while `$FAKE_TUNE_SLOW` exists) with the real model's layout;
   `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with

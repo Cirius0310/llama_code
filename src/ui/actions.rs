@@ -13,6 +13,7 @@ use super::state::{
 };
 use crate::agent::permissions::{self, PermissionMode};
 use crate::agent::{self, AgentEvent, AgentRun, PermissionReply, SubUpdate};
+use crate::config::LlamaFrom;
 use crate::llama::build;
 use crate::llama::client::{Api, ChatMessage, Target};
 use crate::llama::server::{ServerSpec, model_alias};
@@ -1106,20 +1107,71 @@ pub fn folder_name(path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// How llama.cpp is got: Settings → llama.cpp, else official builds unless the
+/// installed one was built here.
+pub fn llama_from(app: &AppState) -> LlamaFrom {
+    let setting = app.config.read().llama_cpp_from;
+    build::method_with(setting, app.build.read().info.as_ref())
+}
+
+/// Settings → llama.cpp → Get llama.cpp. What the last check found was for the
+/// other way, so it checks again (when automatic checks are on).
+pub fn set_llama_from(app: AppState, from: LlamaFrom) {
+    let mut config = app.config;
+    config.write().llama_cpp_from = Some(from);
+    app.save_config();
+    let mut b = app.build;
+    {
+        let mut w = b.write();
+        w.remote = None;
+        w.remote_tag = None;
+        w.remote_what = None;
+        w.dismissed = false;
+        if !w.building {
+            w.error = None;
+        }
+    }
+    if app.config.read().check_updates_on_launch {
+        check_updates(app);
+    }
+}
+
 pub fn check_updates(app: AppState) {
     let mut build = app.build;
     if build.read().checking {
         return;
     }
-    build.write().checking = true;
-    build.write().installed = build::installed_sha();
-    spawn_forever(async move {
-        let res = tokio::spawn(build::remote_head()).await;
+    let from = llama_from(&app);
+    {
         let mut w = build.write();
-        w.checking = false;
+        w.checking = true;
+        w.installed = build::installed_sha();
+        w.info = build::installed_info();
+    }
+    spawn_forever(async move {
+        let res = match from {
+            LlamaFrom::Source => tokio::spawn(build::remote_head()).await.map(|r| r.map(|sha| (sha, None))),
+            LlamaFrom::Release => tokio::spawn(crate::llama::release::latest()).await.map(|r| r.map(|(rel, c)| (rel.commit(), Some((rel, c))))),
+        };
+        build.write().checking = false;
+        // The way changed meanwhile: what was found is for the other one.
+        if llama_from(&app) != from {
+            check_updates(app);
+            return;
+        }
+        let mut w = build.write();
         match res {
-            Ok(Ok(sha)) => {
+            Ok(Ok((sha, release))) => {
                 w.remote = Some(sha);
+                (w.remote_tag, w.remote_what) = match release {
+                    Some((rel, c)) => {
+                        // An update keeps the installed CUDA runtime when it can.
+                        let keeps_runtime = w.info.as_ref().is_some_and(|i| i.release && i.backend == c.flavor.label());
+                        let bytes = if keeps_runtime { c.main.size } else { c.size() };
+                        (Some(rel.tag_name), Some(format!("{}, {} MB", c.flavor.label(), bytes.div_ceil(1_000_000))))
+                    }
+                    None => (None, None),
+                };
                 w.error = None;
             }
             Ok(Err(e)) => w.error = Some(format!("Update check failed: {e}")),
@@ -1128,21 +1180,26 @@ pub fn check_updates(app: AppState) {
     });
 }
 
+/// Get the latest llama.cpp the chosen way: download the official build, or build
+/// it from source.
 pub fn start_build(app: AppState) {
     let mut build = app.build;
     if build.read().building {
         return;
     }
+    let from = llama_from(&app);
     {
         let mut w = build.write();
         w.building = true;
+        w.job = Some(from);
         w.error = None;
+        w.offer_official = false;
         w.log.clear();
         w.dismissed = false;
     }
     spawn_forever(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(build::build_latest(tx, CancellationToken::new()));
+        let task = tokio::spawn(build::get_latest(from, tx, CancellationToken::new()));
         while let Some(line) = rx.recv().await {
             let mut w = build.write();
             w.log.push(line);
@@ -1154,20 +1211,37 @@ pub fn start_build(app: AppState) {
         let result = task.await;
         let mut w = build.write();
         w.building = false;
+        let what = match from {
+            LlamaFrom::Release => "Download",
+            LlamaFrom::Source => "Build",
+        };
         match result {
             Ok(Ok(sha)) => {
                 w.installed = Some(sha.clone());
+                w.info = build::installed_info();
                 w.remote = Some(sha);
+                if from == LlamaFrom::Release {
+                    w.remote_tag = w.info.as_ref().and_then(|i| i.tag.clone());
+                    w.remote_what = None;
+                }
                 // llama-server restarts with the new binary on the next message
                 // (the spec's binary path includes the commit).
             }
             Ok(Err(e)) => {
-                w.error = Some(format!("Build failed: {e}"));
-                w.show_log = true;
+                w.error = Some(format!("{what} failed: {e}"));
+                w.offer_official = from == LlamaFrom::Source && !crate::doctor::missing_for_source_build().is_empty();
+                // Nothing ran when tools were missing: no log to show.
+                w.show_log = !w.offer_official;
             }
-            Err(e) => w.error = Some(format!("Build task failed: {e}")),
+            Err(e) => w.error = Some(format!("{what} task failed: {e}")),
         }
     });
+}
+
+/// The error's "Use official build": switch to official builds and get one.
+pub fn use_official_build(app: AppState) {
+    set_llama_from(app, LlamaFrom::Release);
+    start_build(app);
 }
 
 /// Unload the model: stop llama-server (or Strata), which frees its GPU memory and

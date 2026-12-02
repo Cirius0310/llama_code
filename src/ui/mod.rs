@@ -147,6 +147,7 @@ fn App() -> Element {
             server: Signal::new(ServerStatus::Stopped),
             build: Signal::new(BuildState {
                 installed: build::installed_sha(),
+                info: build::installed_info(),
                 ..Default::default()
             }),
             comfy: Signal::new(state::ComfyState {
@@ -390,12 +391,25 @@ fn Banner() -> Element {
     };
     // OpenRouter runs without llama.cpp: no reminders to build or update it.
     let local = app.config.read().model_source == crate::config::ModelSource::Local;
+    let official = actions::llama_from(&app) == crate::config::LlamaFrom::Release;
     let content = if s.building {
+        let doing = if s.job == Some(crate::config::LlamaFrom::Release) { "Downloading llama.cpp" } else { "Building llama.cpp" };
         rsx! {
             div { class: "strip",
                 Spinner { kind: "build" }
-                span { class: "strip-text", span { class: "shimmer", "Building llama.cpp" } " " span { class: "muted mono", "{last}" } }
+                span { class: "strip-text", span { class: "shimmer", "{doing}" } " " span { class: "muted mono", "{last}" } }
                 button { class: "btn small ghost", onclick: toggle_log, if s.show_log { "Hide log" } else { "Show log" } }
+            }
+        }
+    } else if let Some(e) = &s.error
+        && s.offer_official
+    {
+        rsx! {
+            div { class: "strip error",
+                span { class: "strip-text", title: "{e}", "{e}" }
+                button { class: "btn small primary", onclick: move |_| actions::use_official_build(app), "Use official build" }
+                button { class: "btn small", onclick: move |_| actions::start_build(app), "Retry" }
+                button { class: "btn small ghost", onclick: move |_| b.write().error = None, "Dismiss" }
             }
         }
     } else if let Some(e) = &s.error {
@@ -405,6 +419,14 @@ fn Banner() -> Element {
                 button { class: "btn small", onclick: move |_| actions::start_build(app), "Retry" }
                 button { class: "btn small ghost", onclick: toggle_log, if s.show_log { "Hide log" } else { "Show log" } }
                 button { class: "btn small ghost", onclick: move |_| b.write().error = None, "Dismiss" }
+            }
+        }
+    } else if s.installed.is_none() && local && official {
+        let what = s.remote_what.as_deref().map(|w| format!(" ({w})")).unwrap_or_default();
+        rsx! {
+            div { class: "strip",
+                span { class: "strip-text", "llama.cpp isn't installed yet. Download the official build for your graphics card{what} to run models." }
+                button { class: "btn small primary", onclick: move |_| actions::start_build(app), "Download" }
             }
         }
     } else if s.installed.is_none() && local {
@@ -419,13 +441,18 @@ fn Banner() -> Element {
         && !s.dismissed
         && local
     {
+        let (from, to) = if official {
+            (s.installed_label().unwrap_or_default(), s.remote_tag.clone().unwrap_or_else(|| short(r).to_string()))
+        } else {
+            (short(i).to_string(), short(r).to_string())
+        };
         rsx! {
             div { class: "strip",
                 span { class: "strip-text",
                     "llama.cpp update available "
-                    span { class: "mono muted", "{short(i)} → {short(r)}" }
+                    span { class: "mono muted", "{from} → {to}" }
                 }
-                button { class: "btn small primary", onclick: move |_| actions::start_build(app), "Build update" }
+                button { class: "btn small primary", onclick: move |_| actions::start_build(app), if official { "Download update" } else { "Build update" } }
                 button { class: "btn small ghost", onclick: move |_| b.write().dismissed = true, "Later" }
             }
         }

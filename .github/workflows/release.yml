@@ -1,0 +1,134 @@
+name: Linux packages
+
+# Builds the Linux packages (.deb, .rpm and a tarball) on Ubuntu 22.04, so the
+# binary runs on distributions with glibc 2.35 or newer, then installs them on
+# other distributions and runs packaging/smoke.sh there (doctor, and the window
+# drawn on Xvfb). A tag `v*` publishes them as a GitHub release; a manual run
+# keeps them as the run's artifacts. See packaging/README.md.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - name: Install build tools and webview libraries
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            cmake ninja-build pkg-config clang libclang-dev libssl-dev libwebkit2gtk-4.1-dev \
+            libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev dpkg-dev file
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-deb
+            ~/.cargo/bin/cargo-generate-rpm
+            target
+          key: jammy-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: jammy-release-
+      - name: Build
+        run: cargo build --release --locked
+      - name: Packaging tools
+        run: |
+          command -v cargo-deb || cargo install cargo-deb --locked
+          command -v cargo-generate-rpm || cargo install cargo-generate-rpm --locked
+      - name: Packages
+        run: |
+          set -e
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          mkdir -p dist
+          cargo deb --no-build --output dist/
+          cargo generate-rpm --output dist/
+          DIR="llama-code-$VERSION"
+          mkdir -p "$DIR"
+          cp target/release/llama_code "$DIR/llama-code"
+          cp README.md LICENSE "$DIR/"
+          tar czf "dist/llama-code-$VERSION-linux-x86_64.tar.gz" "$DIR"
+          ls -la dist
+          ./target/release/llama_code doctor || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:22.04", kind: deb }
+          - { image: "ubuntu:24.04", kind: deb }
+          - { image: "debian:12", kind: deb }
+          - { image: "debian:13", kind: deb }
+          - { image: "fedora:latest", kind: dnf }
+          - { image: "opensuse/tumbleweed", kind: zypper }
+          - { image: "archlinux:latest", kind: tar }
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Install the package
+        run: |
+          set -e
+          case "${{ matrix.kind }}" in
+            deb)
+              apt-get update
+              apt-get install -y ./dist/llama-code_*.deb xvfb curl imagemagick ;;
+            dnf)
+              dnf install -y --nogpgcheck ./dist/llama-code-*.rpm xorg-x11-server-Xvfb curl ImageMagick ;;
+            zypper)
+              zypper --non-interactive install --allow-unsigned-rpm ./dist/llama-code-*.rpm xorg-x11-server-Xvfb curl ImageMagick ;;
+            tar)
+              pacman -Syu --noconfirm webkit2gtk-4.1 gtk3 xdotool openssl xorg-server-xvfb curl imagemagick
+              tar xzf dist/llama-code-*-linux-x86_64.tar.gz
+              install -m 755 llama-code-*/llama-code /usr/local/bin/llama-code ;;
+          esac
+      - name: Smoke test
+        run: bash packaging/smoke.sh llama-code "smoke-${{ strategy.job-index }}.png"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ strategy.job-index }}
+          path: smoke-*.png
+          if-no-files-found: ignore
+
+  release:
+    needs: [build, smoke]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "Llama Code ${GITHUB_REF_NAME#v}" --generate-notes

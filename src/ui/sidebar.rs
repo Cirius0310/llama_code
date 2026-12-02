@@ -9,7 +9,6 @@ use super::actions;
 use super::icons::{Icon, Spinner};
 use super::state::{ServerStatus, View, use_app};
 use super::widgets::{MenuItem, MenuSeparator, Popover};
-use crate::llama::build::short;
 use crate::session::SessionSummary;
 
 const PER_GROUP: usize = 5;
@@ -54,7 +53,7 @@ pub fn Sidebar() -> Element {
     let renaming = use_signal(|| None::<(String, String)>);
     let (pinned, groups) = group_sessions(&app.sessions.read(), &query.read(), &crate::scratch::root());
     let server = app.server.read().clone();
-    let installed = app.build.read().installed.clone();
+    let installed = app.build.read().installed_label();
     let tuning = app.tune.read().running();
     let (source, api_model, strata_model) = {
         let c = app.config.read();
@@ -172,7 +171,7 @@ pub fn Sidebar() -> Element {
                         span { class: "mono", "{strata_version.as_deref().unwrap_or(\"\")}" }
                     } else {
                         "llama.cpp "
-                        span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" }
+                        span { class: "mono", "{installed.as_deref().unwrap_or(\"not installed\")}" }
                     }
                 }
             }

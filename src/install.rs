@@ -129,9 +129,18 @@ fn refresh_caches(t: &Targets) {
     quiet("kbuildsycoca5", &["--noincremental"]);
 }
 
+/// Where distribution packages (.deb, .rpm) put the binary.
+pub const PACKAGED_BINARY: &str = "/usr/bin/llama-code";
+
 pub fn install() -> Result<()> {
     let t = Targets::user()?;
     let exe = std::env::current_exe()?;
+    // A copy in ~/.local/bin would hide the package's binary and its updates.
+    if exe == Path::new(PACKAGED_BINARY) {
+        println!("Llama Code is installed by your package manager: its launcher is in the application menu already.");
+        println!("To set up the Chrome extension, run `{APP_ID} setup-chrome` or use Settings → Web.");
+        return Ok(());
+    }
     let mut written = install_to(&exe, &t)?;
     refresh_caches(&t);
     // Chrome's side of "Your Chrome" (Settings > Web): the extension's files and
@@ -178,6 +187,13 @@ pub fn uninstall() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_launcher_matches_the_installed_one() {
+        // packaging/llama-code.desktop goes into the .deb and .rpm.
+        let packaged = include_str!("../packaging/llama-code.desktop");
+        assert_eq!(packaged, desktop_entry(Path::new(APP_ID)));
+    }
 
     #[test]
     fn installs_and_uninstalls_launcher() {

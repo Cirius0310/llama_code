@@ -56,8 +56,12 @@ pub struct Config {
     pub mode_before_plan: Option<PermissionMode>,
     pub recent_projects: Vec<PathBuf>,
     pub theme: String,
-    /// Check llama.cpp master for new commits on launch.
+    /// Check for a newer llama.cpp on launch (a release, or a commit on master when
+    /// it is built from source).
     pub check_updates_on_launch: bool,
+    /// How the app gets llama.cpp (Settings → llama.cpp). Unset: an official build,
+    /// unless the installed one was built here (`llama::build::method`).
+    pub llama_cpp_from: Option<LlamaFrom>,
     /// Ask the model for a short session title after the first exchange.
     pub auto_titles: bool,
     /// Session that was open when the app was last used (reopened on launch).
@@ -83,6 +87,17 @@ pub struct Config {
     pub openrouter: OpenRouterSettings,
     /// Strata, the app's own install of it (`crate::strata`, Settings → Strata).
     pub strata: StrataSettings,
+}
+
+/// Settings → llama.cpp → Get llama.cpp.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LlamaFrom {
+    /// ggml-org's official builds for this computer's GPU (`llama::release`).
+    #[serde(rename = "release")]
+    Release,
+    /// Compiled here from master (`llama::build::build_latest`).
+    #[serde(rename = "source")]
+    Source,
 }
 
 /// Settings → Model → Model source.
@@ -517,6 +532,7 @@ impl Default for Config {
             recent_projects: Vec::new(),
             theme: "dark".into(),
             check_updates_on_launch: true,
+            llama_cpp_from: None,
             auto_titles: true,
             last_session: None,
             window: None,

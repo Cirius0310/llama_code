@@ -3,7 +3,7 @@
 Settings → Model → **Model source** picks where the model runs:
 
 - **Local**: a GGUF model on this computer, run by llama.cpp's `llama-server`, which the app
-  builds itself.
+  downloads or builds itself.
 - **Strata**: a large mixture-of-experts model on this computer, shared between the
   graphics card, RAM and SSD.
 - **OpenRouter**: models on OpenRouter's servers, paid per token (some are free).
@@ -19,11 +19,25 @@ Only one of llama-server and Strata holds the GPU at a time: starting one stops 
 
 ### llama.cpp builds
 
-The app keeps a llama.cpp checkout and builds `master` for the GPU it finds: CUDA (the
-architecture comes from `nvidia-smi`), Vulkan, or the CPU. At launch it compares the
-installed commit with the latest and shows a banner when there is a newer one. Each build
-goes to its own folder and the previous one stays as a fallback; the server restarts on the
-new build with the next message. Settings → llama.cpp shows both commits, the build log and
+Settings → llama.cpp → **Get llama.cpp** picks how the app gets `llama-server`:
+
+- **Official build** (the default for new installs): llama.cpp's own release for the GPU it
+  finds. NVIDIA cards get the CUDA build with the newest CUDA version the driver supports
+  (from `nvidia-smi`; CUDA 13 builds need compute capability 7.5 or newer), with the CUDA
+  runtime beside it (an update keeps the runtime when the CUDA version is the same); AMD
+  and Intel cards with a Vulkan driver get the Vulkan build; otherwise the CPU build. Each
+  download is checked against GitHub's checksum, and `llama-server --version` must run
+  before it is used.
+- **Build from source**: a llama.cpp checkout, built from `master` for the GPU it finds:
+  CUDA (the architecture comes from `nvidia-smi`), Vulkan, or the CPU. It needs Git, CMake
+  and a compiler; when they are missing the banner says what to install and offers the
+  official build instead.
+
+An install that built llama.cpp before official builds existed keeps building it. At launch
+the app compares the installed build with the latest (release, or commit on `master`) and
+shows a banner when there is a newer one. Each build goes to its own folder and the previous
+one stays as a fallback; the server restarts on the new build with the next message.
+Settings → llama.cpp shows the installed and latest builds, the download or build log, and
 llama-server's log (also while a model is loading).
 
 ### Getting models

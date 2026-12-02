@@ -18,6 +18,7 @@ short version.
 | `src/openrouter.rs` | OpenRouter's key and model list |
 | `src/pty.rs` | Pseudo-terminals for the Terminal pane and interactive commands |
 | `assets/` | Stylesheet, icons, the Chrome extension |
+| `packaging/` | The packages' launcher, the smoke test; how releases are made |
 | `tests/gui.rs` | End-to-end tests of the real app |
 
 ## Checks
@@ -66,6 +67,14 @@ folders, and nothing touches your desktop, Chrome or installs. They need
 | `LLAMA_CODE_WEB_TRACE=1` | How each browser page load went |
 | `LLAMA_CODE_TUNE_TRACE=1` | Details of each auto-tune probe |
 | `LLAMA_CODE_LEGACY_DISPLAY=1` | XWayland with CPU drawing instead of native Wayland |
+| `LLAMA_CODE_GPU=none\|vulkan\|nvidia:<CUDA>:<compute>` | Stand-in for the graphics detection (e.g. `nvidia:13.0:8.9`) |
+| `LLAMA_CODE_LLAMA_RELEASES_URL` | Another list of llama.cpp releases (GitHub's JSON) |
+
+## Packages
+
+`.github/workflows/release.yml` builds the `.deb`, `.rpm` and tarball on Ubuntu 22.04,
+installs each on other distributions and runs `packaging/smoke.sh` there; a `v*` tag makes
+a GitHub release of them. See [packaging/README.md](../packaging/README.md).
 
 To update the installed app after a change:
 

@@ -911,6 +911,10 @@ select.input { appearance: none; -webkit-appearance: none; }
 .user-image { max-width: 240px; max-height: 200px; border-radius: 12px; border: 1px solid var(--line-2); object-fit: cover; cursor: zoom-in; }
 .user-image:hover { border-color: var(--faint); }
 .badge.subtle { color: var(--text-2); border-color: var(--line-2); }
+/* Settings → System: whether each requirement was found. */
+.badge.found { color: var(--green); border-color: var(--line-2); }
+.badge.missing { color: var(--red); border-color: var(--red); }
+.set-cmd { font-size: 13px; color: var(--text); background: var(--code-inline); border-radius: 5px; padding: 2px 6px; display: inline-block; margin-top: 4px; user-select: text; }
 .set-control { max-width: 62%; }
 .set-control .segmented { flex-wrap: wrap; justify-content: flex-end; }
 

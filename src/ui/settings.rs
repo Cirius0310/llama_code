@@ -10,7 +10,7 @@ use super::icons::Icon;
 use super::state::{AppState, ServerStatus, View, use_app, use_core};
 use crate::agent::permissions::{PermissionMode, rule_label};
 use crate::config::{
-    AUTO_CTX_MIN, BrowserMode, KV_CACHE_TYPES, ModelSource, Sampling, model_key,
+    AUTO_CTX_MIN, BrowserMode, KV_CACHE_TYPES, LlamaFrom, ModelSource, Sampling, model_key,
     recommended_sampling, recommended_sampling_no_thinking,
 };
 use crate::llama::build::{self, short};
@@ -28,6 +28,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("web", "Web", "globe"),
     ("images", "Images", "image"),
     ("permissions", "Permissions", "shield"),
+    ("system", "System", "laptop"),
 ];
 
 pub fn open(app: AppState, section: &'static str) {
@@ -81,6 +82,7 @@ pub fn SettingsDialog() -> Element {
                         if searching || section == "web" { WebSection { q: q.clone() } }
                         if searching || section == "images" { ImagesSection { q: q.clone() } }
                         if searching || section == "permissions" { PermissionsSection { q: q.clone() } }
+                        if searching || section == "system" { SystemSection { q: q.clone() } }
                     }
                 }
             }
@@ -161,7 +163,7 @@ fn GeneralSection(q: String) -> Element {
                 }
             }
         }
-        Row { title: "Check for llama.cpp updates on launch", desc: "Shows a banner when a newer llama.cpp commit is available.", q: q.clone(),
+        Row { title: "Check for llama.cpp updates on launch", desc: "Shows a banner when a newer llama.cpp is available.", q: q.clone(),
             Toggle { on: cfg.check_updates_on_launch, onchange: move |v| { config.write().check_updates_on_launch = v; app.save_config(); } }
         }
         Row { title: "Generate session titles", desc: "Ask the model for a short title after the first exchange. When off, sessions are named after their first message.", q: q.clone(),
@@ -1054,18 +1056,31 @@ fn LlamaSection(q: String) -> Element {
         .clone()
         .unwrap_or_else(|| "Detecting…".into());
     let mut build_sig = app.build;
+    let from = super::actions::llama_from(&app);
+    let official = from == LlamaFrom::Release;
     let installed = b
         .installed
         .as_deref()
         .map(short)
         .unwrap_or("not built")
         .to_string();
+    // A build made here, shown as before official builds; an official one by its tag.
+    let installed_desc = match &b.info {
+        Some(i) if i.release || official => i.describe(),
+        _ if official => "Not installed".to_string(),
+        _ => format!("Commit {installed} · {backend}"),
+    };
     let remote = b
         .remote
         .as_deref()
         .map(short)
         .unwrap_or("unknown")
         .to_string();
+    let release_desc = match (&b.remote_tag, &b.remote_what) {
+        (Some(tag), Some(what)) => format!("{tag} · {what}"),
+        (Some(tag), None) => tag.clone(),
+        _ => "Unknown (check for updates)".to_string(),
+    };
     let up_to_date = b.installed.is_some() && b.installed == b.remote;
     let mut logs = use_signal(Vec::<String>::new);
     let status = match &*app.server.read() {
@@ -1080,19 +1095,38 @@ fn LlamaSection(q: String) -> Element {
         }
         ServerStatus::Error(e) => format!("Error: {e}"),
     };
+    let downloaded = b.job == Some(LlamaFrom::Release) || (b.job.is_none() && official);
     rsx! {
         Heading { title: "llama.cpp", q: q.clone() }
-        Row { title: "Installed build", desc: "Commit {installed} · {backend}", q: q.clone(),
+        Row { title: "Get llama.cpp", desc: "Official builds come from llama.cpp's releases, made for your graphics card. Building from source needs Git, CMake, a C/C++ compiler and, for NVIDIA cards, the CUDA toolkit.", q: q.clone(),
+            div { class: "segmented", id: "llama-from",
+                for (f, label) in [(LlamaFrom::Release, "Official build"), (LlamaFrom::Source, "Build from source")] {
+                    button { key: "{label}", class: if f == from { "on" } else { "" }, disabled: b.building,
+                        onclick: move |_| super::actions::set_llama_from(app, f),
+                        "{label}"
+                    }
+                }
+            }
+        }
+        Row { title: "Installed build", desc: "{installed_desc}", q: q.clone(),
             button { class: "btn", disabled: b.checking, onclick: move |_| actions::check_updates(app),
                 if b.checking { "Checking…" } else { "Check for updates" }
             }
         }
-        Row { title: "Latest on master", desc: "Commit {remote}", q: q.clone(),
-            button { class: "btn primary", disabled: b.building, onclick: move |_| actions::start_build(app),
-                if b.building { "Building…" } else if up_to_date { "Rebuild" } else { "Build latest" }
+        if official {
+            Row { title: "Latest release", desc: "{release_desc}", q: q.clone(),
+                button { class: "btn primary", disabled: b.building, onclick: move |_| actions::start_build(app),
+                    if b.building { "Downloading…" } else if up_to_date { "Download again" } else { "Download latest" }
+                }
+            }
+        } else {
+            Row { title: "Latest on master", desc: "Commit {remote}", q: q.clone(),
+                button { class: "btn primary", disabled: b.building, onclick: move |_| actions::start_build(app),
+                    if b.building { "Building…" } else if up_to_date { "Rebuild" } else { "Build latest" }
+                }
             }
         }
-        Row { title: "Build log", desc: "Output of the last build.", q: q.clone(),
+        Row { title: if downloaded { "Download log" } else { "Build log" }, desc: if downloaded { "Output of the last download." } else { "Output of the last build." }, q: q.clone(),
             button { class: "btn", onclick: move |_| { let v = !build_sig.read().show_log; build_sig.write().show_log = v; },
                 if b.show_log { "Hide" } else { "Show" }
             }
@@ -1534,5 +1568,116 @@ fn WebSection(q: String) -> Element {
                 }
             }
         }
+    }
+}
+
+/// Settings → System: what the app needs from this system (`crate::doctor`, as
+/// `llama_code doctor` prints it) and the commands that install what is missing.
+#[component]
+fn SystemSection(q: String) -> Element {
+    use crate::doctor::{self, Check, Level};
+    let app = use_app();
+    let mut rev = use_signal(|| 0u32);
+    // nvidia-smi and the file checks take a moment: off the UI thread.
+    let report = use_resource(move || async move {
+        let _ = rev();
+        tokio::task::spawn_blocking(|| {
+            let gpus = crate::llama::gpu::detect();
+            (doctor::system_line(), gpus.describe(), doctor::checks(&gpus), doctor::Distro::detect())
+        })
+        .await
+        .ok()
+    });
+    let from = actions::llama_from(&app);
+    let checking = report.read().is_none();
+    let (system, graphics, checks, distro) = report.read().clone().flatten().unwrap_or_else(|| {
+        ("Checking…".to_string(), String::new(), Vec::new(), doctor::Distro::Other)
+    });
+    let this = if graphics.is_empty() { system } else { format!("{system}. Graphics: {graphics}.") };
+    let missing: Vec<Check> = checks.iter().filter(|c| !c.ok() && doctor::needed(c, from)).cloned().collect();
+    let extras: Vec<Check> = checks.iter().filter(|c| !c.ok() && c.level == Level::Optional).cloned().collect();
+    let command = |list: &[Check]| -> String {
+        doctor::install_command(&distro, list).unwrap_or_else(|| {
+            let names: Vec<&str> = list.iter().map(|c| c.name).collect();
+            format!("Install {} from your distribution's packages.", doctor::list(&names))
+        })
+    };
+    let (missing_cmd, extras_cmd) = (command(&missing), command(&extras));
+    let source_title = if from == LlamaFrom::Source {
+        "Building llama.cpp from source"
+    } else {
+        "Building llama.cpp from source (not in use)"
+    };
+    let groups = [("Needed", Level::Needed), (source_title, Level::SourceBuild), ("Optional", Level::Optional)];
+    rsx! {
+        Heading { title: "System", q: q.clone() }
+        Row { title: "This computer", desc: "{this}", q: q.clone(),
+            button { class: "btn", id: "system-recheck", disabled: checking, onclick: move |_| rev += 1,
+                if checking { "Checking…" } else { "Check again" }
+            }
+        }
+        if !missing.is_empty() && matches(&q, "Install what's missing", &missing_cmd) {
+            div { class: "set-row", id: "system-missing",
+                div { class: "set-text",
+                    div { class: "set-title", "Install what's missing" }
+                    div { class: "set-desc", code { class: "set-cmd", "{missing_cmd}" } }
+                }
+                div { class: "set-control", CopyText { text: missing_cmd.clone() } }
+            }
+        }
+        for (title, level) in groups {
+            Heading { title, q: q.clone() }
+            for c in checks.iter().filter(|c| c.level == level).cloned() {
+                {
+                    let (badge, label) = match (c.ok(), doctor::needed(&c, from)) {
+                        (true, _) => ("badge found", "Found"),
+                        (false, true) => ("badge missing", "Missing"),
+                        (false, false) => ("badge subtle", "Not installed"),
+                    };
+                    let desc = match &c.found {
+                        Some(f) => format!("{}. {f}", capitalize(c.purpose)),
+                        None => format!("{}.", capitalize(c.purpose)),
+                    };
+                    rsx! {
+                        Row { key: "{c.name}", title: c.name.to_string(), desc, q: q.clone(),
+                            span { class: "{badge}", "{label}" }
+                        }
+                    }
+                }
+            }
+        }
+        if !extras.is_empty() && matches(&q, "Optional extras", &extras_cmd) {
+            div { class: "set-row", id: "system-extras",
+                div { class: "set-text",
+                    div { class: "set-title", "Optional extras" }
+                    div { class: "set-desc", code { class: "set-cmd", "{extras_cmd}" } }
+                }
+                div { class: "set-control", CopyText { text: extras_cmd.clone() } }
+            }
+        }
+    }
+}
+
+/// A "Copy" button for a command shown beside it.
+#[component]
+fn CopyText(text: String) -> Element {
+    let mut copied = use_signal(|| false);
+    rsx! {
+        button { class: "btn",
+            onclick: move |_| {
+                let js = format!("navigator.clipboard.writeText({})", serde_json::to_string(&text).unwrap_or_default());
+                document::eval(&js);
+                copied.set(true);
+            },
+            if copied() { "Copied" } else { "Copy" }
+        }
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
     }
 }

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Llama Code
+GenericName=Coding Agent
+Comment=Local coding agent powered by llama.cpp
+Exec=llama-code
+Icon=llama-code
+Terminal=false
+Categories=Development;IDE;
+Keywords=llama;llm;ai;agent;code;
+StartupNotify=true
+StartupWMClass=llama-code

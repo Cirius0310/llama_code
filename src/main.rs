@@ -2,6 +2,7 @@ mod agent;
 mod cli;
 mod comfy;
 mod config;
+mod doctor;
 mod file_history;
 mod install;
 mod llama;

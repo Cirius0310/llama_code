@@ -5,7 +5,6 @@ use dioxus::prelude::*;
 use super::diff::{git_branch, git_changes};
 use super::tasks::{StopTask, short_duration};
 use crate::tools::tasks::{TaskStatus, registry};
-use crate::llama::build::short;
 use crate::tools::Display;
 use crate::ui::icons::Icon;
 use crate::ui::state::{Pane, ServerStatus, use_app};
@@ -102,7 +101,7 @@ pub fn InfoPane() -> Element {
     }
     let todos = session.todos.clone();
     let cost = session.cost;
-    let installed = app.build.read().installed.clone();
+    let installed = app.build.read().installed_label();
     // Strata's version; "not installed" only once its status was read.
     let strata_version = match app.strata.read().status.as_ref() {
         Some(s) if !s.installed() => "not installed".to_string(),
@@ -163,7 +162,7 @@ pub fn InfoPane() -> Element {
                     }
                 } else {
                     div { class: "info-row muted small", id: "info-engine", Icon { name: "llama", size: 17 }
-                        span { "llama.cpp " span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" } }
+                        span { "llama.cpp " span { class: "mono", "{installed.as_deref().unwrap_or(\"not installed\")}" } }
                     }
                 }
             }
