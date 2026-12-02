@@ -163,7 +163,20 @@ with an NVIDIA GPU.
   families together (providers in Strata's order: ISTA-DASLab, Coder, Unsloth, Gyro, Swift,
   NVFP4). `download.rs` runs `setup.py` with the plan's arguments, `--data-dir` and
   `--output jsonl` (one download at a time, Cancel stops its process group, a new start
-  resumes). Serving comes later.
+  resumes). Serving (`ModelSource::Strata`, `StrataSettings::model`/`models`: the chosen
+  installed model by Strata's id, its sampling and effort): `server.rs`'s `StrataHandle` (in
+  `Core::strata`, beside `Core::server`) runs `strata serve --config <run config> --port N
+  --output jsonl` as the app's own child (PDEATHSIG; its engine runs in a process group of its
+  own and ends by itself ~3 s after the server dies), waits for the `ready` event, reads
+  `/props` (llama-server's shape) and stops it with SIGTERM (drains). Strata's API is
+  llama-server's (streams `reasoning_content`, `timings`, usage), so `Api::Strata` differs from
+  `Api::Llama` only in effort (top-level `reasoning_effort`, `none` for the least) and the budget
+  (`reasoning_budget_tokens`, no message: Strata writes its own wrap-up); no `/tokenize`.
+  Effort levels by the run config's `arch` (`strata::effort_levels`): Inkling none…max (default
+  low), Hy4 none/high/max, the Qwen models none/low/medium/high (default high). Only one of
+  llama-server and Strata holds the GPU: `actions::start_strata` stops llama-server first, the
+  local path stops Strata first, `set_model_source` and "Unload model" stop both; GenerateImage
+  pauses either through `llama::server::Pausable`. `llama_code run --strata <id>`.
 - `src/models/`: Hugging Face search/downloads, GGUF metadata. A model used for the first time
   (`Config::set_up_selected_model`) copies the server settings of a model already set up with
   the same base model (`download::same_base_model`: same `gguf::ModelShape` and size within 5%,
@@ -316,8 +329,13 @@ reinstall the release build so the KDE menu launcher runs the new version.
   stand-in release (`LLAMA_CODE_STRATA_RELEASE_URL`, `serve_files`) with a fake Control
   (`FAKE_STRATA`, a shell script that logs each call and its environment);
   `strata_models_tab` installs a fake bundle directly (`install_fake_strata`: the launcher, the
-  system Python, `FAKE_STRATA_MCP` and `FAKE_STRATA_SETUP`). `strata_install_real` installs the
-  real release (about 700 MB) and reads its catalog only with `LLAMA_CODE_TEST_STRATA=1`.
+  system Python, `FAKE_STRATA_MCP`, `FAKE_STRATA_SETUP` and `FAKE_STRATA_SERVE`, which streams
+  scripted replies and logs requests); `strata_run`, `strata_pauses_for_images` use
+  `strata_model_setup`. `strata_install_real` installs the real release (about 700 MB) and reads
+  its catalog only with `LLAMA_CODE_TEST_STRATA=1`; `strata_and_llama_take_turns_real` runs a
+  real Strata model, the local test model, then Strata again, only with
+  `LLAMA_CODE_TEST_STRATA_DIR` (an app Strata folder with the model installed;
+  `LLAMA_CODE_TEST_STRATA_MODELS` its model folder; the dev one is `target/tmp/strata-dev`).
 - Auto-tune tests: `fake_tune_server` (Python; context and speeds follow how many layers its
   `-ot` names, slow while `$FAKE_TUNE_SLOW` exists) with the real model's layout;
   `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with

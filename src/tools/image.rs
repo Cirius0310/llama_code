@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Display, ToolContext, ToolOutput, tool};
 use crate::comfy::{self, workflow};
-use crate::llama::server::{ServerChange, ServerHandle, ServerInfo};
+use crate::llama::server::{Pausable, ServerChange, ServerInfo};
 
 /// What [`run`] reports while it works.
 #[derive(Debug, Clone, PartialEq)]
@@ -174,7 +174,7 @@ fn pause_status(s: &str) -> Option<String> {
 pub async fn run(
     args: &Value,
     ctx: &ToolContext,
-    server: Option<&ServerHandle>,
+    server: Option<&Pausable>,
     vision: bool,
     report: &(dyn Fn(Report) + Send + Sync),
 ) -> (ToolOutput, Option<ServerInfo>) {
@@ -213,7 +213,7 @@ pub async fn run(
     };
     let paused = match server {
         Some(s) => {
-            progress("Pausing llama-server to free the GPU".into());
+            progress(format!("Pausing {} to free the GPU", s.name()));
             let paused = s.suspend().await;
             if paused {
                 report(Report::Server(ServerChange::Paused));

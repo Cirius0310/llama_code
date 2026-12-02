@@ -29,15 +29,27 @@ pub fn InfoPane() -> Element {
         }
     }));
     let server = app.server.read().clone();
-    let (on_api, api_model) = {
+    let (on_api, api_model, on_strata, strata_model) = {
         let c = app.config.read();
-        (c.model_source == crate::config::ModelSource::OpenRouter, c.openrouter.model.clone())
+        (
+            c.model_source == crate::config::ModelSource::OpenRouter,
+            c.openrouter.model.clone(),
+            c.model_source == crate::config::ModelSource::Strata,
+            c.strata.model.clone(),
+        )
     };
     let (dot, server_text) = match &server {
         ServerStatus::Starting(s) if on_api => ("dot-busy", s.clone()),
         ServerStatus::Error(e) if on_api => ("dot-err", e.clone()),
         ServerStatus::Ready { model, .. } if on_api => ("dot-ok", model.clone()),
         _ if on_api => ("dot-idle", api_model.clone().unwrap_or_else(|| "No OpenRouter model chosen".into())),
+        ServerStatus::Stopped if on_strata => (
+            "dot-idle",
+            strata_model
+                .as_deref()
+                .map(|id| format!("{} · Strata idle", app.strata_title(id)))
+                .unwrap_or_else(|| "No Strata model chosen".into()),
+        ),
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
         ServerStatus::Starting(s) => ("dot-busy", s.clone()),
         ServerStatus::Ready { model, .. } => ("dot-ok", model.clone()),

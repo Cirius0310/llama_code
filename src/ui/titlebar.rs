@@ -29,10 +29,14 @@ pub fn TitleBar() -> Element {
     // Unloading is for a loaded model that no run is using.
     let running = *app.running.read();
     let loaded = matches!(*app.server.read(), ServerStatus::Ready { .. });
-    let local = app.config.read().model_source == crate::config::ModelSource::Local;
+    let source = app.config.read().model_source;
+    let local = source != crate::config::ModelSource::OpenRouter;
     let (can_unload, unload_tip) = match (running, loaded) {
         (true, _) => (false, "A run is using the model: stop it first"),
         (false, false) => (false, "No model is loaded"),
+        (false, true) if source == crate::config::ModelSource::Strata => {
+            (true, "Stop Strata to free the GPU and memory; the model loads again with the next message")
+        }
         (false, true) => (true, "Stop llama-server to free the GPU and memory; the model loads again with the next message"),
     };
     let title = match view {

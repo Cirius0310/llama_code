@@ -404,7 +404,21 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 pub async fn catalog(data_dir: &std::path::Path) -> Result<Catalog> {
     share_data_dir(data_dir)?;
     let v = super::mcp::call_once("strata_models", json!({}), TIMEOUT).await?;
-    Ok(parse_catalog(&v))
+    let cat = parse_catalog(&v);
+    *LAST.lock().unwrap() = Some(cat.clone());
+    Ok(cat)
+}
+
+/// The catalog read last (for model names where no catalog is at hand).
+static LAST: std::sync::Mutex<Option<Catalog>> = std::sync::Mutex::new(None);
+
+/// "Inkling-2-Mini SQ-15" for an installed model's id, from the catalog read last
+/// (the id until one was read).
+pub fn title(id: &str) -> String {
+    match LAST.lock().unwrap().as_ref() {
+        Some(c) => c.title_of(id),
+        None => id.to_string(),
+    }
 }
 
 /// The catalog and the installed models, read with one start of Strata's tools.
@@ -414,6 +428,7 @@ pub async fn read_all(data_dir: &std::path::Path) -> Result<(Catalog, Vec<Instal
     let mut mcp = super::mcp::Mcp::start(&c).await?;
     let cat = parse_catalog(&mcp.call("strata_models", json!({}), TIMEOUT).await?);
     let inst = parse_installed(&mcp.call("strata_status", json!({ "hardware": false }), TIMEOUT).await?);
+    *LAST.lock().unwrap() = Some(cat.clone());
     Ok((cat, inst))
 }
 

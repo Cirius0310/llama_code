@@ -24,6 +24,7 @@ pub mod control;
 pub mod download;
 pub mod install;
 pub mod mcp;
+pub mod server;
 
 use std::path::{Path, PathBuf};
 
@@ -137,6 +138,51 @@ pub fn plain_name(s: &str) -> bool {
 /// Held while Strata installs, updates or is removed: two of them never run at once,
 /// and Control's files never change under another of its commands.
 pub static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The `arch` an installed model's run config names (`inkling2_loop`, `hy4flash`,
+/// `qwen35moe`…), which decides the thinking levels its template takes.
+pub fn model_arch(id: &str) -> Option<String> {
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    let map = cache.get_or_insert_with(Default::default);
+    if let Some(a) = map.get(id) {
+        return a.clone();
+    }
+    let arch = std::fs::read_to_string(install_dir().join(format!("strata-{id}.json")))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("arch").and_then(Value::as_str).map(String::from));
+    if arch.is_some() {
+        map.insert(id.to_string(), arch.clone());
+    }
+    arch
+}
+
+/// The context an installed model was set up with (`--max-context` in its run config).
+pub fn model_context(id: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(install_dir().join(format!("strata-{id}.json"))).ok()?).ok()?;
+    let args = v.get("args")?.as_array()?;
+    let i = args.iter().position(|a| a.as_str() == Some("--max-context"))?;
+    args.get(i + 1)?.as_str()?.parse().ok()
+}
+
+/// The thinking levels Strata takes for a model of `arch`, in Strata's names, and
+/// the one it uses when a request names none. Inkling-2-Mini is trained with a
+/// number (Strata maps the names); Hy4-Flash's template knows no thinking, high and
+/// max; the Qwen models none, low, medium and high.
+pub fn effort_levels(arch: Option<&str>) -> (Vec<String>, String) {
+    let (levels, default): (&[&str], &str) = match arch {
+        Some(a) if a.starts_with("inkling") => (&["none", "minimal", "low", "medium", "high", "xhigh", "max"], "low"),
+        Some(a) if a.starts_with("hy4") => (&["none", "high", "max"], "high"),
+        _ => (&["none", "low", "medium", "high"], "high"),
+    };
+    (levels.iter().map(|l| l.to_string()).collect(), default.to_string())
+}
+
+/// [`effort_levels`] of the installed model `id`.
+pub fn effort_levels_of(id: Option<&str>) -> (Vec<String>, String) {
+    effort_levels(id.and_then(model_arch).as_deref())
+}
 
 /// The engine package this computer would start.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -351,6 +397,17 @@ mod tests {
             std::fs::write(comp.join("control/active.json"), text).unwrap();
             assert_eq!(control_in(comp), None, "{folder}");
         }
+    }
+
+    #[test]
+    fn thinking_levels_by_arch() {
+        let (l, d) = effort_levels(Some("inkling2_loop"));
+        assert_eq!(l, ["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(d, "low");
+        assert_eq!(effort_levels(Some("hy4flash")), (vec!["none".into(), "high".into(), "max".into()], "high".into()));
+        let (l, d) = effort_levels(Some("qwen35moe"));
+        assert_eq!((l.len(), d.as_str()), (4, "high"));
+        assert_eq!(effort_levels(None).1, "high");
     }
 
     #[test]

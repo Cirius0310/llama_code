@@ -570,7 +570,7 @@ fn ModelMenu() -> Element {
                 .unwrap_or_default()
         }
     });
-    let (source, current, api_model, mut api_recent, chosen_effort) = {
+    let (source, current, api_model, mut api_recent, chosen_effort, strata_model) = {
         let cfg = app.config.read();
         (
             cfg.model_source,
@@ -578,14 +578,25 @@ fn ModelMenu() -> Element {
             cfg.openrouter.model.clone(),
             cfg.openrouter.recent.clone(),
             cfg.effort(),
+            cfg.strata.model.clone(),
         )
     };
     let on_api = source == ModelSource::OpenRouter;
+    let on_strata = source == ModelSource::Strata;
+    // The installed Strata models (read at launch when Strata is installed).
+    let strata_models: Vec<(String, String)> = {
+        let m = app.strata_models.read();
+        m.installed
+            .iter()
+            .filter(|i| i.ready)
+            .map(|i| (i.id.clone(), m.catalog.as_ref().map(|c| c.title_of(&i.id)).unwrap_or_else(|| crate::strata::catalog::title(&i.id))))
+            .collect()
+    };
     // The model in use is listed even if it isn't among the recent ones.
     if let Some(m) = api_model.as_ref().filter(|m| !api_recent.contains(m)) {
         api_recent.insert(0, m.clone());
     }
-    let cur2 = current.clone().filter(|_| !on_api);
+    let cur2 = current.clone().filter(|_| !on_api && !on_strata);
     // Re-read when the selected model changes.
     let info = use_resource(use_reactive!(|cur2| {
         let p = cur2.clone();
@@ -603,14 +614,18 @@ fn ModelMenu() -> Element {
         .as_deref()
         .filter(|_| on_api)
         .and_then(crate::openrouter::cached_model);
-    let levels = match &api_info {
-        Some(m) => m.effort_levels(),
-        None if on_api => Vec::new(),
-        None => info.as_ref().map(|i| i.effort_levels.clone()).unwrap_or_default(),
+    // A Strata model's levels are Strata's for its kind.
+    let strata_levels = on_strata.then(|| crate::strata::effort_levels_of(strata_model.as_deref()));
+    let levels = match (&api_info, &strata_levels) {
+        (Some(m), _) => m.effort_levels(),
+        (None, Some((l, _))) => l.clone(),
+        (None, None) if on_api => Vec::new(),
+        (None, None) => info.as_ref().map(|i| i.effort_levels.clone()).unwrap_or_default(),
     };
-    let default_effort = match &api_info {
-        Some(m) => m.default_effort.clone(),
-        None => info.as_ref().and_then(|i| i.default_effort.clone()),
+    let default_effort = match (&api_info, &strata_levels) {
+        (Some(m), _) => m.default_effort.clone(),
+        (None, Some((_, d))) => Some(d.clone()),
+        (None, None) => info.as_ref().and_then(|i| i.default_effort.clone()),
     };
     let chosen = chosen_effort.filter(|e| levels.contains(e));
     // Qwen-style templates only switch thinking on or off.
@@ -622,6 +637,10 @@ fn ModelMenu() -> Element {
             .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(id).to_string())
     };
     let name = match (on_api, &api_model, &current) {
+        _ if on_strata => match strata_model.as_deref() {
+            Some(id) => strata_models.iter().find(|(i, _)| i == id).map(|(_, t)| t.clone()).unwrap_or_else(|| crate::strata::catalog::title(id)),
+            None => "Choose a model".into(),
+        },
         (true, Some(id), _) => api_name(id),
         (false, _, Some(p)) => split_quant(&model_alias(p)).0,
         _ => "Choose a model".into(),
@@ -630,7 +649,9 @@ fn ModelMenu() -> Element {
     let mut menu = app.menu;
     let list: Vec<download::LocalModel> = models.read().clone().unwrap_or_default();
     let n_local = list.len();
+    let n_strata = strata_models.len();
     let list_keys = list.clone();
+    let strata_keys: Vec<String> = strata_models.iter().map(|(id, _)| id.clone()).collect();
     let api_keys = api_recent.clone();
     let core_keys = core.clone();
     rsx! {
@@ -653,7 +674,10 @@ fn ModelMenu() -> Element {
                         if let Some(m) = list_keys.get(n - 1) {
                             actions::select_model(app, m.path.clone());
                             menu.set(None);
-                        } else if let Some(id) = api_keys.get(n - 1 - list_keys.len()) {
+                        } else if let Some(id) = strata_keys.get(n - 1 - list_keys.len()) {
+                            actions::use_strata_model(app, core_keys.clone(), id);
+                            menu.set(None);
+                        } else if let Some(id) = api_keys.get(n - 1 - list_keys.len() - strata_keys.len()) {
                             actions::use_openrouter_model(app, core_keys.clone(), id);
                             menu.set(None);
                         }
@@ -663,7 +687,7 @@ fn ModelMenu() -> Element {
                     {
                         let (n, q) = split_quant(&m.name);
                         let path: PathBuf = m.path.clone();
-                        let checked = !on_api && current.as_ref() == Some(&m.path);
+                        let checked = !on_api && !on_strata && current.as_ref() == Some(&m.path);
                         rsx! {
                             button { key: "{m.path.display()}", class: "model-row", title: "{m.path.display()} · {human_size(m.size)}",
                                 onclick: move |_| actions::select_model(app, path.clone()),
@@ -676,12 +700,33 @@ fn ModelMenu() -> Element {
                         }
                     }
                 }
-                if !api_recent.is_empty() {
+                if !strata_models.is_empty() {
                     if n_local > 0 { MenuSeparator {} }
+                    MenuHeading { label: "Strata" }
+                    for (j, (id, label)) in strata_models.into_iter().enumerate() {
+                        {
+                            let i = n_local + j;
+                            let checked = on_strata && strata_model.as_deref() == Some(id.as_str());
+                            let core = core.clone();
+                            let id2 = id.clone();
+                            rsx! {
+                                button { key: "strata:{id}", class: "model-row strata-model-row", title: "{label} with Strata",
+                                    onclick: move |_| actions::use_strata_model(app, core.clone(), &id2),
+                                    span { class: "model-row-name", "{label}" }
+                                    span { class: "model-row-right",
+                                        if checked { Icon { name: "check", size: 20 } } else if i < 9 { "{i + 1}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !api_recent.is_empty() {
+                    if n_local + n_strata > 0 { MenuSeparator {} }
                     MenuHeading { label: "OpenRouter" }
                     for (j, id) in api_recent.into_iter().enumerate() {
                         {
-                            let i = n_local + j;
+                            let i = n_local + n_strata + j;
                             let checked = on_api && api_model.as_deref() == Some(id.as_str());
                             let label = api_name(&id);
                             let core = core.clone();

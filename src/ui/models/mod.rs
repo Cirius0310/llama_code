@@ -26,6 +26,7 @@ pub fn ModelsView() -> Element {
     let start = match app.config.peek().model_source {
         ModelSource::Local => Tab::Local,
         ModelSource::OpenRouter => Tab::OpenRouter,
+        ModelSource::Strata => Tab::Strata,
     };
     let mut tab = use_signal(move || start);
     let t = tab();

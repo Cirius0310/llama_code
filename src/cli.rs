@@ -55,6 +55,9 @@ pub enum Command {
         /// one. The key comes from OPENROUTER_API_KEY or the app's settings.
         #[arg(long, conflicts_with = "model")]
         openrouter: Option<String>,
+        /// Use this installed Strata model (its id, as `strata models` lists it).
+        #[arg(long, conflicts_with_all = ["model", "openrouter"])]
+        strata: Option<String>,
     },
     /// Fetch and build the latest llama.cpp commit.
     Build,
@@ -263,7 +266,15 @@ pub async fn main(cmd: Command) -> Result<()> {
             image,
             effort,
             openrouter,
-        } => run_headless(prompt, cwd, model, &mode, image, effort, openrouter).await,
+            strata,
+        } => {
+            let remote = match (openrouter, strata) {
+                (Some(id), _) => Some(Remote::OpenRouter(id)),
+                (None, Some(id)) => Some(Remote::Strata(id)),
+                (None, None) => None,
+            };
+            run_headless(prompt, cwd, model, &mode, image, effort, remote).await
+        }
         Command::Build => {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let printer = tokio::spawn(async move {
@@ -594,6 +605,12 @@ pub async fn main(cmd: Command) -> Result<()> {
     }
 }
 
+/// A model the headless run uses instead of the local one.
+enum Remote {
+    OpenRouter(String),
+    Strata(String),
+}
+
 async fn run_headless(
     prompt: String,
     cwd: Option<PathBuf>,
@@ -601,16 +618,23 @@ async fn run_headless(
     mode: &str,
     images: Vec<PathBuf>,
     effort: Option<String>,
-    openrouter: Option<String>,
+    remote: Option<Remote>,
 ) -> Result<()> {
     let mut cfg = Config::load();
     if let Some(m) = model {
         cfg.model_path = Some(m);
         cfg.model_source = crate::config::ModelSource::Local;
     }
-    if let Some(id) = openrouter {
-        cfg.openrouter.model = Some(id);
-        cfg.model_source = crate::config::ModelSource::OpenRouter;
+    match remote {
+        Some(Remote::OpenRouter(id)) => {
+            cfg.openrouter.model = Some(id);
+            cfg.model_source = crate::config::ModelSource::OpenRouter;
+        }
+        Some(Remote::Strata(id)) => {
+            cfg.strata.model = Some(id);
+            cfg.model_source = crate::config::ModelSource::Strata;
+        }
+        None => {}
     }
     let local = cfg.model_source == crate::config::ModelSource::Local;
     let project = match cwd {
@@ -630,6 +654,8 @@ async fn run_headless(
         None
     };
     let handle = Arc::new(ServerHandle::default());
+    let strata_handle = Arc::new(crate::strata::server::StrataHandle::default());
+    let on_strata = cfg.model_source == crate::config::ModelSource::Strata;
     let mut ctx = ToolContext::new(project.clone());
     ctx.owner = "cli".into();
     // No saved session to delete it with: a temporary folder, left for the user
@@ -655,6 +681,12 @@ async fn run_headless(
             .ensure(spec, &ctx.cancel, |s| eprintln!("[server] {s}"))
             .await?
             .target(),
+        None if on_strata => {
+            let spec = crate::strata::server::StrataSpec::from_config(&cfg).ok_or_else(|| anyhow!("no Strata model chosen; pass --strata"))?;
+            let info = strata_handle.ensure(&spec, &ctx.cancel, |s| eprintln!("[strata] {s}")).await?;
+            eprintln!("[strata] {}: context {}, images {}", spec.id, info.n_ctx.map_or("?".into(), |n| n.to_string()), if info.vision { "yes" } else { "no" });
+            crate::strata::server::target(&info, &spec.id)
+        }
         None => {
             eprintln!("[openrouter] connecting");
             let t = crate::openrouter::connect(&cfg).await?;
@@ -718,7 +750,13 @@ async fn run_headless(
             always_allow: std::mem::take(&mut always_allow),
             mode: mode.clone(),
             ctx: ctx.clone(),
-            server: local.then(|| handle.clone()),
+            server: if local {
+                Some(crate::llama::server::Pausable::Llama(handle.clone()))
+            } else if on_strata {
+                Some(crate::llama::server::Pausable::Strata(strata_handle.clone()))
+            } else {
+                None
+            },
             images: cfg.images.enabled,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -928,6 +966,7 @@ async fn run_headless(
         eprintln!("[background task finished; continuing]");
     }
     handle.stop().await;
+    strata_handle.stop().await;
     if failed {
         bail!("agent run failed");
     }
@@ -1005,6 +1044,7 @@ async fn openrouter_command(action: OpenRouterCmd) -> Result<()> {
                 match cfg.model_source {
                     crate::config::ModelSource::Local => "local (llama.cpp)",
                     crate::config::ModelSource::OpenRouter => "OpenRouter",
+                    crate::config::ModelSource::Strata => "Strata",
                 }
             );
             println!("OpenRouter model: {}", cfg.openrouter.model.as_deref().unwrap_or("none"));

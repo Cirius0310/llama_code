@@ -56,11 +56,14 @@ pub fn Sidebar() -> Element {
     let server = app.server.read().clone();
     let installed = app.build.read().installed.clone();
     let tuning = app.tune.read().running();
-    let (source, api_model) = {
+    let (source, api_model, strata_model) = {
         let c = app.config.read();
-        (c.model_source, c.openrouter.model.clone())
+        (c.model_source, c.openrouter.model.clone(), c.strata.model.clone())
     };
     let on_api = source == crate::config::ModelSource::OpenRouter;
+    let on_strata = source == crate::config::ModelSource::Strata;
+    let strata_name = strata_model.as_deref().map(|id| app.strata_title(id));
+    let strata_version = app.strata.read().status.as_ref().and_then(|s| s.strata.clone());
     let api_name = api_model.as_deref().map(|id| {
         crate::openrouter::cached_model(id)
             .map(|m| m.short_name().to_string())
@@ -72,6 +75,12 @@ pub fn Sidebar() -> Element {
         ServerStatus::Error(_) if on_api => ("dot-err", "OpenRouter error".to_string()),
         ServerStatus::Ready { .. } if on_api => ("dot-ok", api_name.clone().unwrap_or_default()),
         _ if on_api => ("dot-idle", api_name.clone().unwrap_or_else(|| "No model chosen".into())),
+        // Strata: its model, and the server's state.
+        ServerStatus::Starting(_) if on_strata => ("dot-busy", "Starting Strata…".to_string()),
+        ServerStatus::Ready { model, .. } if on_strata => ("dot-ok", model.clone()),
+        ServerStatus::Paused { .. } if on_strata => ("dot-paused", "Paused for an image".to_string()),
+        ServerStatus::Error(_) if on_strata => ("dot-err", "Strata error".to_string()),
+        _ if on_strata => ("dot-idle", strata_name.clone().unwrap_or_else(|| "No Strata model chosen".into())),
         _ if tuning => ("dot-busy", "Auto-tuning…".to_string()),
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
         ServerStatus::Starting(_) => ("dot-busy", "Starting llama-server…".to_string()),
@@ -158,6 +167,9 @@ pub fn Sidebar() -> Element {
                 div { class: "side-footer-sub",
                     if on_api {
                         "OpenRouter"
+                    } else if on_strata {
+                        "Strata "
+                        span { class: "mono", "{strata_version.as_deref().unwrap_or(\"\")}" }
                     } else {
                         "llama.cpp "
                         span { class: "mono", "{installed.as_deref().map(short).unwrap_or(\"not built\")}" }

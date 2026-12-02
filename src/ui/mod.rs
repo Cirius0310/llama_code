@@ -87,6 +87,7 @@ fn App() -> Element {
     let core = use_context_provider(|| {
         Arc::new(Core {
             server: Default::default(),
+            strata: Default::default(),
             mode: Arc::new(Mutex::new(initial.permission_mode)),
             tool_ctx: Default::default(),
             term_ctx: Default::default(),

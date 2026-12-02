@@ -8288,6 +8288,7 @@ case "$*" in
     mkdir -p "$comp/engine" && echo "$want" > "$comp/engine/current"
     printf '{"schema_version": 1, "event": "phase", "phase": "done", "message": "Engine %s is installed and will be used on the next start", "component": "engine"}\n' "$want"
     echo '{"schema_version": 1, "ok": true, "results": [{"component": "engine", "status": "updated", "changed": true}], "exit_code": 0}' ;;
+  serve*) exec "$(dirname "$0")/../python/bin/python3" "$(dirname "$0")/../tools/fake_serve.py" "$@" ;;
   "components engine --output json")
     if [ -n "$have" ]; then
       printf '{"schema_version": 1, "ok": true, "usable": true, "problems": [], "engine": {"version": "%s", "backend": "cuda", "variant": "cuda13"}}\n' "$have"
@@ -8417,6 +8418,100 @@ ev(event="step", n=7, title="writing the start script")
 ev(event="done", exit_code=0, run_config=cfg)
 "#;
 
+/// A stand-in for `strata serve --config <run config> --port N --output jsonl`: its
+/// lifecycle events on stdout, Strata's status lines on stderr, llama-server's
+/// `/props`, and scripted streamed replies (LS, or GenerateImage when the prompt asks
+/// for an image, then a final answer), each request logged to
+/// `$FAKE_STRATA_REQUESTS`. While `$FAKE_STRATA_SLOW_START` exists it waits before
+/// it is ready.
+const FAKE_STRATA_SERVE: &str = r#"
+import json, os, signal, sys, time
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+a = sys.argv[1:]
+def arg(k):
+    return a[a.index(k) + 1]
+port, config = int(arg("--port")), arg("--config")
+cfg = json.load(open(config))
+model = os.path.basename(config)[len("strata-"):-len(".json")]
+ctx = int(cfg["args"][cfg["args"].index("--max-context") + 1])
+def out(**k):
+    print(json.dumps(dict(schema_version=1, at=time.time(), **k)), flush=True)
+def log(s):
+    with open(os.environ["FAKE_STRATA_LOG"], "a") as f:
+        f.write(s + "\n")
+log("serve %s port=%d no_acquire=%s" % (model, port, os.environ.get("STRATA_NO_ACQUIRE", "")))
+out(event="starting", model_id=model, pid=os.getpid())
+print("[strata] starting the engine: reading the model's weights ...", file=sys.stderr, flush=True)
+while os.path.exists(os.environ.get("FAKE_STRATA_SLOW_START", "/nonexistent")):
+    time.sleep(0.1)
+def stop(*_):
+    out(event="stopping", reason="sigterm")
+    out(event="stopped", reason="sigterm", drained=True, exit_code=0)
+    log("stopped %s" % model)
+    os._exit(0)
+signal.signal(signal.SIGTERM, stop)
+def text(m):
+    c = m.get("content")
+    return c if isinstance(c, str) else " ".join(p.get("text", "") for p in (c or []) if isinstance(p, dict))
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def send_json(self, v):
+        b = json.dumps(v).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/props":
+            self.send_json({"default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": True}, "total_slots": 1})
+        elif self.path == "/health":
+            self.send_json({"status": "ok", "family": "inkling2", "loaded": True})
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        with open(os.environ["FAKE_STRATA_REQUESTS"], "a") as f:
+            f.write(json.dumps(req) + "\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        def send(o):
+            self.wfile.write(("data: " + json.dumps(o) + "\n\n").encode())
+            self.wfile.flush()
+        def ch(delta, finish=None):
+            return {"id": "c", "object": "chat.completion.chunk", "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        msgs = req["messages"]
+        lu = max(i for i, m in enumerate(msgs) if m["role"] == "user")
+        if not req.get("tools"):
+            send(ch({"content": "Listing files"}))
+            finish = "stop"
+        elif any(m["role"] == "tool" for m in msgs[lu + 1:]):
+            send(ch({"reasoning_content": "That worked."}))
+            send(ch({"content": "Done: the folder has calc.py."}))
+            finish = "stop"
+        else:
+            send(ch({"reasoning_content": "Let me look."}))
+            if "image" in text(msgs[lu]).lower():
+                call = {"name": "GenerateImage", "arguments": json.dumps({"prompt": "A red square", "file_path": "red.png", "width": 64, "height": 64})}
+            else:
+                call = {"name": "LS", "arguments": json.dumps({"path": "."})}
+            send(ch({"tool_calls": [{"index": 0, "id": "call_%d" % len(msgs), "type": "function", "function": call}]}))
+            finish = "tool_calls"
+        last = ch({}, finish)
+        last["timings"] = {"prompt_n": 100, "prompt_per_second": 900.0, "predicted_n": 20, "predicted_per_second": 47.5, "draft_n": 0, "draft_n_accepted": 0}
+        send(last)
+        send({"id": "c", "object": "chat.completion.chunk", "model": model, "choices": [], "usage": {"prompt_tokens": 1200, "completion_tokens": 20, "total_tokens": 1220}})
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+out(event="ready", api_url="http://127.0.0.1:%d" % port, bound_port=port, model_id=model, model_state="ready", api_state="ready")
+print("ready: http://127.0.0.1:%d/v1  (context %d tokens, images on)" % (port, ctx), file=sys.stderr, flush=True)
+srv.serve_forever()
+"#;
+
 /// A fake Control bundle in `dir/bundle`: the `strata` launcher, its Python (the
 /// system's), the tool server and setup.
 fn fake_strata_bundle(dir: &Path) -> PathBuf {
@@ -8433,6 +8528,7 @@ fn fake_strata_bundle(dir: &Path) -> PathBuf {
     std::os::unix::fs::symlink(std::fs::canonicalize(&python).unwrap(), bundle.join("python/bin/python3")).unwrap();
     std::fs::write(bundle.join("tools/strata_mcp.py"), FAKE_STRATA_MCP).unwrap();
     std::fs::write(bundle.join("setup.py"), FAKE_STRATA_SETUP).unwrap();
+    std::fs::write(bundle.join("tools/fake_serve.py"), FAKE_STRATA_SERVE).unwrap();
     std::fs::write(bundle.join("VERSION"), "0.1.99\n").unwrap();
     bundle
 }
@@ -8770,6 +8866,11 @@ fn strata_models_tab() {
     assert!(text("#strata-installed").contains("976.6 KB · 32K context"));
     assert!(text("#strata-summary").contains("1 model · 976.6 KB"));
     assert!(text(&row("inkling-2-mini", "SQ-15")).contains("Installed"));
+    // "Use" makes it the model, and Strata the source.
+    h.click("#strata-installed .row[data-id='inkling-2-mini-sq-15'] .strata-use");
+    h.wait_js("active", "document.querySelector(\"#strata-installed .row[data-id='inkling-2-mini-sq-15']\")?.classList.contains('active')", 5);
+    assert_eq!(h.config()["model_source"].as_str(), Some("strata"));
+    assert_eq!(h.config()["strata"]["model"].as_str(), Some("inkling-2-mini-sq-15"));
     // setup ran with Strata's plan, into the model folder, allowed to download; the
     // model folder went into Strata's settings file for its tools.
     let calls = std::fs::read_to_string(&log).unwrap();
@@ -8818,4 +8919,238 @@ fn strata_models_tab() {
     h.wait_js("deleted", "!document.querySelector(\"#strata-installed .row[data-id='inkling-2-mini-sq-15']\")", 15);
     assert!(!models.join("models/inkling-2-mini-SQ-15.strata").exists());
     assert!(text("#strata-summary").contains("1 model"), "Q2_0 stays");
+}
+
+/// Strata installed (a fake bundle) with the installed model `inkling-2-mini-sq-15`
+/// (Inkling-2-Mini SQ-15, 32K context) chosen as the model: the environment, the
+/// config's top keys and its `[strata]` table, and the request log.
+fn strata_model_setup(dir: &Path, extra_env: &[(&'static str, String)]) -> (&'static [(&'static str, &'static str)], &'static str, &'static str, PathBuf, PathBuf, PathBuf) {
+    let strata = dir.join("strata");
+    install_fake_strata(dir, &strata);
+    let models = dir.join("strata-models");
+    std::fs::create_dir_all(models.join("models")).unwrap();
+    let file = models.join("models/Inkling-2-Mini-SQ-15.strata");
+    std::fs::write(&file, b"x").unwrap();
+    std::fs::create_dir_all(strata.join("install")).unwrap();
+    std::fs::write(
+        strata.join("install/strata-inkling-2-mini-sq-15.json"),
+        serde_json::json!({"arch": "inkling2_loop", "args": ["--native", file, "--max-context", "32768"],
+            "model_name": "inkling-2-mini-sq-15", "context": 32768, "bytes": 1, "file": file})
+        .to_string(),
+    )
+    .unwrap();
+    let log = dir.join("fake-strata.log");
+    let requests = dir.join("requests.jsonl");
+    let slow = dir.join("slow-start");
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let mut env = vec![
+        ("LLAMA_CODE_STRATA_DIR", leak(strata.display().to_string())),
+        ("FAKE_STRATA_LOG", leak(log.display().to_string())),
+        ("FAKE_STRATA_REQUESTS", leak(requests.display().to_string())),
+        ("FAKE_STRATA_SLOW_START", leak(slow.display().to_string())),
+        ("FAKE_STRATA_GO", leak(dir.join("go").display().to_string())),
+    ];
+    for (k, v) in extra_env {
+        env.push((k, leak(v.clone())));
+    }
+    let env: &'static [(&'static str, &'static str)] = Box::leak(env.into_boxed_slice());
+    let config = leak(format!(
+        "[strata]\ndata_dir = {:?}\nauto_update = false\nmodel = \"inkling-2-mini-sq-15\"\n",
+        models.display().to_string()
+    ));
+    (env, "model_source = \"strata\"", config, log, requests, slow)
+}
+
+fn read_jsonl(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// A run on a Strata model (a fake Strata): the composer names the model and its
+/// default effort, the run starts Strata and shows its status lines, the agent uses
+/// tools and answers; requests carry Strata's fields (effort as `reasoning_effort`,
+/// the thinking budget), Inkling-2-Mini's levels are offered, the sidebar shows
+/// Strata, and "Unload model" stops Strata.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn strata_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, top, config, log, requests, slow) = strata_model_setup(dir.path(), &[]);
+    let Some(h) = Harness::start("strata-run", Opts { env, top, config, ..Default::default() }) else {
+        return;
+    };
+    let text = |sel: &str| h.js(&format!("return document.querySelector({})?.textContent ?? '';", Value::from(sel))).as_str().unwrap_or_default().to_string();
+    h.wait_js("model named", "document.querySelector('#model-btn')?.textContent === 'Inkling-2-Mini SQ-15Low'", 15);
+    assert_eq!(text(".side-footer-text"), "Inkling-2-Mini SQ-15");
+    assert_eq!(text(".side-footer-sub"), "Strata 0.2.99");
+    h.screenshot("idle");
+
+    // Strata starts for the run; its status lines show meanwhile.
+    std::fs::write(&slow, "").unwrap();
+    h.send_prompt("List the files here.");
+    h.wait_js("starting", "document.querySelector('.side-footer-text')?.textContent === 'Starting Strata…'", 15);
+    h.wait_js("status line", "document.querySelector('.transcript')?.textContent.includes(\"Starting the engine: reading the model's weights ...\")", 10);
+    h.screenshot("starting");
+    std::fs::remove_file(&slow).unwrap();
+    h.wait_idle(30);
+    assert!(text(".transcript").contains("Done: the folder has calc.py."), "{}", text(".transcript"));
+    assert_eq!(text(".side-footer-text"), "Inkling-2-Mini SQ-15");
+    assert!(h.js_bool("document.querySelector('.side-footer .dot').classList.contains('dot-ok')"));
+    let reqs: Vec<Value> = read_jsonl(&requests).into_iter().filter(|r| r.get("tools").is_some()).collect();
+    assert_eq!(reqs.len(), 2, "LS, then the answer");
+    assert_eq!(reqs[0]["model"], "inkling-2-mini-sq-15");
+    assert!(reqs[0].get("chat_template_kwargs").is_none() && reqs[0].get("reasoning_budget_message").is_none(), "llama.cpp's fields aren't Strata's");
+    assert!(reqs[0].get("reasoning_effort").is_none(), "the model's default effort");
+    assert!(reqs[0]["reasoning_budget_tokens"].as_u64().is_some(), "a thinking budget");
+    let serve = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(serve.lines().filter(|l| l.starts_with("serve inkling-2-mini-sq-15")).count(), 1, "{serve}");
+    assert!(serve.contains("no_acquire=1"), "serving never downloads: {serve}");
+    h.screenshot("answered");
+
+    // Inkling-2-Mini's levels; High goes to Strata as `reasoning_effort`.
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    assert!(h.js_bool("[...document.querySelectorAll('.model-menu-keys .menu-heading')].some(e => e.textContent === 'Strata')") || text(".model-menu-keys").contains("Strata"));
+    assert!(h.js_bool("!!document.querySelector('.strata-model-row svg')"), "checked");
+    let levels = h.js("return [...document.querySelectorAll('.submenu .model-row-name')].map(e => e.textContent);");
+    assert_eq!(levels, serde_json::json!(["None", "Minimal", "Low", "Medium", "High", "Extra high", "Max"]));
+    h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
+    h.wait_js("effort flyout", "getComputedStyle(document.querySelector('.submenu')).display !== 'none'", 5);
+    h.screenshot("effort-menu");
+    h.click_text(".submenu .model-row", "High");
+    h.wait_js("menu closed", "!document.querySelector('.model-menu-keys')", 5);
+    assert_eq!(h.config()["strata"]["models"]["inkling-2-mini-sq-15"]["effort"].as_str(), Some("high"));
+    h.send_prompt("List them again.");
+    h.wait_idle(30);
+    let reqs: Vec<Value> = read_jsonl(&requests).into_iter().filter(|r| r.get("tools").is_some()).collect();
+    assert_eq!(reqs.last().unwrap()["reasoning_effort"], "high");
+    let serve = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(serve.lines().filter(|l| l.starts_with("serve inkling")).count(), 1, "the server is reused");
+
+    // Settings → Model: Strata is the source, the model chosen; llama.cpp's
+    // settings don't apply.
+    h.click_text(".side-item", "Settings");
+    h.click_text(".settings-nav-item", "Model");
+    h.wait_js("model section", "!!document.getElementById('strata-model')", 10);
+    assert_eq!(text("#model-source button.on"), "Strata");
+    assert_eq!(text("#strata-model"), "Inkling-2-Mini SQ-15");
+    assert!(text(".settings-content").contains("Inkling-2-Mini SQ-15 · 32768 tokens of context · reads images"), "{}", text(".settings-content"));
+    assert!(!h.js_bool("[...document.querySelectorAll('.settings-nav-item')].some(b => b.textContent.trim() === 'llama.cpp')"));
+    h.screenshot("settings");
+    h.click(".settings-modal .modal-head .tb-btn[title=Close]");
+    h.wait_js("settings closed", "!document.querySelector('.settings-modal')", 5);
+
+    // Unload model: Strata stops and lets go of the GPU.
+    h.click(".tb-btn[title=More]");
+    h.wait_js("more menu", "!!document.querySelector('[data-menu=more-menu]')", 5);
+    h.click_text("[data-menu=more-menu] .menu-item", "Unload model");
+    h.wait_js("stopped", "document.querySelector('.side-footer .dot')?.classList.contains('dot-idle')", 15);
+    let t = Instant::now();
+    while !std::fs::read_to_string(&log).unwrap().contains("stopped inkling-2-mini-sq-15") {
+        assert!(t.elapsed() < Duration::from_secs(10), "Strata wasn't stopped");
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// GenerateImage with a Strata model (a fake Strata and a fake ComfyUI): Strata is
+/// paused for the image and comes back on its port, and the run goes on.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn strata_pauses_for_images() {
+    let png = png_sized(64, 64, "red");
+    let (comfy, _calls) = fake_comfy(3, 100, png.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let (env, top, config, log, requests, _slow) =
+        strata_model_setup(dir.path(), &[("LLAMA_CODE_COMFY_URL", format!("http://127.0.0.1:{comfy}"))]);
+    let config: &'static str = Box::leak(format!("{config}\n[images]\nenabled = true\n").into_boxed_str());
+    let Some(h) = Harness::start("strata-image", Opts { env, top, config, mode: "bypass", ..Default::default() }) else {
+        return;
+    };
+    h.wait_js("model named", "document.querySelector('#model-btn')?.textContent.startsWith('Inkling-2-Mini SQ-15')", 15);
+    h.send_prompt("Make an image of a red square.");
+    h.wait_idle(60);
+    assert_eq!(std::fs::read(h.project.join("red.png")).unwrap(), png);
+    let serve = std::fs::read_to_string(&log).unwrap();
+    let events: Vec<&str> = serve.lines().filter(|l| l.starts_with("serve inkling") || l.starts_with("stopped ")).collect();
+    assert_eq!(events.len(), 3, "started, paused for the image, started again: {serve}");
+    assert!(events[1].starts_with("stopped "), "{serve}");
+    let port = |l: &str| l.split("port=").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    assert_eq!(port(events[0]), port(events[2]), "back on its port");
+    let reqs: Vec<Value> = read_jsonl(&requests).into_iter().filter(|r| r.get("tools").is_some()).collect();
+    assert_eq!(reqs.len(), 2, "the run went on after the image");
+    let tool = reqs[1]["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap().to_string();
+    assert!(tool.contains("data:image/png;base64,"), "the image went to the model");
+    assert!(h.js_bool("document.querySelector('.transcript').textContent.includes('Done: the folder has calc.py.')"));
+    h.screenshot("done");
+}
+
+/// The real Strata and the real llama-server take turns on the GPU: a run on a
+/// Strata model (`LLAMA_CODE_TEST_STRATA_DIR`: an app Strata folder with
+/// `LLAMA_CODE_TEST_STRATA_MODEL`, default `inkling-2-mini-sq-15`, installed into
+/// `LLAMA_CODE_TEST_STRATA_MODELS`), then on the local test model (Strata is stopped
+/// first), then on Strata again (llama-server is stopped first). Only with
+/// `LLAMA_CODE_TEST_STRATA_DIR` set.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn strata_and_llama_take_turns_real() {
+    let Ok(strata_dir) = std::env::var("LLAMA_CODE_TEST_STRATA_DIR") else {
+        eprintln!("skipping strata_and_llama_take_turns_real: set LLAMA_CODE_TEST_STRATA_DIR");
+        return;
+    };
+    let id = std::env::var("LLAMA_CODE_TEST_STRATA_MODEL").unwrap_or_else(|_| "inkling-2-mini-sq-15".into());
+    let models = std::env::var("LLAMA_CODE_TEST_STRATA_MODELS").unwrap_or_default();
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([("LLAMA_CODE_STRATA_DIR", leak(strata_dir))]));
+    let config = leak(format!("[strata]\ndata_dir = {models:?}\nauto_update = false\nmodel = {id:?}\n"));
+    let Some(h) = Harness::start(
+        "strata-turns",
+        Opts { with_model: true, server: Server::Own, mode: "bypass", env, top: "model_source = \"strata\"", config, ..Default::default() },
+    ) else {
+        return;
+    };
+    // Strata's engines: the Qwen engine (`strata`) or a model shape's (`strata-inkling`…).
+    let engines = || {
+        let out = Command::new("pgrep").args(["-af", "/components/(engine|shapes)/"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.contains("python")).map(String::from).collect::<Vec<_>>()
+    };
+    let llama = || {
+        let out = Command::new("ps").args(["-C", "llama-server", "-o", "pid=,stat="]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.contains('Z')).count()
+    };
+    let reply = |h: &Harness| h.js("return [...document.querySelectorAll('.transcript .md')].pop()?.textContent ?? '';").as_str().unwrap_or_default().to_string();
+    h.wait_js("strata model", "document.querySelector('#model-btn')?.textContent.length > 0 && document.querySelector('.strata-model-row, #model-btn')", 15);
+    std::fs::write(h.project.join("notes.txt"), "the secret word is heliotrope\n").unwrap();
+
+    h.send_prompt("Read notes.txt and tell me the secret word. Answer with the word only.");
+    h.wait_idle(300);
+    assert!(reply(&h).to_lowercase().contains("heliotrope"), "Strata's answer: {}", reply(&h));
+    assert!(!engines().is_empty(), "Strata's engine runs");
+    assert_eq!(llama(), 0, "no llama-server meanwhile");
+    h.screenshot("strata");
+
+    // The local model: Strata lets go of the GPU first.
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    let local = h.model.clone().unwrap().display().to_string();
+    h.click(&format!(".model-menu-keys .model-row[title^={}]", Value::from(local)));
+    h.wait_js("local", "!document.querySelector('.model-menu-keys')", 5);
+    h.send_prompt("Say only the word: blue.");
+    h.wait_idle(300);
+    assert!(reply(&h).to_lowercase().contains("blue"), "llama-server's answer: {}", reply(&h));
+    assert!(engines().is_empty(), "Strata stopped for llama-server: {:?}", engines());
+    assert!(llama() > 0);
+
+    // Back to Strata: llama-server lets go first.
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    h.click(".model-menu-keys .strata-model-row");
+    h.send_prompt("Say only the word: green.");
+    h.wait_idle(300);
+    assert!(reply(&h).to_lowercase().contains("green"), "Strata's answer: {}", reply(&h));
+    assert_eq!(llama(), 0, "llama-server stopped for Strata");
+    assert!(!engines().is_empty());
+    h.screenshot("strata-again");
 }

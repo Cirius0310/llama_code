@@ -11,7 +11,7 @@ use crate::models::download::{disk_free, human_size};
 use crate::strata::catalog::{Build, Catalog, Group, Plan, RemovePlan};
 use crate::ui::actions;
 use crate::ui::icons::Icon;
-use crate::ui::state::{ModelDownload, use_app};
+use crate::ui::state::{ModelDownload, use_app, use_core};
 use crate::ui::widgets::open_external;
 
 /// A question the tab asks before acting.
@@ -190,11 +190,17 @@ fn DownloadRow() -> Element {
 #[component]
 fn InstalledModels() -> Element {
     let app = use_app();
+    let core = use_core();
     let m = app.strata_models.read().clone();
+    let (chosen, on_strata) = {
+        let c = app.config.read();
+        (c.strata.model.clone(), c.model_source == crate::config::ModelSource::Strata)
+    };
+    let running = *app.running.read();
     let mut confirm = use_context::<Signal<Option<Confirm>>>();
     let Some(cat) = m.catalog.clone() else { return rsx! {} };
     rsx! {
-        SectionHead { title: "Installed" }
+        SectionHead { title: "Installed", note: if m.installed.is_empty() { String::new() } else { "Listed in the composer's model menu".to_string() } }
         div { class: "mp-box rows", id: "strata-installed",
             if m.installed.is_empty() {
                 div { class: "mp-empty muted", "No Strata models yet. Download one below." }
@@ -211,10 +217,13 @@ fn InstalledModels() -> Element {
                     }
                     let facts = facts.join(" · ");
                     let removing = m.removing.as_deref() == Some(i.id.as_str());
+                    let active = on_strata && chosen.as_deref() == Some(i.id.as_str());
                     let id = i.id.clone();
+                    let use_id = i.id.clone();
                     let t = title.clone();
+                    let core = core.clone();
                     rsx! {
-                        div { key: "{i.id}", class: "row", "data-id": "{i.id}",
+                        div { key: "{i.id}", class: if active { "row active" } else { "row" }, "data-id": "{i.id}",
                             div { class: "row-main",
                                 div { class: "row-title", span { class: "mp-name", "{title}" } }
                                 if i.ready {
@@ -224,10 +233,20 @@ fn InstalledModels() -> Element {
                                 }
                             }
                             if i.images { span { class: "tag", title: "Reads images", "Vision" } }
+                            if active {
+                                span { class: "badge", "Active" }
+                            } else if i.ready {
+                                button { class: "btn small primary strata-use", disabled: running,
+                                    title: if running { "Available when no run is active" } else { "Run chats on this model" },
+                                    onclick: move |_| actions::use_strata_model(app, core.clone(), &use_id),
+                                    "Use"
+                                }
+                            }
                             if removing {
                                 span { class: "muted small", "Deleting…" }
                             } else {
-                                button { class: "mp-x strata-delete", title: "Delete…", disabled: m.removing.is_some(),
+                                button { class: "mp-x strata-delete", title: if active && running { "A run is using it" } else { "Delete…" },
+                                    disabled: m.removing.is_some() || (active && running),
                                     onclick: move |_| {
                                         confirm.set(Some(Confirm::Remove { id: id.clone(), title: t.clone(), plan: None }));
                                         let id = id.clone();
@@ -434,6 +453,7 @@ fn split_license(l: &str) -> (String, Option<String>) {
 #[component]
 fn ConfirmDialog() -> Element {
     let app = use_app();
+    let core = use_core();
     let mut confirm = use_context::<Signal<Option<Confirm>>>();
     let Some(c) = confirm() else { return rsx! {} };
     let mut close = move || confirm.set(None);
@@ -528,7 +548,7 @@ fn ConfirmDialog() -> Element {
                     button { class: "btn", onclick: move |_| close(), "Cancel" }
                     button { class: "btn danger-fill", id: "strata-confirm-delete", disabled: !ok,
                         onclick: move |_| {
-                            actions::strata_remove_model(app, id.clone());
+                            actions::strata_remove_model(app, core.clone(), id.clone());
                             close();
                         },
                         "Delete"

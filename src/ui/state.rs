@@ -20,6 +20,8 @@ use crate::tools::ToolContext;
 /// Non-reactive state shared with background tasks.
 pub struct Core {
     pub server: Arc<ServerHandle>,
+    /// The app's Strata server, when Strata is the model source.
+    pub strata: Arc<crate::strata::server::StrataHandle>,
     /// Permission mode read by running agents (can change mid-run).
     pub mode: Arc<Mutex<PermissionMode>>,
     /// Tool contexts per session (keeps Bash cwd and todos between turns).
@@ -149,6 +151,13 @@ pub enum ServerStatus {
 /// picked the last time; `None` for an automatic size never seen yet.
 pub fn ctx_window(server: &ServerStatus, cfg: &Config) -> Option<(u64, bool)> {
     use crate::config::CtxGuess;
+    if cfg.model_source == crate::config::ModelSource::Strata {
+        // The context the model was set up with, until the server reports it.
+        return match server {
+            ServerStatus::Ready { n_ctx: Some(n), .. } | ServerStatus::Paused { n_ctx: Some(n), .. } => Some((*n, true)),
+            _ => crate::strata::model_context(cfg.strata.model.as_deref()?).map(|n| (n, true)),
+        };
+    }
     if cfg.model_source == crate::config::ModelSource::OpenRouter {
         // The model's window (or the user's limit), from OpenRouter's list.
         return match server {
@@ -560,6 +569,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// "Inkling-2-Mini SQ-15" for an installed Strata model's id, from Strata's
+    /// catalog (re-rendered when the catalog is read).
+    pub fn strata_title(&self, id: &str) -> String {
+        match self.strata_models.read().catalog.as_ref() {
+            Some(c) => c.title_of(id),
+            None => crate::strata::catalog::title(id),
+        }
+    }
+
     /// A run is active in some session.
     pub fn busy(&self) -> bool {
         self.live.peek().is_some()
@@ -653,6 +671,7 @@ mod tests {
     fn core() -> Core {
         Core {
             server: Default::default(),
+            strata: Default::default(),
             mode: Arc::new(Mutex::new(PermissionMode::Ask)),
             tool_ctx: Default::default(),
             term_ctx: Default::default(),

@@ -687,6 +687,11 @@ impl ServerHandle {
         guard
     }
 
+    /// A server of the app's is running or loading (a paused one isn't).
+    pub fn busy(&self) -> bool {
+        self.loading.lock().unwrap().is_some() || self.inner.try_lock().map_or(true, |g| g.is_some())
+    }
+
     /// Stop the server, cancelling a load in progress.
     pub async fn stop(&self) {
         if let Some(c) = self.loading.lock().unwrap().take() {
@@ -1002,5 +1007,38 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         );
         assert_eq!(image_min_tokens(Some("gemma3"), ""), None);
         assert_eq!(image_min_tokens(None, ""), None);
+    }
+}
+
+/// A model server of the app's own that GenerateImage may pause to free the GPU.
+#[derive(Clone)]
+pub enum Pausable {
+    Llama(Arc<ServerHandle>),
+    Strata(Arc<crate::strata::server::StrataHandle>),
+}
+
+impl Pausable {
+    /// Its name in status lines.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Pausable::Llama(_) => "llama-server",
+            Pausable::Strata(_) => "Strata",
+        }
+    }
+
+    /// Stop it to free the GPU; `false` when nothing was running.
+    pub async fn suspend(&self) -> bool {
+        match self {
+            Pausable::Llama(s) => s.suspend().await,
+            Pausable::Strata(s) => s.suspend().await,
+        }
+    }
+
+    /// Bring back what [`suspend`](Self::suspend) stopped.
+    pub async fn resume(&self, cancel: &CancellationToken, status: impl Fn(String)) -> Result<Option<ServerInfo>> {
+        match self {
+            Pausable::Llama(s) => s.resume(cancel, status).await,
+            Pausable::Strata(s) => s.resume(cancel, status).await,
+        }
     }
 }

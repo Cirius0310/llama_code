@@ -16,6 +16,9 @@ pub enum Api {
     Llama,
     /// OpenRouter's chat completions API (`crate::openrouter`).
     OpenRouter,
+    /// The app's Strata server (`crate::strata::server`): llama-server's API, with
+    /// effort and thinking budget as Strata names them.
+    Strata,
 }
 
 /// Where requests go, and as which model.
@@ -57,9 +60,19 @@ impl Endpoint {
         }
     }
 
+    /// The app's Strata server at `base_url`, serving the installed model `id`.
+    pub fn strata(base_url: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            api: Api::Strata,
+            base_url: base_url.into(),
+            model: id.into(),
+            ..Default::default()
+        }
+    }
+
     fn chat_url(&self) -> String {
         match self.api {
-            Api::Llama => format!("{}/v1/chat/completions", self.base_url),
+            Api::Llama | Api::Strata => format!("{}/v1/chat/completions", self.base_url),
             Api::OpenRouter => format!("{}/chat/completions", self.base_url),
         }
     }
@@ -69,6 +82,7 @@ impl Endpoint {
         match self.api {
             Api::Llama => "llama-server",
             Api::OpenRouter => "OpenRouter",
+            Api::Strata => "Strata",
         }
     }
 
@@ -194,7 +208,7 @@ impl ChatMessage {
             obj.remove("kind");
             let from_openrouter = self.reasoning_details.is_some();
             match api {
-                Api::Llama => {
+                Api::Llama | Api::Strata => {
                     obj.remove("reasoning_details");
                     if from_openrouter {
                         obj.remove("reasoning_content");
@@ -658,6 +672,23 @@ pub fn request_body(to: &Endpoint, req: &ChatRequest<'_>) -> Value {
                 body["reasoning_budget_message"] = json!(BUDGET_MESSAGE);
             }
         }
+        Api::Strata => {
+            set("repeat_penalty", s.repeat_penalty.map(|x| json!(x)));
+            // Strata's names for the levels (none, low, medium, high; Inkling-2-Mini
+            // has minimal, xhigh and max too), at the top of the request.
+            set(
+                "reasoning_effort",
+                match &req.thinking {
+                    Thinking::Default => None,
+                    Thinking::Effort(e) => Some(json!(e)),
+                    Thinking::Least => Some(json!("none")),
+                },
+            );
+            // Strata ends the thinking with its own short wrap-up line.
+            if let Some(b) = req.reasoning_budget {
+                body["reasoning_budget_tokens"] = json!(b);
+            }
+        }
         Api::OpenRouter => {
             set("repetition_penalty", s.repeat_penalty.map(|x| json!(x)));
             set(
@@ -968,6 +999,33 @@ mod tests {
         assert_eq!(calls[0].function.arguments, "{\"file_path\":\"x\"}");
         assert_eq!(calls[1].function.name, "Read");
         assert_eq!(calls[1].id, "b");
+    }
+
+    #[test]
+    fn strata_requests_name_effort_and_budget_its_way() {
+        let to = Endpoint::strata("http://127.0.0.1:9", "inkling-2-mini-sq-15");
+        assert_eq!(to.chat_url(), "http://127.0.0.1:9/v1/chat/completions");
+        let msgs = [ChatMessage::user("hi")];
+        let sampling = crate::config::Sampling { repeat_penalty: Some(1.5), ..Default::default() };
+        let req = |thinking| ChatRequest { messages: &msgs, tools: &[], sampling: &sampling, thinking, reasoning_budget: Some(4096) };
+        let body = request_body(&to, &req(Thinking::Effort("minimal".into())));
+        assert_eq!(body["model"], "inkling-2-mini-sq-15");
+        assert_eq!(body["reasoning_effort"], "minimal");
+        assert_eq!(body["reasoning_budget_tokens"], 4096);
+        assert_eq!(body["repeat_penalty"], 1.5);
+        for k in ["chat_template_kwargs", "reasoning_budget_message", "reasoning", "repetition_penalty", "cache_control"] {
+            assert!(body.get(k).is_none(), "{k} isn't Strata's");
+        }
+        assert_eq!(request_body(&to, &req(Thinking::Least))["reasoning_effort"], "none");
+        assert!(request_body(&to, &req(Thinking::Default)).get("reasoning_effort").is_none(), "the model's default");
+        // Its own thinking goes back to it, like llama-server's.
+        let own = ChatMessage {
+            role: "assistant".into(),
+            content: Some("a".into()),
+            reasoning_content: Some("why".into()),
+            ..Default::default()
+        };
+        assert_eq!(own.to_api(Api::Strata)["reasoning_content"], "why");
     }
 
     fn openrouter(model: &str) -> Endpoint {

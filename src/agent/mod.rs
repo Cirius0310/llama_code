@@ -154,9 +154,9 @@ pub struct AgentRun {
     pub vision: bool,
     /// The user's agent, or a subagent of it (`agent::subagent`).
     pub role: Role,
-    /// The app's llama-server, paused while GenerateImage makes an image (`None`:
-    /// left alone, e.g. in tests).
-    pub server: Option<Arc<crate::llama::server::ServerHandle>>,
+    /// The app's llama-server or Strata, paused while GenerateImage makes an image
+    /// (`None`: left alone, e.g. in tests or with OpenRouter).
+    pub server: Option<crate::llama::server::Pausable>,
     /// GenerateImage is offered (Settings → Images is on).
     pub images: bool,
 }
@@ -175,6 +175,17 @@ pub struct RunSettings {
 /// Sampling and effort settings for the configured model.
 /// Effort values the model's chat template doesn't know are dropped.
 pub fn model_run_settings(cfg: &crate::config::Config) -> RunSettings {
+    if cfg.model_source == crate::config::ModelSource::Strata {
+        // Strata's levels for the model's kind (its run config's `arch`).
+        let s = cfg.strata.model_settings();
+        let (levels, default) = crate::strata::effort_levels_of(cfg.strata.model.as_deref());
+        return RunSettings {
+            effort: s.effort.filter(|e| levels.contains(e)),
+            summary_effort: summary_effort(&levels),
+            default_effort: Some(default),
+            sampling: s.sampling,
+        };
+    }
     if cfg.model_source == crate::config::ModelSource::OpenRouter {
         // Levels from OpenRouter's model list (fetched when the run connected).
         let s = cfg.openrouter.model_settings();
@@ -1028,9 +1039,9 @@ async fn execute(
                 tools::image::Report::Server(change) => AgentEvent::Server(change),
             });
         };
-        let (out, moved) = tools::image::run(args, &run.ctx, run.server.as_deref(), run.vision, &report).await;
-        // llama-server came back on another port (its own was taken meanwhile).
-        if let Some(info) = moved.filter(|_| run.endpoint.api == client::Api::Llama) {
+        let (out, moved) = tools::image::run(args, &run.ctx, run.server.as_ref(), run.vision, &report).await;
+        // The server came back on another port (its own was taken meanwhile).
+        if let Some(info) = moved.filter(|_| matches!(run.endpoint.api, client::Api::Llama | client::Api::Strata)) {
             run.endpoint.base_url = info.base_url;
             if let Some(n) = info.n_ctx {
                 run.n_ctx = n;

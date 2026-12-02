@@ -95,6 +95,9 @@ pub enum ModelSource {
     /// A model on OpenRouter's API (`crate::openrouter`), paid per token.
     #[serde(rename = "openrouter")]
     OpenRouter,
+    /// A model installed with the app's Strata (`crate::strata`), served by Strata.
+    #[serde(rename = "strata")]
+    Strata,
 }
 
 /// The model used through OpenRouter. The API key isn't here: it has a file of
@@ -188,6 +191,10 @@ pub struct StrataSettings {
     pub data_dir: Option<PathBuf>,
     /// Install a newer Strata engine or Control by itself (checked at launch and daily).
     pub auto_update: bool,
+    /// The installed model in use, by Strata's id (`inkling-2-mini-sq-15`).
+    pub model: Option<String>,
+    /// Per-model settings, keyed by Strata's id.
+    pub models: BTreeMap<String, StrataModelSettings>,
 }
 
 impl Default for StrataSettings {
@@ -195,14 +202,39 @@ impl Default for StrataSettings {
         Self {
             data_dir: None,
             auto_update: true,
+            model: None,
+            models: BTreeMap::new(),
         }
     }
+}
+
+/// Settings of one Strata model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct StrataModelSettings {
+    /// `None` = Strata's defaults for the model (its model card's).
+    pub sampling: Sampling,
+    /// Reasoning effort (`None` = the model's default).
+    pub effort: Option<String>,
 }
 
 impl StrataSettings {
     /// The folder model files go to.
     pub fn data_dir(&self) -> PathBuf {
         self.data_dir.clone().unwrap_or_else(crate::strata::default_data_dir)
+    }
+
+    /// Settings of the model in use.
+    pub fn model_settings(&self) -> StrataModelSettings {
+        self.model
+            .as_ref()
+            .and_then(|m| self.models.get(m).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn model_settings_mut(&mut self) -> Option<&mut StrataModelSettings> {
+        let id = self.model.clone()?;
+        Some(self.models.entry(id).or_default())
     }
 }
 
@@ -632,6 +664,7 @@ impl Config {
         match self.model_source {
             ModelSource::Local => self.model_settings().sampling,
             ModelSource::OpenRouter => self.openrouter.model_settings().sampling,
+            ModelSource::Strata => self.strata.model_settings().sampling,
         }
     }
 
@@ -639,6 +672,7 @@ impl Config {
         match self.model_source {
             ModelSource::Local => self.model_settings_mut().map(|m| &mut m.sampling),
             ModelSource::OpenRouter => self.api_model_settings_mut().map(|m| &mut m.sampling),
+            ModelSource::Strata => self.strata.model_settings_mut().map(|m| &mut m.sampling),
         }
     }
 
@@ -647,6 +681,7 @@ impl Config {
         match self.model_source {
             ModelSource::Local => self.model_settings().effort,
             ModelSource::OpenRouter => self.openrouter.model_settings().effort,
+            ModelSource::Strata => self.strata.model_settings().effort,
         }
     }
 
@@ -654,6 +689,7 @@ impl Config {
         let slot = match self.model_source {
             ModelSource::Local => self.model_settings_mut().map(|m| &mut m.effort),
             ModelSource::OpenRouter => self.api_model_settings_mut().map(|m| &mut m.effort),
+            ModelSource::Strata => self.strata.model_settings_mut().map(|m| &mut m.effort),
         };
         if let Some(e) = slot {
             *e = effort;
@@ -665,6 +701,7 @@ impl Config {
         match self.model_source {
             ModelSource::Local => self.model_path.as_deref().map(model_key),
             ModelSource::OpenRouter => self.openrouter.model.clone(),
+            ModelSource::Strata => self.strata.model.clone(),
         }
     }
 

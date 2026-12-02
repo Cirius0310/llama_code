@@ -414,7 +414,11 @@ fn start_run(live: Live, core: Arc<Core>) {
             vision: info.vision,
             role: Default::default(),
             // GenerateImage pauses the app's llama-server; OpenRouter isn't the app's to pause.
-            server: (info.endpoint.api == Api::Llama).then(|| core.server.clone()),
+            server: match info.endpoint.api {
+                Api::Llama => Some(crate::llama::server::Pausable::Llama(core.server.clone())),
+                Api::Strata => Some(crate::llama::server::Pausable::Strata(core.strata.clone())),
+                Api::OpenRouter => None,
+            },
             endpoint: info.endpoint,
             system_prompt: core.system_prompt(&snapshot.id, &snapshot.project, &model_name, cfg.images.enabled),
             messages: snapshot.messages,
@@ -1166,17 +1170,92 @@ pub fn start_build(app: AppState) {
     });
 }
 
-/// Unload the model: stop llama-server, which frees its GPU memory and its RAM
-/// prompt cache. The next message loads it again. Not while a run uses it.
+/// Unload the model: stop llama-server (or Strata), which frees its GPU memory and
+/// its RAM. The next message loads it again. Not while a run uses it.
 pub fn unload_model(app: AppState, core: Arc<Core>) {
     if *app.running.peek() {
         return;
     }
     let mut server = app.server;
     spawn_forever(async move {
-        let _ = tokio::spawn(async move { core.server.stop().await }).await;
+        let _ = tokio::spawn(async move {
+            core.server.stop().await;
+            core.strata.stop().await;
+        })
+        .await;
         server.set(ServerStatus::Stopped);
     });
+}
+
+/// Where the run's requests go with Strata as the source: the app's Strata server
+/// for the chosen model (started or reused; llama-server stopped first to free the
+/// GPU), with Strata's status lines streamed into the UI.
+async fn start_strata(
+    live: &Live,
+    core: Arc<Core>,
+    cfg: &crate::config::Config,
+    cancel: &CancellationToken,
+) -> Result<Target, String> {
+    let mut server = live.app.server;
+    let Some(spec) = crate::strata::server::StrataSpec::from_config(cfg) else {
+        return Err("No Strata model chosen. Pick one on the Models page (Strata tab).".into());
+    };
+    let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let cancel = cancel.clone();
+    let spec2 = spec.clone();
+    let ensure = tokio::spawn(async move {
+        if core.server.busy() {
+            let _ = stx.send("Stopping llama-server".into());
+            core.server.stop().await;
+        }
+        let tx = stx.clone();
+        core.strata
+            .ensure(&spec2, &cancel, move |s| {
+                let _ = tx.send(s);
+            })
+            .await
+    });
+    while let Some(s) = srx.recv().await {
+        server.set(ServerStatus::Starting(s.clone()));
+        live.run(|run| {
+            if run.cancel.as_ref().is_none_or(|c| !c.is_cancelled()) {
+                run.status = Some(s);
+            }
+        });
+    }
+    match ensure.await {
+        Ok(Ok(info)) => Ok(crate::strata::server::target(&info, &spec.id)),
+        Ok(Err(e)) if crate::llama::server::is_cancelled(&e) => {
+            server.set(ServerStatus::Stopped);
+            Err("Strata was stopped before the model finished loading.".into())
+        }
+        Ok(Err(e)) => {
+            let msg = format!("{e:#}");
+            server.set(ServerStatus::Error(msg.clone()));
+            Err(msg)
+        }
+        Err(e) => {
+            server.set(ServerStatus::Error(e.to_string()));
+            Err(e.to_string())
+        }
+    }
+}
+
+/// Run on the installed Strata model `id` from now on (the Models page, the model
+/// menu, Settings): it becomes the model and Strata the source.
+pub fn use_strata_model(app: AppState, core: Arc<Core>, id: &str) {
+    let mut config = app.config;
+    let changed = config.peek().strata.model.as_deref() != Some(id);
+    config.write().strata.model = Some(id.to_string());
+    app.save_config();
+    if config.peek().model_source == crate::config::ModelSource::Strata {
+        // Another model: the server lets go of the old one before a run starts it.
+        if changed && !*app.running.peek() {
+            unload_model(app, core);
+        }
+    } else {
+        set_model_source(app, core, crate::config::ModelSource::Strata);
+    }
 }
 
 /// Auto-tune llama-server for the selected model (Settings → Model): takes the GPU,
@@ -1378,15 +1457,6 @@ pub fn comfy_auto_update(app: AppState) {
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
         }
-    });
-}
-
-/// Read what is installed of Strata again (Settings → Strata), in the background.
-pub fn strata_refresh(app: AppState) {
-    let mut st = app.strata;
-    spawn_forever(async move {
-        let s = tokio::spawn(crate::strata::status()).await.unwrap_or_default();
-        st.write().status = Some(s);
     });
 }
 
@@ -1652,7 +1722,8 @@ pub fn strata_cancel_download() {
 }
 
 /// Delete an installed Strata model (its own files), then list the models again.
-pub fn strata_remove_model(app: AppState, id: String) {
+/// Strata lets go of it first when it is loaded; it stops being the chosen model.
+pub fn strata_remove_model(app: AppState, core: Arc<Core>, id: String) {
     let mut m = app.strata_models;
     if m.peek().removing.is_some() {
         return;
@@ -1663,8 +1734,23 @@ pub fn strata_remove_model(app: AppState, id: String) {
         w.remove_error = None;
     }
     let dir = app.config.peek().strata.data_dir();
+    let chosen = app.config.peek().strata.model.as_deref() == Some(id.as_str());
     spawn_forever(async move {
-        let res = tokio::spawn(async move { crate::strata::catalog::remove(&id, &dir).await }).await;
+        if chosen {
+            let c = core.clone();
+            let _ = tokio::spawn(async move { c.strata.stop().await }).await;
+            if app.config.peek().model_source == crate::config::ModelSource::Strata {
+                let mut server = app.server;
+                server.set(ServerStatus::Stopped);
+            }
+        }
+        let id2 = id.clone();
+        let res = tokio::spawn(async move { crate::strata::catalog::remove(&id2, &dir).await }).await;
+        if chosen && matches!(res, Ok(Ok(()))) {
+            let mut config = app.config;
+            config.write().strata.model = None;
+            app.save_config();
+        }
         {
             let mut w = m.write();
             w.removing = None;
@@ -1682,10 +1768,21 @@ pub fn strata_remove_model(app: AppState, id: String) {
 /// Strata engine or Control when its signed feed offers one.
 pub fn strata_auto_update(app: AppState) {
     spawn_forever(async move {
-        strata_refresh(app);
+        // What is installed, and the installed models (the model menu lists them).
+        let s = tokio::spawn(crate::strata::status()).await.unwrap_or_default();
+        let installed = s.installed();
+        let mut st = app.strata;
+        st.write().status = Some(s);
+        if installed {
+            strata_load_models(app);
+        }
         loop {
             let on = app.config.peek().strata.auto_update;
+            // Not under a Strata model that is loaded: its update waits a day.
+            let serving = app.config.peek().model_source == crate::config::ModelSource::Strata
+                && matches!(*app.server.peek(), ServerStatus::Ready { .. } | ServerStatus::Starting(_));
             if on
+                && !serving
                 && crate::strata::control().is_some()
                 && app.strata.peek().working.is_none()
                 && let Ok(Ok(c)) = tokio::spawn(crate::strata::install::check()).await
@@ -1825,9 +1922,12 @@ pub fn set_model_source(app: AppState, core: Arc<Core>, source: crate::config::M
     if config.peek().model_source == source {
         return;
     }
+    let before = config.peek().model_source;
     config.write().model_source = source;
     app.save_config();
-    if source == crate::config::ModelSource::OpenRouter {
+    if source != crate::config::ModelSource::Local || before == crate::config::ModelSource::Strata {
+        // The model of before lets go of the GPU (OpenRouter needs none; Strata and
+        // llama-server can't share it).
         unload_model(app, core);
     } else {
         let mut server = app.server;
@@ -2048,6 +2148,16 @@ async fn start_server(
     }
     if live.app.tune.peek().running() {
         return Err("Auto-tune is measuring the model. Wait for it to finish, or stop it in Settings → Model.".into());
+    }
+    if cfg.model_source == crate::config::ModelSource::Strata {
+        return start_strata(live, core, cfg, cancel).await;
+    }
+    // The GPU is llama-server's now: a Strata model of before lets go of it.
+    if core.strata.busy() {
+        let status = "Stopping Strata".to_string();
+        server.set(ServerStatus::Starting(status.clone()));
+        live.run(|run| run.status = Some(status));
+        core.strata.stop().await;
     }
     let Some(binary) = build::server_binary() else {
         return Err("llama.cpp isn't built yet. Use “Build now” in the banner or Settings.".into());

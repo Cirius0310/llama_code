@@ -201,10 +201,10 @@ fn ModelSection(q: String) -> Element {
     let busy = app.busy() || app.tune.read().running();
     rsx! {
         Heading { title: "Model", q: q.clone() }
-        Row { title: "Model source", desc: "Local runs a GGUF model on this computer with llama.cpp. OpenRouter runs models on its servers through its API, paid per token (some models are free).", q: q.clone(),
+        Row { title: "Model source", desc: "Local runs a GGUF model on this computer with llama.cpp. Strata runs a large mixture-of-experts model on this computer, shared between the graphics card, RAM and SSD. OpenRouter runs models on its servers through its API, paid per token (some models are free).", q: q.clone(),
             div { class: "segmented", id: "model-source",
                 title: if busy { "Available when no run is active" } else { "" },
-                for (s, label) in [(ModelSource::Local, "Local"), (ModelSource::OpenRouter, "OpenRouter")] {
+                for (s, label) in [(ModelSource::Local, "Local"), (ModelSource::Strata, "Strata"), (ModelSource::OpenRouter, "OpenRouter")] {
                     {
                         let core = core.clone();
                         rsx! {
@@ -220,6 +220,82 @@ fn ModelSection(q: String) -> Element {
         match source {
             ModelSource::Local => rsx! { LocalModelSection { q: q.clone() } },
             ModelSource::OpenRouter => rsx! { OpenRouterSection { q: q.clone() } },
+            ModelSource::Strata => rsx! { StrataModelSection { q: q.clone() } },
+        }
+    }
+}
+
+/// The Strata model in use (Settings → Model with Strata as the source).
+#[component]
+fn StrataModelSection(q: String) -> Element {
+    let app = use_app();
+    let core = use_core();
+    let installed_strata = app.strata.read().status.as_ref().is_some_and(|s| s.installed());
+    let m = app.strata_models.read().clone();
+    let chosen = app.config.read().strata.model.clone();
+    let busy = app.busy();
+    if !installed_strata {
+        return rsx! {
+            Row { title: "Strata", desc: "Strata isn't installed yet.", q: q.clone(),
+                button { class: "btn primary", id: "strata-model-install", onclick: move |_| open(app, "strata"), "Set up Strata" }
+            }
+        };
+    }
+    let title = |id: &str| m.catalog.as_ref().map(|c| c.title_of(id)).unwrap_or_else(|| crate::strata::catalog::title(id));
+    let desc = match chosen.as_deref() {
+        None => "No Strata model chosen yet.".to_string(),
+        Some(id) => {
+            let mut parts = vec![title(id)];
+            if let Some(n) = crate::strata::model_context(id) {
+                parts.push(format!("{} tokens of context", n));
+            }
+            if m.installed.iter().any(|i| i.id == id && i.images) {
+                parts.push("reads images".into());
+            }
+            if !m.installed.is_empty() && !m.installed.iter().any(|i| i.id == id) {
+                parts.push("not installed any more".into());
+            }
+            parts.join(" · ")
+        }
+    };
+    let options: Vec<(String, String)> = m.installed.iter().map(|i| (i.id.clone(), title(&i.id))).collect();
+    rsx! {
+        Row { title: "Strata model", desc: "{desc}", q: q.clone(),
+            if !options.is_empty() {
+                super::widgets::Popover { id: "strata-model-menu", placement: "below-right",
+                    trigger: rsx! {
+                        button { class: "btn", id: "strata-model", disabled: busy, "data-id": "{chosen.clone().unwrap_or_default()}",
+                            title: if busy { "Available when no run is active" } else { "" },
+                            {chosen.as_deref().filter(|c| options.iter().any(|(id, _)| id == c)).map(title).unwrap_or_else(|| "Choose a model".into())}
+                            Icon { name: "chevron-down", size: 14 }
+                        }
+                    },
+                    for (id, label) in options.iter().cloned() {
+                        {
+                            let core = core.clone();
+                            let checked = chosen.as_deref() == Some(id.as_str());
+                            rsx! {
+                                super::widgets::MenuItem { key: "{id}", label: "{label}", checked,
+                                    onclick: move |_| actions::use_strata_model(app, core.clone(), &id) }
+                            }
+                        }
+                    }
+                }
+            }
+            button { class: "btn", id: "strata-browse",
+                onclick: move |_| {
+                    let mut settings = app.settings;
+                    settings.set(None);
+                    let mut view = app.view;
+                    view.set(View::Models);
+                },
+                "Browse…"
+            }
+        }
+        if q.is_empty() {
+            p { class: "set-note",
+                "Strata sets each model up with its own context and memory use when it is downloaded; Strata's updates and the model folder are in Settings → Strata."
+            }
         }
     }
 }
@@ -568,15 +644,19 @@ fn SamplingSection(q: String) -> Element {
     // An OpenRouter model's levels come from OpenRouter's model list.
     let api_info = match cfg.model_source {
         ModelSource::OpenRouter => crate::openrouter::cached_model(&name),
-        ModelSource::Local => None,
+        ModelSource::Local | ModelSource::Strata => None,
     };
-    let effort_levels = match &api_info {
-        Some(m) => m.effort_levels(),
-        None => info.as_ref().map(|i| i.effort_levels.clone()).unwrap_or_default(),
+    // A Strata model's levels are Strata's for its kind.
+    let strata_levels = (cfg.model_source == ModelSource::Strata).then(|| crate::strata::effort_levels_of(Some(&name)));
+    let effort_levels = match (&api_info, &strata_levels) {
+        (Some(m), _) => m.effort_levels(),
+        (None, Some((l, _))) => l.clone(),
+        (None, None) => info.as_ref().map(|i| i.effort_levels.clone()).unwrap_or_default(),
     };
-    let default_effort = match &api_info {
-        Some(m) => m.default_effort.clone(),
-        None => info.as_ref().and_then(|i| i.default_effort.clone()),
+    let default_effort = match (&api_info, &strata_levels) {
+        (Some(m), _) => m.default_effort.clone(),
+        (None, Some((_, d))) => Some(d.clone()),
+        (None, None) => info.as_ref().and_then(|i| i.default_effort.clone()),
     };
     let current_effort = cfg.effort();
     let recommended = recommended_sampling(&name);
@@ -612,7 +692,7 @@ fn SamplingSection(q: String) -> Element {
             "Longest single response, thinking included. Empty leaves it to the provider.",
             "Provider's default",
         ),
-        ModelSource::Local => ("Longest single response. Empty means no limit.", "No limit"),
+        ModelSource::Local | ModelSource::Strata => ("Longest single response. Empty means no limit.", "No limit"),
     };
     let presets_desc = match (&recommended, &no_thinking) {
         (Some(_), Some(_)) => "Recommended values come from the model's vendor: one set for thinking, one for when thinking is off.",
@@ -923,6 +1003,8 @@ fn StrataSection(q: String) -> Element {
         (r.clone_without_log(), tail)
     };
     let mut strata = app.strata;
+    let core = use_core();
+    let mut strata_logs = use_signal(Vec::<String>::new);
     let mut confirm_remove = use_signal(|| false);
     let installed = st.status.as_ref().is_some_and(|s| s.installed());
     let working = st.working.is_some();
@@ -1006,6 +1088,12 @@ fn StrataSection(q: String) -> Element {
             button { class: "btn", id: "strata-log-toggle", onclick: move |_| { let v = !strata.read().show_log; strata.write().show_log = v; },
                 if st.show_log { "Hide" } else { "Show" }
             }
+        }
+        Row { title: "Strata log", desc: "Output of the Strata server while it runs a model, or ran the last one.", q: q.clone(),
+            button { class: "btn", id: "strata-server-log", onclick: move |_| strata_logs.set(core.strata.logs(200)), "Show log" }
+        }
+        if !strata_logs.read().is_empty() && q.is_empty() {
+            div { class: "log strata-server-log", pre { "{strata_logs.read().join(\"\\n\")}" } }
         }
         if let Some(e) = &st.error { div { class: "error-text", id: "strata-error", "{e}" } }
         if let Some(n) = &st.note { p { class: "set-note", id: "strata-note", "{n}" } }
