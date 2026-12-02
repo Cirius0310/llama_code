@@ -4,6 +4,9 @@ With Settings → **Images** → **Image generation** on, the model gets a `Gene
 tool that makes images with MOSS-Image through a ComfyUI of the app's own. It never uses a
 ComfyUI installed elsewhere.
 
+It needs an NVIDIA graphics card: the ComfyUI runs PyTorch's CUDA build. Without one,
+Settings → Images says so and the switch stays off.
+
 Turning it on installs ComfyUI with PyTorch for your driver's CUDA version (about 8 GB, in
 a virtual environment made with `uv` when found, else `python3 -m venv`) and downloads
 MOSS-Image SFT int8 (about 15 GB). Settings → Images shows the progress and the setup log.

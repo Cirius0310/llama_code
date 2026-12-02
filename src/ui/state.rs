@@ -28,14 +28,10 @@ pub struct Core {
     pub tool_ctx: Mutex<HashMap<String, ToolContext>>,
     /// Shell contexts for the Terminal pane, per tab.
     pub term_ctx: Mutex<HashMap<u64, ToolContext>>,
-    /// GPU memory, detected in the background at startup (nvidia-smi is slow).
-    pub vram_mib: std::sync::OnceLock<Option<u64>>,
     /// System prompt per session, built on its first run and reused after: one that
     /// changes (a new date, an edited CLAUDE.md) makes llama-server reprocess the
     /// whole conversation. Rebuilt when the model or project changes.
     pub prompts: Mutex<HashMap<String, SessionPrompt>>,
-    /// Stops the auto-tuning in progress.
-    pub tune_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
 
 pub struct SessionPrompt {
@@ -343,22 +339,6 @@ impl BuildState {
     }
 }
 
-/// Auto-tuning (Settings → Model → Auto-tune): what it is doing, what it said.
-#[derive(Default, Clone, PartialEq)]
-pub struct TuneState {
-    /// The model (key) being tuned, while it runs.
-    pub model: Option<String>,
-    /// Progress lines of the current or last tuning.
-    pub log: Vec<String>,
-    pub error: Option<String>,
-}
-
-impl TuneState {
-    pub fn running(&self) -> bool {
-        self.model.is_some()
-    }
-}
-
 /// The app's ComfyUI (Settings → Images): install, updates, model downloads.
 #[derive(Default, Clone, PartialEq)]
 pub struct ComfyState {
@@ -583,7 +563,6 @@ pub struct AppState {
     pub comfy: Signal<ComfyState>,
     pub strata: Signal<StrataState>,
     pub strata_models: Signal<StrataModels>,
-    pub tune: Signal<TuneState>,
     pub view: Signal<View>,
     pub downloads: Signal<Vec<DownloadState>>,
     /// Bumped to make model lists rescan the disk.
@@ -801,9 +780,7 @@ mod tests {
             mode: Arc::new(Mutex::new(PermissionMode::Ask)),
             tool_ctx: Default::default(),
             term_ctx: Default::default(),
-            vram_mib: Default::default(),
             prompts: Default::default(),
-            tune_cancel: Default::default(),
         }
     }
 

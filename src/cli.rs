@@ -107,23 +107,6 @@ pub enum Command {
         #[arg(long)]
         model: Option<PathBuf>,
     },
-    /// Auto-tune llama-server for the configured model (as Settings → Model →
-    /// Auto-tune does): the largest context that keeps generation and prompt
-    /// reading at half of full speed or more. Starts llama-server several times;
-    /// the GPU must be free (quit the app or unload its model first).
-    Tune {
-        /// Model GGUF path (default: from config).
-        #[arg(long)]
-        model: Option<PathBuf>,
-        /// Save the result in the config. The app keeps its own copy of the config
-        /// while it runs and would write over it: use this with the app closed.
-        #[arg(long)]
-        save: bool,
-        /// Only measure with this many of the tuner's units (tensors) in RAM, each
-        /// given count in turn, and print the details (no search, nothing saved).
-        #[arg(long)]
-        probe: Vec<usize>,
-    },
     /// Fetch web pages the way the WebFetch tool does and print what the model sees.
     Fetch {
         urls: Vec<String>,
@@ -458,43 +441,6 @@ pub async fn main(cmd: Command) -> Result<()> {
             // Become llama-server: signals and the exit status are its own.
             use std::os::unix::process::CommandExt;
             Err(anyhow::Error::new(cmd.exec()).context("starting llama-server"))
-        }
-        Command::Tune { model, save, probe } => {
-            let mut cfg = Config::load();
-            if let Some(m) = model {
-                cfg.model_path = Some(m);
-            }
-            let binary = build::server_binary()
-                .ok_or_else(|| anyhow!("llama.cpp not built; run `llama_code build`"))?;
-            let spec = ServerSpec::from_config(binary, &cfg)
-                .ok_or_else(|| anyhow!("no model configured; pass --model"))?;
-            let cancel = CancellationToken::new();
-            let c2 = cancel.clone();
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                c2.cancel();
-            });
-            let say = |s: String| eprintln!("{s}");
-            if !probe.is_empty() {
-                crate::llama::tune::probe_units(&spec, &probe, &cancel, &say).await?;
-                return Ok(());
-            }
-            let started = std::time::Instant::now();
-            let tuning = crate::llama::tune::tune(&spec, Default::default(), &cancel, &say).await?;
-            eprintln!("Took {:.0} s.", started.elapsed().as_secs_f64());
-            println!("{}", crate::llama::tune::summary(&tuning));
-            if let Some(ot) = &tuning.cpu_tensors {
-                println!("-ot {ot}");
-            }
-            if let Some(f) = tuning.fit_target_mib {
-                println!("-fitt {f}");
-            }
-            if save {
-                cfg.set_tuning(&crate::config::model_key(&spec.model), Some(tuning));
-                cfg.save()?;
-                println!("Saved to {}.", crate::config::config_path().display());
-            }
-            Ok(())
         }
         Command::Comfy { action } => comfy_command(action).await,
         Command::Strata { action } => strata_command(action).await,

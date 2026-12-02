@@ -10,7 +10,7 @@ short version.
 |---|---|
 | `src/agent/` | The agent loop, system prompt, permissions, compaction, the History tool |
 | `src/tools/` | The model's tools; web access, the Chrome extension's host, KWin |
-| `src/llama/` | Building llama.cpp, running llama-server, the chat client, auto-tune |
+| `src/llama/` | Getting llama.cpp (official builds or from source), the graphics card, running llama-server, the chat client |
 | `src/models/` | Hugging Face search and downloads, GGUF metadata |
 | `src/strata/` | The app's Strata: install, catalog, downloads, serving, tuning |
 | `src/comfy/` | The app's ComfyUI and the MOSS-Image workflow |
@@ -49,8 +49,8 @@ folders, and nothing touches your desktop, Chrome or installs. They need
   the GPU; its log is `target/tmp/gui-shared-server/server.log`.
 - Tests without a model script the chat API with a stand-in server, so they run in parallel.
 - Some tests run real heavy parts only when asked: `LLAMA_CODE_TEST_COMFY=1` (images),
-  `LLAMA_CODE_TEST_STRATA=1` and `LLAMA_CODE_TEST_STRATA_DIR` (Strata),
-  `LLAMA_CODE_TEST_TUNE=1` (auto-tune). `update_llama_cpp` builds llama.cpp for real.
+  `LLAMA_CODE_TEST_STRATA=1` and `LLAMA_CODE_TEST_STRATA_DIR` (Strata). `update_llama_cpp`
+  builds llama.cpp for real.
 - `--nocapture` prints each test's time; `LLAMA_CODE_GUI_TRACE=1` also prints every wait.
 
 ## Switches for trying things
@@ -65,9 +65,8 @@ folders, and nothing touches your desktop, Chrome or installs. They need
 | `LLAMA_CODE_EXPAND_TOOLS=1` | Open every tool group |
 | `LLAMA_CODE_COMPACT_AT=0.5` | Compact at half the window instead of 80% |
 | `LLAMA_CODE_WEB_TRACE=1` | How each browser page load went |
-| `LLAMA_CODE_TUNE_TRACE=1` | Details of each auto-tune probe |
 | `LLAMA_CODE_LEGACY_DISPLAY=1` | XWayland with CPU drawing instead of native Wayland |
-| `LLAMA_CODE_GPU=none\|vulkan\|nvidia:<CUDA>:<compute>` | Stand-in for the graphics detection (e.g. `nvidia:13.0:8.9`) |
+| `LLAMA_CODE_GPU=none\|vulkan\|amd:<gfx>[:rocm]\|nvidia:<CUDA>:<compute>` | Stand-in for the graphics detection (e.g. `nvidia:13.0:8.9`, `amd:gfx1100:rocm`); with anything but `nvidia`, graphics memory comes from llama-server's `--list-devices` |
 | `LLAMA_CODE_LLAMA_RELEASES_URL` | Another list of llama.cpp releases (GitHub's JSON) |
 
 ## Packages

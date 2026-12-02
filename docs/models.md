@@ -24,14 +24,26 @@ Settings → llama.cpp → **Get llama.cpp** picks how the app gets `llama-serve
 - **Official build** (the default for new installs): llama.cpp's own release for the GPU it
   finds. NVIDIA cards get the CUDA build with the newest CUDA version the driver supports
   (from `nvidia-smi`; CUDA 13 builds need compute capability 7.5 or newer), with the CUDA
-  runtime beside it (an update keeps the runtime when the CUDA version is the same); AMD
-  and Intel cards with a Vulkan driver get the Vulkan build; otherwise the CPU build. Each
-  download is checked against GitHub's checksum, and `llama-server --version` must run
-  before it is used.
+  runtime beside it (an update keeps the runtime when the CUDA version is the same). AMD
+  cards get the ROCm build when ROCm 7's runtime is installed (the build doesn't include
+  it; the app finds it in `/opt/rocm*/lib` or the system's library folders) and the card is
+  one ROCm knows (its gfx target, from the kernel's KFD topology), else the Vulkan build;
+  Intel cards get the Vulkan build; otherwise the CPU build. Each download is checked
+  against GitHub's checksum, `llama-server --version` must run, and a GPU build must list
+  its card in `llama-server --list-devices`; when it doesn't (a ROCm version that doesn't
+  match, a card the build wasn't made for), the next build is tried: ROCm, then Vulkan,
+  then the CPU.
 - **Build from source**: a llama.cpp checkout, built from `master` for the GPU it finds:
-  CUDA (the architecture comes from `nvidia-smi`), Vulkan, or the CPU. It needs Git, CMake
-  and a compiler; when they are missing the banner says what to install and offers the
-  official build instead.
+  CUDA (the architecture comes from `nvidia-smi`), ROCm (HIP, for the AMD card's gfx
+  targets, with ROCm's `hipconfig`), Vulkan (its headers and `glslc`), or the CPU. It needs
+  Git, CMake and a compiler; when they are missing the banner says what to install and
+  offers the official build instead.
+
+How much graphics memory there is (for the Models page's "fits") comes
+from `nvidia-smi`, from amdgpu's sysfs files, or else from the installed llama-server's
+`--list-devices`, which answers for any backend (Intel cards through Vulkan). An official
+Vulkan build on an NVIDIA card runs at about two thirds of the CUDA build's speed (Qwen3.8
+27B on an RTX 4080 SUPER: 72–75 against 115 tokens/s), so NVIDIA cards get CUDA first.
 
 An install that built llama.cpp before official builds existed keeps building it. At launch
 the app compares the installed build with the latest (release, or commit on `master`) and
@@ -64,11 +76,6 @@ Settings → **Model** (each model keeps its own):
 - **Context size**: 64k by default. 0 lets llama.cpp pick the largest context that fits in
   VRAM next to the weights (at least 16k); the context ring then shows last time's size
   until the model loads.
-- **Auto-tune**: finds the largest context the GPU can hold while generating and reading
-  prompts at half of full speed or more, by keeping some of the weights in system RAM.
-  It starts llama-server several times and takes a few minutes (Qwen3.8 27B: about 2–3).
-  Settings says when the result is out of date: after a change to the KV cache type, MTP,
-  vision, GPU layers or extra arguments.
 - **KV cache type** (f16 or q8_0), **GPU layers**, **extra llama-server arguments**.
 - **Multi-token prediction**: GGUFs with an MTP head (e.g. Qwen3.8) draft tokens with it,
   on by default. The session details pane shows how many drafted tokens were accepted.

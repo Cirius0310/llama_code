@@ -22,7 +22,7 @@ with three quarters of the drafted tokens accepted.*
 - **Lets you undo**: rewind or edit any message, and the files the agent changed since
   then are put back.
 - **Runs models three ways**: GGUFs on llama.cpp, with per-model settings, multi-token
-  prediction, vision and auto-tuning of the context size; large mixture-of-experts models
+  prediction and vision; large mixture-of-experts models
   split across GPU, RAM and SSD with [Strata](https://github.com/niko1221/strata); or
   models on OpenRouter.
 - **Makes images** (optional) with MOSS-Image through a ComfyUI of its own.
@@ -48,7 +48,7 @@ download a model on the **Models** page, pick a folder, and describe a task.
 - [Install](docs/install.md): requirements, updating, where files go
 - [Using the app](docs/app.md): sessions, the transcript, panes, keyboard shortcuts
 - [The agent](docs/agent.md): tools, permission modes, plan mode, background tasks, compaction
-- [Models](docs/models.md): llama.cpp, Strata, OpenRouter, per-model settings, auto-tune
+- [Models](docs/models.md): llama.cpp, Strata, OpenRouter, per-model settings
 - [Web access](docs/web.md): WebFetch, WebSearch and the Chrome extension
 - [Making images](docs/images.md): image generation
 - [Command line](docs/cli.md): `llama-code run`, `serve`, `download` and the rest

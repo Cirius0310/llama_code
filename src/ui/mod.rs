@@ -91,9 +91,7 @@ fn App() -> Element {
             mode: Arc::new(Mutex::new(initial.permission_mode)),
             tool_ctx: Default::default(),
             term_ctx: Default::default(),
-            vram_mib: Default::default(),
             prompts: Default::default(),
-            tune_cancel: Default::default(),
         })
     });
     let mut app = use_context_provider(|| {
@@ -156,7 +154,6 @@ fn App() -> Element {
             }),
             strata: Signal::new(Default::default()),
             strata_models: Signal::new(Default::default()),
-            tune: Signal::new(Default::default()),
             view: Signal::new(View::Chat),
             downloads: Signal::new(Vec::new()),
             models_rev: Signal::new(0),
@@ -185,14 +182,9 @@ fn App() -> Element {
         }
     });
     let core_wake = core.clone();
-    {
-        let core = core.clone();
-        use_hook(move || {
-            tokio::task::spawn_blocking(move || {
-                let _ = core.vram_mib.set(build::gpu_vram_mib());
-            });
-        });
-    }
+    use_hook(move || {
+        tokio::task::spawn_blocking(|| crate::llama::gpu::refresh_known_total(build::server_binary().as_deref()));
+    });
     use_hook(move || {
         if app.config.read().check_updates_on_launch {
             actions::check_updates(app);

@@ -35,8 +35,8 @@ is missing for your distribution. Settings → **System** shows the same.
 
 1. A banner offers llama.cpp. By default the app downloads llama.cpp's official build for
    your graphics card: CUDA for NVIDIA (the newest CUDA version the driver supports, with
-   the CUDA runtime, about 700 MB), Vulkan for AMD and Intel, or the CPU build. No compiler
-   or CUDA toolkit is needed. Settings → llama.cpp → **Get llama.cpp** switches to building
+   the CUDA runtime, about 700 MB), ROCm for AMD when ROCm 7 is installed, else Vulkan for
+   AMD and Intel, or the CPU build. No compiler or CUDA toolkit is needed. Settings → llama.cpp → **Get llama.cpp** switches to building
    from source (see below).
 2. Open **Models** (sidebar) and download a GGUF from Hugging Face, or pick one already in
    the Hugging Face or llama.cpp caches. See [Models](models.md).
@@ -56,9 +56,11 @@ check off). The previous build is kept as a fallback.
 ## Building llama.cpp from source
 
 Settings → llama.cpp → **Build from source** clones llama.cpp's `master` and builds it for
-the GPU it finds (CUDA architecture from `nvidia-smi`, else Vulkan, else CPU). It needs Git,
-CMake and a C/C++ compiler (`ninja` is used when found), and for the GPU the CUDA toolkit
-(`nvcc` on the PATH or in `/usr/local/cuda/bin`) or the Vulkan headers and `glslc`:
+the GPU it finds (CUDA architecture from `nvidia-smi`; ROCm for the AMD card's gfx target
+when ROCm's `hipconfig` is there; else Vulkan, else CPU). It needs Git, CMake and a C/C++
+compiler (`ninja` is used when found), and for the GPU the CUDA toolkit (`nvcc` on the PATH
+or in `/usr/local/cuda/bin`), ROCm's HIP SDK (AMD's instructions), or the Vulkan headers
+and `glslc`:
 
 | Distribution | Command |
 |---|---|

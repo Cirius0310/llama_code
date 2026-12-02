@@ -54,7 +54,6 @@ pub fn Sidebar() -> Element {
     let (pinned, groups) = group_sessions(&app.sessions.read(), &query.read(), &crate::scratch::root());
     let server = app.server.read().clone();
     let installed = app.build.read().installed_label();
-    let tuning = app.tune.read().running();
     let (source, api_model, strata_model) = {
         let c = app.config.read();
         (c.model_source, c.openrouter.model.clone(), c.strata.model.clone())
@@ -80,7 +79,6 @@ pub fn Sidebar() -> Element {
         ServerStatus::Paused { .. } if on_strata => ("dot-paused", "Paused for an image".to_string()),
         ServerStatus::Error(_) if on_strata => ("dot-err", "Strata error".to_string()),
         _ if on_strata => ("dot-idle", strata_name.clone().unwrap_or_else(|| "No Strata model chosen".into())),
-        _ if tuning => ("dot-busy", "Auto-tuning…".to_string()),
         ServerStatus::Stopped => ("dot-idle", "llama-server idle".to_string()),
         ServerStatus::Starting(_) => ("dot-busy", "Starting llama-server…".to_string()),
         ServerStatus::Ready { model, .. } => ("dot-ok", model.clone()),

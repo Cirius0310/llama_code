@@ -8,7 +8,10 @@
 //!
 //! A CUDA build also needs the CUDA runtime (libcudart, cuBLAS), a second archive
 //! of about 450 MB; an update copies it from the installed build when the CUDA
-//! version is the same (`CUDART_LIST` names its files).
+//! version is the same (`CUDART_LIST` names its files). The ROCm build needs ROCm's
+//! runtime installed (it isn't in the archive), so it is tried only with that; and
+//! every GPU build must show its device in `llama-server --list-devices`, else the
+//! next build in [`choices`] is tried (ROCm → Vulkan → CPU).
 //! `LLAMA_CODE_LLAMA_RELEASES_URL` points the release list at a stand-in (tests).
 
 use std::path::{Path, PathBuf};
@@ -77,6 +80,7 @@ pub struct Asset {
 pub enum Flavor {
     Cpu,
     Vulkan,
+    Rocm(u32, u32),
     Cuda(u32, u32),
 }
 
@@ -85,7 +89,18 @@ impl Flavor {
         match self {
             Flavor::Cpu => "CPU".into(),
             Flavor::Vulkan => "Vulkan".into(),
+            Flavor::Rocm(a, b) => format!("ROCm {a}.{b}"),
             Flavor::Cuda(a, b) => format!("CUDA {a}.{b}"),
+        }
+    }
+
+    /// How llama-server names this build's devices (`CUDA0`, `ROCm0`, `Vulkan0`).
+    fn device_backend(&self) -> Option<&'static str> {
+        match self {
+            Flavor::Cpu => None,
+            Flavor::Vulkan => Some("Vulkan"),
+            Flavor::Rocm(..) => Some("ROCm"),
+            Flavor::Cuda(..) => Some("CUDA"),
         }
     }
 }
@@ -115,34 +130,50 @@ pub fn arch() -> Option<&'static str> {
     }
 }
 
-/// The build to take from `release`: CUDA when there is an NVIDIA card and a CUDA
-/// build its driver runs (the newest CUDA version up to the driver's, else one of
-/// the same major version; CUDA 13 left out cards older than compute capability
-/// 7.5), else Vulkan for a card with a Vulkan loader, else the CPU build.
-pub fn choose(release: &Release, gpus: &Gpus, arch: &str) -> Option<Choice> {
+/// The builds `release` has for this computer, the most wanted first: CUDA when
+/// there is an NVIDIA card and a CUDA build its driver runs (the newest CUDA version
+/// up to the driver's, else one of the same major version; CUDA 13 left out cards
+/// older than compute capability 7.5); ROCm for an AMD card ROCm knows, with ROCm's
+/// runtime installed; Vulkan for any card with a Vulkan loader; the CPU build.
+pub fn choices(release: &Release, gpus: &Gpus, arch: &str) -> Vec<Choice> {
     let tag = &release.tag_name;
     let find = |name: &str| release.assets.iter().find(|a| a.name == name).cloned();
+    let mut v = Vec::new();
     if let Some(n) = &gpus.nvidia
         && let Some((a, b)) = cuda_version(release, n, arch)
         && let Some(main) = find(&format!("llama-{tag}-bin-ubuntu-cuda-{a}.{b}-{arch}.tar.gz"))
         && let Some(cudart) = find(&format!("cudart-llama-{tag}-bin-ubuntu-cuda-{a}.{b}-{arch}.tar.gz"))
     {
-        return Some(Choice { flavor: Flavor::Cuda(a, b), main, cudart: Some(cudart) });
+        v.push(Choice { flavor: Flavor::Cuda(a, b), main, cudart: Some(cudart) });
+    }
+    if gpus.rocm_usable()
+        && let Some((a, b)) = versions(release, "rocm", arch).first().copied()
+        && let Some(main) = find(&format!("llama-{tag}-bin-ubuntu-rocm-{a}.{b}-{arch}.tar.gz"))
+    {
+        v.push(Choice { flavor: Flavor::Rocm(a, b), main, cudart: None });
     }
     if gpus.vulkan_loader
         && (gpus.nvidia.is_some() || !gpus.others.is_empty())
         && let Some(main) = find(&format!("llama-{tag}-bin-ubuntu-vulkan-{arch}.tar.gz"))
     {
-        return Some(Choice { flavor: Flavor::Vulkan, main, cudart: None });
+        v.push(Choice { flavor: Flavor::Vulkan, main, cudart: None });
     }
-    find(&format!("llama-{tag}-bin-ubuntu-{arch}.tar.gz")).map(|main| Choice { flavor: Flavor::Cpu, main, cudart: None })
+    if let Some(main) = find(&format!("llama-{tag}-bin-ubuntu-{arch}.tar.gz")) {
+        v.push(Choice { flavor: Flavor::Cpu, main, cudart: None });
+    }
+    v
 }
 
-fn cuda_version(release: &Release, n: &Nvidia, arch: &str) -> Option<(u32, u32)> {
-    let driver = n.driver_cuda?;
-    let prefix = format!("llama-{}-bin-ubuntu-cuda-", release.tag_name);
+/// The build to take from `release`: the first of [`choices`].
+pub fn choose(release: &Release, gpus: &Gpus, arch: &str) -> Option<Choice> {
+    choices(release, gpus, arch).into_iter().next()
+}
+
+/// The versions of `kind` builds ("cuda", "rocm") in `release`, newest first.
+fn versions(release: &Release, kind: &str, arch: &str) -> Vec<(u32, u32)> {
+    let prefix = format!("llama-{}-bin-ubuntu-{kind}-", release.tag_name);
     let suffix = format!("-{arch}.tar.gz");
-    let mut versions: Vec<(u32, u32)> = release
+    let mut v: Vec<(u32, u32)> = release
         .assets
         .iter()
         .filter_map(|a| a.name.strip_prefix(&prefix)?.strip_suffix(&suffix))
@@ -150,10 +181,18 @@ fn cuda_version(release: &Release, n: &Nvidia, arch: &str) -> Option<(u32, u32)>
             let (a, b) = v.split_once('.')?;
             Some((a.parse().ok()?, b.parse().ok()?))
         })
+        .collect();
+    v.sort();
+    v.reverse();
+    v
+}
+
+fn cuda_version(release: &Release, n: &Nvidia, arch: &str) -> Option<(u32, u32)> {
+    let driver = n.driver_cuda?;
+    let versions: Vec<(u32, u32)> = versions(release, "cuda", arch)
+        .into_iter()
         .filter(|v| !(v.0 >= 13 && n.min_compute.is_some_and(|c| c < (7, 5))))
         .collect();
-    versions.sort();
-    versions.reverse();
     versions
         .iter()
         .find(|v| **v <= driver)
@@ -214,14 +253,42 @@ pub async fn latest() -> Result<(Release, Choice)> {
 }
 
 /// Download and install the latest official build for this computer, and switch
-/// `builds/current` to it. Returns the commit.
+/// `builds/current` to it. A GPU build whose device llama-server doesn't see gives
+/// way to the next of [`choices`]. Returns the commit.
 pub async fn install_latest(log: UnboundedSender<String>, cancel: CancellationToken) -> Result<String> {
     let arch = arch().ok_or_else(|| anyhow!("llama.cpp has no official build for this processor ({})", std::env::consts::ARCH))?;
     let gpus = tokio::task::spawn_blocking(super::gpu::detect).await?;
     let _ = log.send(format!("Graphics: {}", gpus.describe()));
     let releases = releases().await?;
-    let (release, choice) = best(&releases, &gpus, arch)
+    let (release, _) = best(&releases, &gpus, arch)
         .ok_or_else(|| anyhow!("llama.cpp's recent releases have no Linux build for {arch}; build it from source instead (Settings → llama.cpp)"))?;
+    let all = choices(&release, &gpus, arch);
+    for (i, choice) in all.iter().enumerate() {
+        match install_choice(&release, choice, &log, &cancel).await {
+            Err(e) if e.downcast_ref::<NoDevice>().is_some() && i + 1 < all.len() => {
+                let _ = log.send(format!("{e}; trying the {} build instead", all[i + 1].flavor.label()));
+            }
+            r => return r,
+        }
+    }
+    unreachable!("best() found a build, so there is one to install")
+}
+
+/// A GPU build that sees no GPU (ROCm's libraries missing or another version, the
+/// card not one the build was made for, a driver that doesn't answer).
+#[derive(Debug)]
+struct NoDevice(String);
+
+impl std::fmt::Display for NoDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoDevice {}
+
+/// Download, check and install one build of `release`.
+async fn install_choice(release: &Release, choice: &Choice, log: &UnboundedSender<String>, cancel: &CancellationToken) -> Result<String> {
     let sha = release.commit();
     let tag = &release.tag_name;
     let _ = log.send(format!("Official build {tag} (commit {}) for {}", build::short(&sha), choice.flavor.label()));
@@ -234,8 +301,8 @@ pub async fn install_latest(log: UnboundedSender<String>, cancel: CancellationTo
     std::fs::create_dir_all(&files)?;
     let result = async {
         let archive = work.join(&choice.main.name);
-        download(&choice.main, &archive, &log, &cancel).await?;
-        untar(&archive, &files, &cancel).await?;
+        download(&choice.main, &archive, log, cancel).await?;
+        untar(&archive, &files, cancel).await?;
         let _ = std::fs::remove_file(&archive);
         if let Some(cudart) = &choice.cudart {
             let cuda = choice.flavor.label();
@@ -251,9 +318,9 @@ pub async fn install_latest(log: UnboundedSender<String>, cancel: CancellationTo
                 }
                 None => {
                     let archive = work.join(&cudart.name);
-                    download(cudart, &archive, &log, &cancel).await?;
+                    download(cudart, &archive, log, cancel).await?;
                     let rt = work.join("cudart");
-                    untar(&archive, &rt, &cancel).await?;
+                    untar(&archive, &rt, cancel).await?;
                     let _ = std::fs::remove_file(&archive);
                     let mut names = Vec::new();
                     for e in std::fs::read_dir(&rt)?.flatten() {
@@ -274,6 +341,7 @@ pub async fn install_latest(log: UnboundedSender<String>, cancel: CancellationTo
         let _ = log.send("Checking that llama-server runs here".into());
         let version = server_version(&server).await?;
         let _ = log.send(version);
+        check_devices(&server, choice.flavor, log).await?;
         std::fs::write(
             files.join("BUILD_INFO"),
             format!(
@@ -289,6 +357,21 @@ pub async fn install_latest(log: UnboundedSender<String>, cancel: CancellationTo
     .await;
     let _ = std::fs::remove_dir_all(&work);
     result
+}
+
+/// A GPU build must list a device of its own backend (`CUDA0`, `ROCm0`, `Vulkan0`).
+async fn check_devices(server: &Path, flavor: Flavor, log: &UnboundedSender<String>) -> Result<()> {
+    let Some(want) = flavor.device_backend() else { return Ok(()) };
+    let server = server.to_path_buf();
+    let devices = tokio::task::spawn_blocking(move || super::gpu::list_devices(&server, Duration::from_secs(60))).await??;
+    let ours: Vec<&super::gpu::Device> = devices.iter().filter(|d| d.backend == want).collect();
+    if ours.is_empty() {
+        return Err(NoDevice(format!("the {} build sees no graphics card", flavor.label())).into());
+    }
+    for d in ours {
+        let _ = log.send(format!("Sees {}: {} ({} MiB)", d.backend, d.name, d.total_mib));
+    }
+    Ok(())
 }
 
 /// The installed build's CUDA runtime, when it is an official build for the same
@@ -426,6 +509,7 @@ mod tests {
             match *k {
                 "cpu" => assets.push(asset(&format!("llama-{tag}-bin-ubuntu-x64.tar.gz"))),
                 "vulkan" => assets.push(asset(&format!("llama-{tag}-bin-ubuntu-vulkan-x64.tar.gz"))),
+                "rocm" => assets.push(asset(&format!("llama-{tag}-bin-ubuntu-rocm-10.0-x64.tar.gz"))),
                 v => {
                     assets.push(asset(&format!("llama-{tag}-bin-ubuntu-cuda-{v}-x64.tar.gz")));
                     assets.push(asset(&format!("cudart-llama-{tag}-bin-ubuntu-cuda-{v}-x64.tar.gz")));
@@ -442,6 +526,7 @@ mod tests {
             nvidia: Some(Nvidia { name: "x".into(), driver_cuda: Some(driver), min_compute: Some(cc), vram_mib: None }),
             others: Vec::new(),
             vulkan_loader: true,
+            ..Default::default()
         }
     }
 
@@ -466,13 +551,28 @@ mod tests {
     #[test]
     fn other_cards_get_vulkan_and_no_card_the_cpu_build() {
         let r = release("b100", &["cpu", "vulkan", "13.5"]);
-        let amd = Gpus { nvidia: None, others: vec!["AMD"], vulkan_loader: true };
+        let amd = Gpus { others: vec!["AMD"], vulkan_loader: true, ..Default::default() };
         assert_eq!(choose(&r, &amd, "x64").unwrap().flavor, Flavor::Vulkan);
         let no_loader = Gpus { vulkan_loader: false, ..amd.clone() };
         assert_eq!(choose(&r, &no_loader, "x64").unwrap().flavor, Flavor::Cpu);
         assert_eq!(choose(&r, &Gpus::default(), "x64").unwrap().flavor, Flavor::Cpu);
         // Nothing for this processor.
         assert_eq!(choose(&r, &Gpus::default(), "s390x"), None);
+    }
+
+    #[test]
+    fn rocm_needs_its_runtime_and_falls_back_to_vulkan() {
+        let r = release("b100", &["cpu", "vulkan", "rocm", "13.5"]);
+        let flavors = |g: &Gpus| choices(&r, g, "x64").iter().map(|c| c.flavor).collect::<Vec<_>>();
+        let rocm = Gpus { others: vec!["AMD"], gfx: vec!["gfx1100".into()], rocm: Some("/opt/rocm/lib".into()), vulkan_loader: true, ..Default::default() };
+        assert_eq!(flavors(&rocm), vec![Flavor::Rocm(10, 0), Flavor::Vulkan, Flavor::Cpu]);
+        assert_eq!(choose(&r, &rocm, "x64").unwrap().main.name, "llama-b100-bin-ubuntu-rocm-10.0-x64.tar.gz");
+        // Without ROCm's runtime, or a card ROCm doesn't know: Vulkan.
+        assert_eq!(flavors(&Gpus { rocm: None, ..rocm.clone() }), vec![Flavor::Vulkan, Flavor::Cpu]);
+        assert_eq!(flavors(&Gpus { gfx: Vec::new(), ..rocm.clone() }), vec![Flavor::Vulkan, Flavor::Cpu]);
+        // NVIDIA: CUDA, then Vulkan on the same card, then the CPU.
+        assert_eq!(flavors(&nvidia((13, 5), (8, 9))), vec![Flavor::Cuda(13, 5), Flavor::Vulkan, Flavor::Cpu]);
+        assert_eq!(Flavor::Rocm(10, 0).label(), "ROCm 10.0");
     }
 
     #[test]

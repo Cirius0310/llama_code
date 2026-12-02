@@ -150,7 +150,7 @@ fn Summary() -> Element {
 fn DownloadRow() -> Element {
     let app = use_app();
     let core = use_core();
-    let run_active = app.live.read().is_some() || app.tune.read().running();
+    let run_active = app.live.read().is_some();
     let mut models = app.strata_models;
     let Some(d) = models.read().download.clone() else { return rsx! {} };
     let pct = d.file.as_ref().filter(|f| f.2 > 0).map(|f| f.1 as f64 / f.2 as f64 * 100.0);
@@ -389,7 +389,7 @@ fn BuildRow(size: Build, family_title: String, catalog: Catalog) -> Element {
         .clone()
         .filter(|d| d.plan.family == b.family && d.plan.model == b.model);
     let busy = m.download.as_ref().is_some_and(|d| d.running());
-    let run_active = app.live.read().is_some() || app.tune.read().running();
+    let run_active = app.live.read().is_some();
     let (fit_class, fit_text, fit_tip) = match b.fits {
         Some(true) => ("fit fit-good", "Fits", "Strata says this computer's RAM and graphics memory hold it"),
         Some(false) => ("fit fit-partial", "May run slower", "Strata says part of it would be read from the SSD while it writes"),
@@ -480,7 +480,7 @@ fn ConfirmDialog() -> Element {
     let body = match c {
         Confirm::Download { title, plan } => {
             let ready = plan.clone().and_then(|p| p.ok());
-            let run_active = app.live.read().is_some() || app.tune.read().running();
+            let run_active = app.live.read().is_some();
             let ok = ready.as_ref().is_some_and(|p| p.disk_short.is_none()) && !run_active;
             // Setup measures the graphics memory free when it starts.
             let loaded = !matches!(*app.server.read(), crate::ui::state::ServerStatus::Stopped)

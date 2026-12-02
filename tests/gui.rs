@@ -5507,190 +5507,6 @@ fn has_mtp(h: &Harness) -> bool {
     mtp
 }
 
-/// A llama-server stand-in for auto-tuning: it loads at once, and its context and
-/// speeds depend on how many layers its `-ot` value names: each layer costs 18% of
-/// generation speed and frees room for 4,000 tokens, so 5 layers keep half speed.
-/// While the file `$FAKE_TUNE_SLOW` exists, each request takes a second.
-fn fake_tune_server() -> &'static str {
-    static PATH: OnceLock<String> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fake-tune-llama-server");
-        std::fs::write(
-            &path,
-            r#"#!/usr/bin/env python3
-import sys, os, re, json, time, http.server
-a = sys.argv[1:]
-port = int(a[a.index('--port') + 1])
-ot = a[a.index('-ot') + 1] if '-ot' in a else ''
-layers = len(set(n for g in re.findall(r'blk\\\.\(([0-9|]+)\)', ot) for n in g.split('|')))
-tg, pp, n_ctx = 100 / (1 + 0.18 * layers), 2000 / (1 + 0.05 * layers), 50000 + 4000 * layers
-slow = os.environ.get('FAKE_TUNE_SLOW', '')
-class H(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *x): pass
-    def reply(self, body):
-        b = json.dumps(body).encode()
-        self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
-    def do_GET(self):
-        self.reply({'status': 'ok'} if self.path == '/health' else {'default_generation_settings': {'n_ctx': n_ctx}})
-    def do_POST(self):
-        req = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
-        if slow and os.path.exists(slow):
-            time.sleep(1)
-        if self.path == '/tokenize':
-            return self.reply({'tokens': list(range(len(req['content']) // 4))})
-        n = req.get('n_predict', 1)
-        if n == 1:
-            t = {'prompt_n': len(req['prompt']), 'prompt_ms': len(req['prompt']) / pp * 1000, 'predicted_n': 1, 'predicted_ms': 1}
-        else:
-            t = {'prompt_n': len(req['prompt']), 'prompt_ms': 1, 'predicted_n': n, 'predicted_ms': n / tg * 1000}
-        self.reply({'content': '', 'timings': t})
-print('fake llama-server, -ot ' + ot, file=sys.stderr, flush=True)
-http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
-"#,
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.display().to_string()
-    })
-}
-
-#[test]
-#[ignore = "needs Xvfb/openbox/xdotool and a test model; run with --ignored"]
-fn auto_tune_from_settings() {
-    // The tuner reads the real model's layout; the fake server stands in for
-    // llama-server, so nothing loads on the GPU.
-    let slow = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("auto-tune-slow");
-    let _ = std::fs::remove_file(&slow);
-    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
-        ("LLAMA_CODE_SERVER_BIN", fake_tune_server()),
-        ("FAKE_TUNE_SLOW", Box::leak(slow.display().to_string().into_boxed_str()) as &str),
-    ]));
-    let Some(h) = Harness::start("auto-tune", Opts { mode: "bypass", with_model: true, env, ..Default::default() }) else {
-        return;
-    };
-    let open_model_settings = |h: &Harness| {
-        h.click_text(".side-item", "Settings");
-        h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
-        h.click_text(".settings-nav-item", "Model");
-        h.wait_js("auto-tune row", "!!document.querySelector('#tune-start, #tune-stop')", 10);
-    };
-    open_model_settings(&h);
-    assert!(!h.js_bool("!!document.querySelector('#tune-clear')"), "not tuned yet");
-    assert_eq!(h.model_cfg().unwrap()["ctx_size"].as_integer(), Some(16384));
-    h.click("#tune-start");
-    h.wait_js("reading", "document.querySelector('#tune-log')?.textContent.includes('Reading the model')", 10);
-    h.wait_js("measuring", "document.querySelector('#tune-log')?.textContent.includes('Measuring full speed')", 10);
-    h.wait_js("tuned", "!!document.querySelector('#tune-clear')", 60);
-    let row: String = serde_json::from_value(h.js("return document.querySelector('#tune-clear').closest('.set-row').textContent;")).unwrap();
-    assert!(row.contains("70,000 tokens of context instead of 50,000 (+40%)"), "{row}");
-    assert!(row.contains("Generating 52.6 tokens/s (52% of 100.0)"), "{row}");
-    assert!(row.contains("from 5 layers"), "{row}");
-    let log: String = serde_json::from_value(h.js("return document.querySelector('#tune-log').textContent;")).unwrap();
-    assert!(log.contains("Predicted:") && log.contains("in RAM"), "{log}");
-    assert!(h.js_bool("document.querySelector('#tune-start').textContent === 'Tune again'"));
-    h.wait_js("automatic context shown", "document.getElementById('ctx-size').value === '0'", 5);
-    sleep(Duration::from_millis(300));
-    h.screenshot("tuned");
-    // Saved for the model, with an automatic context; no stand-in left running.
-    let m = h.model_cfg().unwrap();
-    assert_eq!(m["ctx_size"].as_integer(), Some(0));
-    assert_eq!(m["tuning"]["n_ctx"].as_integer(), Some(70000));
-    assert_eq!(m["tuning"]["cpu_layers"].as_array().unwrap().len(), 5);
-    assert!(m["tuning"]["cpu_tensors"].as_str().unwrap().contains(r"\.ffn_(up|gate|gate_up|down)\.=CPU"));
-    assert!(h.servers().is_empty(), "{:?}", h.servers());
-    // Changing a server setting it was measured with makes it out of date.
-    let tuned_row = "document.querySelector('#tune-clear').closest('.set-row').textContent";
-    assert!(!h.js_bool(&format!("{tuned_row}.includes('changed since')")));
-    h.click_text("#kv-cache button", "f16");
-    h.wait_js("outdated", &format!("{tuned_row}.includes('Server settings changed since then')"), 5);
-    h.click_text("#kv-cache button", "q8_0");
-    h.wait_js("current again", &format!("!{tuned_row}.includes('changed since')"), 5);
-
-    // Tuning again: a run can't start meanwhile, and Stop ends it, keeping the
-    // earlier result.
-    std::fs::write(&slow, "").unwrap();
-    h.click("#tune-start");
-    h.wait_js("tuning again", "!!document.querySelector('#tune-stop')", 10);
-    h.click(".settings-modal .modal-head .tb-btn");
-    h.wait_js("dialog closed", "!document.querySelector('.settings-modal')", 5);
-    h.wait_js("sidebar status", "document.body.innerText.includes('Auto-tuning')", 10);
-    h.send_prompt("Say hi.");
-    h.wait_js(
-        "run refused",
-        "document.querySelector('.transcript')?.textContent.includes('Auto-tune is measuring the model')",
-        10,
-    );
-    open_model_settings(&h);
-    h.click("#tune-stop");
-    h.wait_js("stopped", "document.querySelector('#tune-log')?.textContent.includes('Stopped.')", 20);
-    let t = std::time::Instant::now();
-    while !h.servers().is_empty() {
-        assert!(t.elapsed().as_secs() < 10, "probe server still running after Stop");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(h.model_cfg().unwrap()["tuning"]["n_ctx"].as_integer(), Some(70000));
-    assert!(h.js_bool("!!document.querySelector('#tune-clear')"));
-    std::fs::remove_file(&slow).unwrap();
-    h.screenshot("stopped");
-
-    // Undo: every weight back on the GPU.
-    h.click("#tune-clear");
-    h.wait_js("undone", "!document.querySelector('#tune-clear')", 5);
-    assert!(h.model_cfg().unwrap().get("tuning").is_none());
-    assert!(h.js_bool("document.querySelector('#tune-start').textContent === 'Tune'"));
-}
-
-/// Auto-tune with the real model and llama-server (takes a few minutes, so only
-/// with `LLAMA_CODE_TEST_TUNE=1`): the tuning keeps half of full speed and gives
-/// more context, and the next run's llama-server keeps those weights in RAM.
-#[test]
-#[ignore = "needs Xvfb/openbox/xdotool, the test model and LLAMA_CODE_TEST_TUNE=1; run with --ignored"]
-fn auto_tune_real_model() {
-    if std::env::var_os("LLAMA_CODE_TEST_TUNE").is_none() {
-        eprintln!("skipping auto_tune_real_model: set LLAMA_CODE_TEST_TUNE=1");
-        return;
-    }
-    let Some(mut h) = Harness::start("auto-tune-real", Opts { server: Server::Own, ..Opts::model() }) else {
-        return;
-    };
-    h.click_text(".side-item", "Settings");
-    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
-    h.click_text(".settings-nav-item", "Model");
-    h.wait_js("auto-tune row", "!!document.querySelector('#tune-start')", 10);
-    h.click("#tune-start");
-    h.wait_js("tuned", "!!document.querySelector('#tune-clear') || !!document.querySelector('#tune-error')", 900);
-    let log: String = serde_json::from_value(h.js("return document.querySelector('#tune-log').textContent;")).unwrap();
-    eprintln!("{log}");
-    assert!(!h.js_bool("!!document.querySelector('#tune-error')"), "{log}");
-    sleep(Duration::from_millis(300));
-    h.screenshot("tuned");
-    let t = h.model_cfg().unwrap()["tuning"].clone();
-    let f = |k: &str| t[k].as_float().or_else(|| t[k].as_integer().map(|i| i as f64)).unwrap();
-    assert!(f("gen_tps") >= 0.5 * f("full_gen_tps") && f("prompt_tps") >= 0.5 * f("full_prompt_tps"), "{t:#?}");
-    assert!(f("n_ctx") > f("full_n_ctx"), "{t:#?}");
-    let ot = t["cpu_tensors"].as_str().expect("weights in RAM").to_string();
-    h.click(".settings-modal .modal-head .tb-btn");
-    h.wait_js("dialog closed", "!document.querySelector('.settings-modal')", 5);
-    assert!(h.servers().is_empty(), "no probe left running");
-
-    // The next message starts llama-server with the tuning and gets an answer.
-    h.send_prompt("Reply with just the word: tuned");
-    h.wait_idle(300);
-    assert!(h.last_reply().to_lowercase().contains("tuned"), "{}", h.last_reply());
-    let servers = h.servers();
-    assert_eq!(servers.len(), 1);
-    assert!(cmdline(&servers[0]).contains(&ot), "{}", cmdline(&servers[0]));
-    let log = h.llama_log();
-    let n_ctx = f("n_ctx") as i64;
-    assert!(
-        log.lines().any(|l| l.contains("n_ctx_slot = ") && l.split("n_ctx_slot = ").nth(1).and_then(|r| r.split(',').next()).and_then(|n| n.trim().parse::<i64>().ok()).is_some_and(|n| (n - n_ctx).abs() < 8192)),
-        "context near the tuned {n_ctx}:\n{}",
-        log.lines().filter(|l| l.contains("n_ctx")).collect::<Vec<_>>().join("\n")
-    );
-    h.kill_app_and_check_server_exits();
-}
-
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model with an MTP head; run with --ignored"]
 fn mtp_model_settings_and_server_flags() {
@@ -5825,7 +5641,7 @@ fn fake_gguf(path: &Path, arch: &str, layers: u32, size: u64) {
 }
 
 /// A model used for the first time starts from the server settings of a model
-/// already set up with the same base model (an abliterated copy of a tuned model),
+/// already set up with the same base model (an abliterated copy of a model set up by hand),
 /// and Settings says where they came from. A different base model doesn't.
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
@@ -5846,7 +5662,7 @@ fn new_model_takes_settings_of_its_base_model() {
     ) else {
         return;
     };
-    // The base model is selected and tuned.
+    // The base model is selected and set up.
     h.stop_app();
     let cfg: String = std::fs::read_to_string(&h.cfg_file)
         .unwrap()
@@ -7504,7 +7320,7 @@ fn llama_cpp_official_build_from_banner() {
             }
         };
         // `--version` takes a moment, so the banner can be seen while it runs.
-        let server = format!("#!/bin/sh\nsleep 2\necho 'version: 1.1.0-dev (build {}, commit 1111111)'\n", &tag[1..]);
+        let server = fake_llama_server(&tag[1..], Some("CUDA0: Fake GPU (16000 MiB, 15000 MiB free)"));
         let main = format!("llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz");
         add(main.clone(), pack(&main, &format!("llama-{tag}"), &[("llama-server", server), ("libggml-cuda.so", "cuda".into())]), true);
         let rt = format!("cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz");
@@ -7584,6 +7400,99 @@ fn llama_cpp_official_build_from_banner() {
     assert_eq!(std::fs::read_to_string(second_dir.join("libcublas.so.12")).unwrap(), "blas");
     assert!(first_dir.join("llama-server").is_file(), "previous build kept as fallback");
     h.wait_js("footer", "document.querySelector('.side-footer-sub')?.textContent.includes('b99999')", 5);
+}
+
+/// A stand-in `llama-server`: `--version` (after 2 s, so the banner can be seen
+/// meanwhile), and `--list-devices` with `device` (none: a build that sees no GPU).
+fn fake_llama_server(build: &str, device: Option<&str>) -> String {
+    let devices = device.map(|d| format!("echo '  {d}'\n")).unwrap_or_default();
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = --list-devices ]; then\n  echo 'Available devices:'\n  {devices}  exit 0\nfi\nsleep 2\necho 'version: 1.1.0-dev (build {build}, commit 1111111)'\n"
+    )
+}
+
+/// An AMD card with ROCm (`LLAMA_CODE_GPU=amd:gfx1100:rocm`): the official ROCm
+/// build is tried first, sees no device, and the Vulkan build is installed instead
+/// (the log says why); Settings → System names the card, ROCm and the memory the
+/// Vulkan build reports; image generation says it needs an NVIDIA card.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn official_rocm_build_falls_back_to_vulkan() {
+    use serde_json::json;
+    use sha2::Digest;
+    let dir = tempfile::tempdir().unwrap();
+    let files = std::sync::Arc::new(Mutex::new(std::collections::HashMap::<String, Vec<u8>>::new()));
+    let port = serve_files(files.clone());
+    let pack = |name: &str, contents: &[(&str, String)]| -> Vec<u8> {
+        let root = dir.path().join("pack").join(name);
+        let top = root.join("llama-b99990");
+        std::fs::create_dir_all(&top).unwrap();
+        for (f, body) in contents {
+            std::fs::write(top.join(f), body).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(top.join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = dir.path().join(name);
+        assert!(Command::new("tar").arg("-czf").arg(&out).arg("-C").arg(&root).arg("llama-b99990").status().unwrap().success());
+        std::fs::read(&out).unwrap()
+    };
+    let mut assets = Vec::new();
+    for (name, contents) in [
+        ("llama-b99990-bin-ubuntu-rocm-10.0-x64.tar.gz", vec![("llama-server", fake_llama_server("99990", None)), ("libggml-hip.so", "hip".to_string())]),
+        ("llama-b99990-bin-ubuntu-vulkan-x64.tar.gz", vec![("llama-server", fake_llama_server("99990", Some("Vulkan0: Fake Radeon RX 7900 XTX (RADV NAVI31) (16384 MiB, 15000 MiB free)")))]),
+        ("llama-b99990-bin-ubuntu-x64.tar.gz", vec![("llama-server", fake_llama_server("99990", None))]),
+    ] {
+        let bytes = pack(name, &contents);
+        let digest: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assets.push(json!({"name": name, "browser_download_url": format!("http://127.0.0.1:{port}/dl/{name}"), "size": bytes.len(), "digest": format!("sha256:{digest}")}));
+        files.lock().unwrap().insert(format!("/dl/{name}"), bytes);
+    }
+    let release = json!([{"tag_name": "b99990", "target_commitish": "3".repeat(40), "assets": assets}]);
+    files.lock().unwrap().insert("/releases".into(), serde_json::to_vec(&release).unwrap());
+    let data = dir.path().join("data");
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_DATA_DIR", leak(data.display().to_string())),
+        ("LLAMA_CODE_LLAMA_RELEASES_URL", leak(format!("http://127.0.0.1:{port}/releases"))),
+        ("LLAMA_CODE_GPU", "amd:gfx1100:rocm"),
+    ]));
+    let Some(h) = Harness::start("rocm-fallback", Opts { env, ..Default::default() }) else {
+        return;
+    };
+    h.wait_js("offer", "document.querySelector('.strip')?.textContent.includes(\"isn't installed yet\")", 10);
+    h.click_text(".strip .btn", "Download");
+    h.wait_js("installed", "!document.querySelector('.strip')", 40);
+    let info = std::fs::read_to_string(data.join("builds").join("3".repeat(40)).join("BUILD_INFO")).unwrap();
+    assert!(info.contains("backend=Vulkan"), "{info}");
+
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "llama.cpp");
+    h.wait_js("vulkan build", "document.querySelector('.settings-content').textContent.includes('b99990 · Vulkan · official build')", 5);
+    h.click_text(".set-row .btn", "Show");
+    h.wait_js(
+        "fallback logged",
+        "document.querySelector('.settings-content .log')?.textContent.includes('the ROCm 10.0 build sees no graphics card; trying the Vulkan build instead')",
+        5,
+    );
+    assert!(h.js_bool("document.querySelector('.settings-content .log').textContent.includes('Sees Vulkan: Fake Radeon RX 7900 XTX (RADV NAVI31) (16384 MiB)')"));
+    h.screenshot("llama");
+
+    h.click_text(".settings-nav-item", "System");
+    h.wait_js(
+        "system",
+        "document.querySelector('.settings-content').textContent.includes('AMD graphics (gfx1100; ROCm, Vulkan); 16.0 GiB of graphics memory, 14.6 GiB free')",
+        15,
+    );
+    assert!(h.js_bool(
+        "[...document.querySelectorAll('.set-row')].find(r => r.querySelector('.set-title')?.textContent === 'ROCm')?.querySelector('.badge')?.textContent === 'Found'"
+    ));
+    h.screenshot("system");
+
+    h.click_text(".settings-nav-item", "Images");
+    h.wait_js("images need nvidia", "document.querySelector('.settings-content').textContent.includes('It needs an NVIDIA graphics card')", 10);
+    assert!(h.js_bool("document.getElementById('images-toggle').disabled"));
+    h.screenshot("images");
 }
 
 /// Building llama.cpp from source without CMake or a compiler: the build stops

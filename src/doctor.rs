@@ -28,6 +28,7 @@ pub enum Pkg {
     Ninja,
     CudaToolkit,
     VulkanDev,
+    Rocm,
     Chromium,
     Pdftotext,
     Python,
@@ -97,8 +98,15 @@ pub fn checks(gpus: &Gpus) -> Vec<Check> {
     if gpus.nvidia.is_some() {
         v.push(Check { name: "CUDA toolkit", found: found(nvcc()), purpose: "builds llama.cpp for NVIDIA cards (without it the build is for Vulkan or the CPU)", level: Level::SourceBuild, pkg: Pkg::CudaToolkit });
     } else if !gpus.others.is_empty() {
-        let found = which("glslc").filter(|_| Path::new("/usr/include/vulkan/vulkan.h").exists());
+        let found = which("glslc").filter(|_| crate::llama::build::vulkan_sdk());
         v.push(Check { name: "Vulkan headers and glslc", found: found.map(|p| p.display().to_string()), purpose: "builds llama.cpp for the graphics card (without them the build is for the CPU)", level: Level::SourceBuild, pkg: Pkg::VulkanDev });
+    }
+    if !gpus.gfx.is_empty() {
+        let found = gpus.rocm.as_ref().map(|d| match crate::llama::build::hipconfig() {
+            Some(h) => format!("{} (HIP SDK: {})", d.display(), h.display()),
+            None => d.display().to_string(),
+        });
+        v.push(Check { name: "ROCm", found, purpose: "lets llama.cpp use ROCm instead of Vulkan on this AMD card (official builds need ROCm 7's runtime; builds from source its HIP SDK)", level: Level::Optional, pkg: Pkg::Rocm });
     }
     let chrome = crate::tools::chrome::find().map(|i| match i.brand {
         Some(b) => format!("{} ({b})", i.exe.display()),
@@ -206,6 +214,9 @@ pub fn packages(d: &Distro, pkg: Pkg) -> Option<&'static [&'static str]> {
         (VulkanDev, Fedora) => &["vulkan-headers", "vulkan-loader-devel", "glslc"],
         (VulkanDev, Arch) => &["vulkan-headers", "vulkan-icd-loader", "shaderc"],
         (VulkanDev, Suse) => &["vulkan-devel", "shaderc"],
+        // Several GB, and the version matters (official builds need ROCm 7): AMD's
+        // own instructions, not one line among the extras.
+        (Rocm, _) => return None,
         // Ubuntu's Chromium is a snap, which the extension can't reach.
         (Chromium, Ubuntu) => return None,
         (Chromium, _) => &["chromium"],
@@ -277,6 +288,11 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     }
 }
 
+/// MiB as GiB with one decimal ("16.0 GiB"), as graphics memory is counted.
+pub fn gib(mib: u64) -> String {
+    format!("{:.1} GiB", mib as f64 / 1024.0)
+}
+
 pub fn gb(bytes: u64) -> String {
     let g = bytes as f64 / 1e9;
     if g >= 1000.0 { format!("{:.1} TB", g / 1000.0) } else { format!("{g:.0} GB") }
@@ -287,10 +303,14 @@ pub fn print_report(from: LlamaFrom) -> bool {
     let gpus = crate::llama::gpu::detect();
     let checks = checks(&gpus);
     let distro = Distro::detect();
-    let row = |k: &str, v: String| println!("{k:<11}{v}");
+    let row = |k: &str, v: String| println!("{k:<12}{v}");
     println!("Llama Code {}\n", env!("CARGO_PKG_VERSION"));
     row("System", system_line());
     row("Graphics", gpus.describe());
+    let server = crate::llama::build::server_binary();
+    if let Some(m) = crate::llama::gpu::memory(server.as_deref()) {
+        row("GPU memory", format!("{}, {} free", gib(m.total_mib), gib(m.free_mib)));
+    }
     let how = match from {
         LlamaFrom::Release => "official builds",
         LlamaFrom::Source => "built from source",
@@ -411,5 +431,6 @@ mod tests {
         assert_eq!(list(&["Git", "CMake", "a C/C++ compiler"]), "Git, CMake and a C/C++ compiler");
         assert_eq!(gb(1_234_000_000_000), "1.2 TB");
         assert_eq!(gb(52_000_000_000), "52 GB");
+        assert_eq!(gib(16376), "16.0 GiB");
     }
 }

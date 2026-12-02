@@ -9,7 +9,7 @@ use crate::models::hf::{self, RepoFiles, RepoInfo, RepoSort, Variant};
 use crate::ui::actions;
 use crate::ui::composer::split_quant;
 use crate::ui::icons::Icon;
-use crate::ui::state::{use_app, use_core};
+use crate::ui::state::use_app;
 
 /// Wait this long after the last keystroke before searching.
 const TYPING_PAUSE: std::time::Duration = std::time::Duration::from_millis(350);
@@ -173,7 +173,6 @@ fn recommended(variants: &[Variant], vram: Option<u64>, ram: Option<u64>) -> Opt
 #[component]
 fn RepoDetail(repo: RepoInfo, on_back: EventHandler<MouseEvent>) -> Element {
     let app = use_app();
-    let core = use_core();
     let id = repo.id.clone();
     let files = use_resource(use_reactive!(|id| async move {
         tokio::spawn(async move { hf::repo_files(&id).await })
@@ -205,7 +204,7 @@ fn RepoDetail(repo: RepoInfo, on_back: EventHandler<MouseEvent>) -> Element {
         }
     });
     let have_projector = have_projector.read().unwrap_or(false);
-    let vram = core.vram_mib.get().copied().flatten().map(|m| m * 1024 * 1024);
+    let vram = crate::llama::gpu::known_total_mib().map(|m| m * 1024 * 1024);
     let ram = download::ram_total();
     let current = app.config.read().model_path.clone();
     let on_local = app.config.read().model_source == crate::config::ModelSource::Local;

@@ -100,6 +100,8 @@ pub async fn get_latest(from: LlamaFrom, log: UnboundedSender<String>, cancel: C
 #[derive(Debug, Clone, PartialEq)]
 pub enum Backend {
     Cuda { nvcc: PathBuf, arch: Option<String> },
+    /// AMD cards through ROCm: `hipconfig`, and the cards' gfx targets.
+    Hip { hipconfig: PathBuf, targets: String },
     Vulkan,
     Cpu,
 }
@@ -109,6 +111,7 @@ impl Backend {
     pub fn kind(&self) -> &'static str {
         match self {
             Backend::Cuda { .. } => "CUDA",
+            Backend::Hip { .. } => "ROCm",
             Backend::Vulkan => "Vulkan",
             Backend::Cpu => "CPU",
         }
@@ -120,6 +123,7 @@ impl Backend {
                 Some(a) => format!("CUDA (sm_{a})"),
                 None => "CUDA".into(),
             },
+            Backend::Hip { targets, .. } => format!("ROCm ({})", targets.replace(';', ", ")),
             Backend::Vulkan => "Vulkan".into(),
             Backend::Cpu => "CPU".into(),
         }
@@ -134,12 +138,36 @@ pub(crate) fn which(bin: &str) -> Option<PathBuf> {
     })
 }
 
-/// Pick the best available GPU backend for this machine.
+/// `hipconfig` (ROCm's), on the PATH or in `/opt/rocm/bin`.
+pub(crate) fn hipconfig() -> Option<PathBuf> {
+    which("hipconfig").or_else(|| {
+        let p = PathBuf::from("/opt/rocm/bin/hipconfig");
+        p.is_file().then_some(p)
+    })
+}
+
+/// The Vulkan headers and `glslc`, which a Vulkan build needs.
+pub(crate) fn vulkan_sdk() -> bool {
+    let headers = ["/usr/include/vulkan/vulkan.h", "/usr/local/include/vulkan/vulkan.h"].iter().any(|p| Path::new(p).exists())
+        || std::process::Command::new("pkg-config").args(["--exists", "vulkan"]).status().is_ok_and(|s| s.success());
+    which("glslc").is_some() && headers
+}
+
+/// Pick the best available GPU backend for this machine: CUDA with the CUDA
+/// toolkit (unless the only cards are AMD's), ROCm with `hipconfig` and an AMD card
+/// ROCm knows, Vulkan with its headers, else the CPU.
 pub fn detect_backend() -> Backend {
     let nvcc = which("nvcc").or_else(|| {
         let p = PathBuf::from("/usr/local/cuda/bin/nvcc");
         p.is_file().then_some(p)
     });
+    let gpus = super::gpu::detect();
+    let hip = hipconfig().filter(|_| !gpus.gfx.is_empty());
+    if let Some(hipconfig) = hip.clone()
+        && (nvcc.is_none() || gpus.nvidia.is_none())
+    {
+        return Backend::Hip { hipconfig, targets: gpus.gfx.join(";") };
+    }
     if let Some(nvcc) = nvcc {
         let arch = std::process::Command::new("nvidia-smi")
             .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
@@ -158,26 +186,12 @@ pub fn detect_backend() -> Backend {
             });
         return Backend::Cuda { nvcc, arch };
     }
-    if which("glslc").is_some() && Path::new("/usr/include/vulkan/vulkan.h").exists() {
+    if vulkan_sdk() {
         return Backend::Vulkan;
     }
     Backend::Cpu
 }
 
-/// Total VRAM of the first GPU in MiB, if nvidia-smi is available.
-pub fn gpu_vram_mib() -> Option<u64> {
-    let out = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
-    String::from_utf8(out.stdout)
-        .ok()?
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
-}
 
 /// Commit SHA of the currently installed build.
 pub fn installed_sha() -> Option<String> {
@@ -329,8 +343,8 @@ pub(crate) async fn run_logged(
     Ok(())
 }
 
-/// Parallel compile jobs: one per CPU, but no more than memory allows (CUDA
-/// template code takes a couple of GB per compiler).
+/// Parallel compile jobs: one per CPU, but no more than memory allows (CUDA and
+/// HIP template code takes a couple of GB per compiler).
 fn build_jobs(cpus: usize, mem_gib: Option<u64>, cuda: bool) -> usize {
     let per_job = if cuda { 3 } else { 1 };
     match mem_gib {
@@ -467,6 +481,24 @@ pub async fn build_latest(
                 configure.arg(format!("-DCMAKE_CUDA_ARCHITECTURES={a}"));
             }
         }
+        Backend::Hip { hipconfig, targets } => {
+            // As llama.cpp's build docs: ROCm's clang and HIP's root from hipconfig.
+            let ask = |flag: &str| {
+                std::process::Command::new(hipconfig)
+                    .arg(flag)
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            if let Some(llvm) = ask("-l") {
+                configure.env("HIPCXX", Path::new(&llvm).join("clang"));
+            }
+            if let Some(root) = ask("-R") {
+                configure.env("HIP_PATH", root);
+            }
+            configure.arg("-DGGML_HIP=ON").arg(format!("-DGPU_TARGETS={targets}"));
+        }
         Backend::Vulkan => {
             configure.arg("-DGGML_VULKAN=ON");
         }
@@ -481,7 +513,7 @@ pub async fn build_latest(
     let jobs = build_jobs(
         cpus,
         mem_total_gib(),
-        matches!(backend, Backend::Cuda { .. }),
+        matches!(backend, Backend::Cuda { .. } | Backend::Hip { .. }),
     );
     let _ = log.send(format!("Compiling with {jobs} jobs"));
     let jobs = jobs.to_string();
@@ -601,6 +633,10 @@ mod tests {
         assert!(!backend_changed(Some("CUDA (sm_86)"), &cuda(Some("89"))));
         assert!(backend_changed(Some("CUDA (sm_86)"), &Backend::Vulkan));
         assert!(backend_changed(Some("CPU"), &cuda(Some("86"))));
+        let hip = Backend::Hip { hipconfig: PathBuf::from("/opt/rocm/bin/hipconfig"), targets: "gfx1100;gfx1030".into() };
+        assert_eq!(hip.label(), "ROCm (gfx1100, gfx1030)");
+        assert!(!backend_changed(Some("ROCm (gfx1100)"), &hip));
+        assert!(backend_changed(Some("Vulkan"), &hip));
         assert!(!backend_changed(Some("Vulkan"), &Backend::Vulkan));
         assert!(backend_changed(None, &Backend::Cpu));
     }

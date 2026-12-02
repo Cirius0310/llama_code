@@ -30,7 +30,6 @@ is a temporary folder.
 | `download <repo> --mmproj` | Download the vision projector |
 | `info [model]` | What the app reads from a GGUF: effort levels, sampling defaults, MTP head, vision |
 | `serve [--port 8080]` | llama-server for the configured model, with the app's arguments |
-| `tune [--save]` | Auto-tune the configured model (GPU must be free; `--save` only with the app closed) |
 
 ## Strata
 

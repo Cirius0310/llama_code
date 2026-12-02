@@ -1220,6 +1220,9 @@ pub fn start_build(app: AppState) {
                 w.installed = Some(sha.clone());
                 w.info = build::installed_info();
                 w.remote = Some(sha);
+                // Without nvidia-smi or amdgpu's files, the GPU memory comes from
+                // llama-server, which may only now be here.
+                tokio::task::spawn_blocking(|| crate::llama::gpu::refresh_known_total(build::server_binary().as_deref()));
                 if from == LlamaFrom::Release {
                     w.remote_tag = w.info.as_ref().and_then(|i| i.tag.clone());
                     w.remote_what = None;
@@ -1336,97 +1339,6 @@ pub fn use_strata_model(app: AppState, core: Arc<Core>, id: &str) {
     } else {
         set_model_source(app, core, crate::config::ModelSource::Strata);
     }
-}
-
-/// Auto-tune llama-server for the selected model (Settings → Model): takes the GPU,
-/// probes several settings (`llama::tune`) and saves the best in the model's
-/// settings. Not while a run is active; runs started meanwhile are refused.
-pub fn tune_start(app: AppState, core: Arc<Core>) {
-    let mut tune = app.tune;
-    if app.busy() || tune.peek().running() {
-        return;
-    }
-    let cfg = app.config.peek().clone();
-    let fail = |msg: String| {
-        let mut tune = tune;
-        tune.set(super::state::TuneState { error: Some(msg), ..Default::default() });
-    };
-    if app.strata_models.peek().tune.as_ref().is_some_and(|t| t.running()) {
-        return fail("Strata is tuning a model and needs the graphics card. Wait for it to finish.".into());
-    }
-    if crate::llama::server::external_url().is_some() {
-        return fail("The app uses another llama-server (LLAMA_CODE_SERVER_URL). Auto-tune needs to start its own.".into());
-    }
-    let Some(binary) = build::server_binary() else {
-        return fail("llama.cpp isn't built yet.".into());
-    };
-    let Some(spec) = ServerSpec::from_config(binary, &cfg) else {
-        return fail("No model selected.".into());
-    };
-    let key = crate::config::model_key(&spec.model);
-    let cancel = CancellationToken::new();
-    *core.tune_cancel.lock().unwrap() = Some(cancel.clone());
-    tune.set(super::state::TuneState { model: Some(key.clone()), ..Default::default() });
-    let mut server = app.server;
-    server.set(ServerStatus::Starting("Auto-tuning".into()));
-    let mut config = app.config;
-    spawn_forever(async move {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let c2 = core.clone();
-        let cancel2 = cancel.clone();
-        let task = tokio::spawn(async move {
-            // A Strata model of before lets go of the GPU too.
-            c2.strata.stop().await;
-            let logs: crate::llama::server::Logs = Default::default();
-            let _gpu = c2.server.lock_gpu(logs.clone()).await;
-            let say = move |s: String| {
-                let _ = tx.send(s);
-            };
-            crate::llama::tune::tune(&spec, logs, &cancel2, &say).await
-        });
-        while let Some(line) = rx.recv().await {
-            if !line.starts_with("  ") {
-                server.set(ServerStatus::Starting(format!("Auto-tuning: {line}")));
-            }
-            tune.write().log.push(line);
-        }
-        let res = task.await;
-        *core.tune_cancel.lock().unwrap() = None;
-        let mut w = tune.write();
-        w.model = None;
-        match res {
-            Ok(Ok(t)) => {
-                w.log.push(crate::llama::tune::summary(&t));
-                config.write().set_tuning(&key, Some(t));
-                app.save_config();
-                // The field is uncontrolled: show the automatic size if it's open.
-                super::widgets::set_input_value("ctx-size", "0");
-            }
-            Ok(Err(_)) if cancel.is_cancelled() => w.log.push("Stopped.".into()),
-            Ok(Err(e)) => w.error = Some(format!("Auto-tune failed: {e:#}")),
-            Err(e) => w.error = Some(format!("Auto-tune failed: {e}")),
-        }
-        server.set(ServerStatus::Stopped);
-    });
-}
-
-/// Stop the auto-tuning in progress (its llama-server goes with it).
-pub fn tune_stop(core: &Core) {
-    if let Some(c) = core.tune_cancel.lock().unwrap().as_ref() {
-        c.cancel();
-    }
-}
-
-/// Forget the selected model's tuning: every weight back on the GPU.
-pub fn tune_clear(app: AppState) {
-    let mut config = app.config;
-    let key = config.peek().model_path.as_deref().map(crate::config::model_key);
-    if let Some(key) = key {
-        config.write().set_tuning(&key, None);
-        app.save_config();
-    }
-    let mut tune = app.tune;
-    tune.set(Default::default());
 }
 
 /// Look up ComfyUI's latest commit (Settings → Images).
@@ -1795,8 +1707,7 @@ pub fn strata_download(app: AppState, core: Arc<Core>, plan: crate::strata::cata
 }
 
 /// Run Strata's setup for `plan`: a download, or with `again` an installed model set
-/// up again with other settings (Settings → Model). Not while a run or llama.cpp's
-/// auto-tune is active: setup
+/// up again with other settings (Settings → Model). Not while a run is active: setup
 /// sizes the model by the graphics memory free when it starts (`effective_vram_gb` in
 /// Strata's setup.py), so llama-server and Strata let go of the GPU first, else a
 /// model loaded meanwhile would have it set up for a nearly full card.
@@ -1804,7 +1715,7 @@ fn strata_run_setup(app: AppState, core: Arc<Core>, plan: crate::strata::catalog
     use crate::strata::control::Event;
     use super::state::ModelDownload;
     let mut m = app.strata_models;
-    if m.peek().download.as_ref().is_some_and(|d| d.running()) || app.busy() || app.tune.peek().running() {
+    if m.peek().download.as_ref().is_some_and(|d| d.running()) || app.busy() {
         return;
     }
     let cancel = CancellationToken::new();
@@ -1956,7 +1867,7 @@ static STRATA_TUNE_CANCEL: std::sync::Mutex<Option<CancellationToken>> = std::sy
 pub fn strata_tune(app: AppState, core: Arc<Core>, mode: &'static str) {
     use super::state::StrataTune;
     let mut m = app.strata_models;
-    if app.busy() || app.tune.peek().running() || m.peek().tune.as_ref().is_some_and(|t| t.running()) {
+    if app.busy() || m.peek().tune.as_ref().is_some_and(|t| t.running()) {
         return;
     }
     let cfg = app.config.peek().clone();
@@ -2437,9 +2348,6 @@ async fn start_server(
             server.set(ServerStatus::Error(format!("{e:#}")));
             format!("{e:#}")
         });
-    }
-    if live.app.tune.peek().running() {
-        return Err("Auto-tune is measuring the model. Wait for it to finish, or stop it in Settings → Model.".into());
     }
     if cfg.model_source == crate::config::ModelSource::Strata {
         return start_strata(live, core, cfg, cancel).await;

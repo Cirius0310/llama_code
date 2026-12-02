@@ -120,9 +120,9 @@ fn Heading(title: String, q: String) -> Element {
 }
 
 #[component]
-pub fn Toggle(on: bool, onchange: EventHandler<bool>, #[props(default)] id: String) -> Element {
+pub fn Toggle(on: bool, onchange: EventHandler<bool>, #[props(default)] id: String, #[props(default)] disabled: bool) -> Element {
     rsx! {
-        button { class: if on { "toggle on" } else { "toggle" }, id: "{id}", role: "switch",
+        button { class: if on { "toggle on" } else { "toggle" }, id: "{id}", role: "switch", disabled,
             "aria-checked": "{on}",
             onclick: move |_| onchange.call(!on),
             span { class: "toggle-knob" }
@@ -200,7 +200,7 @@ fn ModelSection(q: String) -> Element {
     let app = use_app();
     let core = use_core();
     let source = app.config.read().model_source;
-    let busy = app.busy() || app.tune.read().running();
+    let busy = app.busy();
     rsx! {
         Heading { title: "Model", q: q.clone() }
         Row { title: "Model source", desc: "Local runs a GGUF model on this computer with llama.cpp. Strata runs a large mixture-of-experts model on this computer, shared between the graphics card, RAM and SSD. OpenRouter runs models on its servers through its API, paid per token (some models are free).", q: q.clone(),
@@ -331,8 +331,7 @@ fn StrataModelSettingsRows(q: String, id: String) -> Element {
     // Strata's setup runs one at a time: a model downloading on the Models page
     // holds it too (a change made meanwhile would be saved but not set up).
     let downloading = m.download.as_ref().is_some_and(|d| d.running());
-    let llama_tuning = app.tune.read().running();
-    let locked = busy || downloading || tuning || llama_tuning;
+    let locked = busy || downloading || tuning;
     let lock_tip = if locked { "Available when no run, download, set-up or tune is active" } else { "" };
     // Ask Strata's tuner once per model whether it has anything to do.
     let plan_id = id.clone();
@@ -710,18 +709,6 @@ fn LocalModelSection(q: String) -> Element {
         Some(p) => format!("Loads {} so the model can read images.", p.file_name().unwrap().to_string_lossy()),
         None => "No vision projector (mmproj) next to this model. Add one on the Models page to enable image input.".into(),
     };
-    let tune = app.tune.read().clone();
-    let busy = app.busy();
-    let tuned = ms.tuning.clone();
-    let tuned_desc = tuned.as_ref().map(|t| {
-        let when = chrono::DateTime::parse_from_rfc3339(&t.tuned_at)
-            .map(|d| d.format("%b %-d, %H:%M").to_string())
-            .unwrap_or_else(|_| t.tuned_at.clone());
-        let build = t.llama_cpp.as_deref().map(|s| format!(" with llama.cpp {}", short(s))).unwrap_or_default();
-        let stale = if cfg.tuning_outdated() { " Server settings changed since then: tune again to measure them." } else { "" };
-        format!("{} Measured {when}{build}.{stale} Undo puts every weight back on the GPU.", crate::llama::tune::summary(t))
-    });
-    let (core_start, core_stop) = (core.clone(), core.clone());
     let restart = move |_| {
         let core = core.clone();
         spawn(async move {
@@ -778,29 +765,9 @@ fn LocalModelSection(q: String) -> Element {
         Row { title: "{name}", desc: "{model_desc}", q: q.clone(),
             button { class: "btn", onclick: move |_| { settings.set(None); view.set(View::Models); }, "Change…" }
         }
-        Row { title: "Context size", desc: "Tokens the model can see at once (-c). 0 picks the largest context that fits in VRAM next to the model's weights (at least {AUTO_CTX_MIN}); Auto-tune makes room for more. Empty uses the default ({ctx_default}).", q: q.clone(),
+        Row { title: "Context size", desc: "Tokens the model can see at once (-c). 0 picks the largest context that fits in VRAM next to the model's weights (at least {AUTO_CTX_MIN}). Empty uses the default ({ctx_default}).", q: q.clone(),
             input { class: "input set-input", id: "ctx-size", r#type: "number", min: "0", initial_value: "{fmt(ms.ctx_size)}", placeholder: "{ctx_default}",
                 onchange: move |e| { let v = opt(&e.value()); upd1(Box::new(move |m| m.ctx_size = v)); } }
-        }
-        Row { title: "Auto-tune", desc: "Finds the largest context this GPU can hold while generating and reading prompts at half of full speed or more, by keeping some layers' weights in system RAM. Takes a few minutes; llama-server restarts several times.", q: q.clone(),
-            if tune.running() {
-                button { class: "btn", id: "tune-stop", onclick: move |_| actions::tune_stop(&core_stop), "Stop" }
-            } else {
-                button { class: "btn", id: "tune-start", disabled: busy,
-                    title: if busy { "Available when no run is active" } else { "" },
-                    onclick: move |_| actions::tune_start(app, core_start.clone()),
-                    if tuned.is_some() { "Tune again" } else { "Tune" }
-                }
-            }
-        }
-        if q.is_empty() && !tune.log.is_empty() {
-            div { class: "log tune-log", id: "tune-log", pre { "{tune.log.join(\"\\n\")}" } }
-        }
-        if let Some(e) = &tune.error { div { class: "error-text", id: "tune-error", "{e}" } }
-        if let Some(desc) = tuned_desc {
-            Row { title: "Tuned", desc: "{desc}", q: q.clone(),
-                button { class: "btn", id: "tune-clear", disabled: tune.running(), onclick: move |_| actions::tune_clear(app), "Undo" }
-            }
         }
         Row { title: "KV cache type", desc: "-ctk / -ctv. q8_0 halves the cache's VRAM at a small cost in precision, leaving room for more context or layers on the GPU.", q: q.clone(),
             div { class: "segmented", id: "kv-cache",
@@ -1194,12 +1161,20 @@ fn ImagesSection(q: String) -> Element {
         _ => format!("{} of {} files missing", missing.len(), models::FILES.len()),
     };
     let mut comfy_logs = use_signal(Vec::<String>::new);
+    // The app's ComfyUI runs PyTorch's CUDA build (nvidia-smi is slow: off the UI thread).
+    let gpus = use_resource(|| async { tokio::task::spawn_blocking(crate::llama::gpu::detect).await.ok() });
+    let no_nvidia = gpus.read().clone().flatten().is_some_and(|g| g.nvidia.is_none()) && crate::comfy::external_url().is_none();
+    let images_desc = if no_nvidia {
+        "Lets the model make images with MOSS-Image, through a ComfyUI of the app's own. It needs an NVIDIA graphics card: the ComfyUI runs PyTorch's CUDA build, and this computer has no NVIDIA card."
+    } else {
+        "Lets the model make images with MOSS-Image, through a ComfyUI of the app's own. Turning it on installs ComfyUI with PyTorch (about 8 GB) and downloads the model (about 15 GB)."
+    };
     rsx! {
         Heading { title: "Images", q: q.clone() }
         Row { title: "Image generation",
-            desc: "Lets the model make images with MOSS-Image, through a ComfyUI of the app's own. Turning it on installs ComfyUI with PyTorch (about 8 GB) and downloads the model (about 15 GB).",
+            desc: "{images_desc}",
             q: q.clone(),
-            Toggle { on: cfg.enabled, id: "images-toggle",
+            Toggle { on: cfg.enabled, id: "images-toggle", disabled: no_nvidia && !cfg.enabled,
                 onchange: move |v: bool| {
                     config.write().images.enabled = v;
                     app.save_config();
@@ -1583,7 +1558,11 @@ fn SystemSection(q: String) -> Element {
         let _ = rev();
         tokio::task::spawn_blocking(|| {
             let gpus = crate::llama::gpu::detect();
-            (doctor::system_line(), gpus.describe(), doctor::checks(&gpus), doctor::Distro::detect())
+            let mut graphics = gpus.describe();
+            if let Some(m) = crate::llama::gpu::memory(crate::llama::build::server_binary().as_deref()) {
+                graphics += &format!("; {} of graphics memory, {} free", doctor::gib(m.total_mib), doctor::gib(m.free_mib));
+            }
+            (doctor::system_line(), graphics, doctor::checks(&gpus), doctor::Distro::detect())
         })
         .await
         .ok()

@@ -2,7 +2,7 @@
 
 A local coding agent desktop app in Rust: a Dioxus 0.7 desktop UI (WebKitGTK webview) modeled on
 the Claude Code desktop app, driving `llama-server` from a llama.cpp checkout it builds itself.
-Private repo `Cirius0310/llama_code`, branch `main`. The user runs it on KDE Plasma 6 (Wayland)
+Public repo `Cirius0310/llama_code`, branch `main`. The user runs it on KDE Plasma 6 (Wayland)
 with an NVIDIA GPU.
 
 ## Map
@@ -87,12 +87,20 @@ with an NVIDIA GPU.
   switches `current`; `method` picks how llama.cpp is got: `Config::llama_cpp_from`, else official builds
   unless the installed build was made here, so installs from before keep building; a source build first
   checks Git/CMake/compiler (`doctor::missing_for_source_build`) and the banner then offers "Use official
-  build"), `release.rs` (official builds from ggml-org's GitHub releases: `choose` picks CUDA (newest
+  build"; `detect_backend`: CUDA (nvcc), HIP for AMD gfx targets with `hipconfig` (`GGML_HIP`, `GPU_TARGETS`,
+  HIPCXX/HIP_PATH from hipconfig), Vulkan (`vulkan_sdk`: headers or pkg-config, and glslc), CPU), `release.rs` (official builds from ggml-org's GitHub releases: `choose` picks CUDA (newest
   version ≤ the driver's, CUDA 13 only for compute ≥ 7.5) with its cudart archive, else Vulkan (AMD/Intel
   with a Vulkan loader), else CPU; `best` takes the newest release with the best build (releases appear
   while assets upload); SHA-256 from GitHub's `digest`, `--version` must run, cudart reused from the
-  installed build (`CUDART_FILES`); `LLAMA_CODE_LLAMA_RELEASES_URL` for a stand-in), `gpu.rs` (NVIDIA via
-  `nvidia-smi`, AMD/Intel via sysfs vendor ids, Vulkan loader; `LLAMA_CODE_GPU` stands in), `server.rs` (spawn llama-server; `tuning_args`:
+  installed build (`CUDART_FILES`); `choices` orders CUDA → ROCm (an AMD gfx target and ROCm's runtime
+  installed: the official ROCm build doesn't carry libamdhip64/rocblas/hipblas) → Vulkan → CPU, and a GPU
+  build must list its device (`check_devices`, `--list-devices`) or the next one is installed;
+  `LLAMA_CODE_LLAMA_RELEASES_URL` for a stand-in), `gpu.rs` (NVIDIA via `nvidia-smi`, AMD/Intel via sysfs
+  vendor ids, AMD gfx targets from `/sys/class/kfd`, the ROCm runtime's folder (`rocm_library_path` puts it
+  on `LD_LIBRARY_PATH` for ROCm builds, in `server::command`), Vulkan loader; `memory`: nvidia-smi, amdgpu's
+  `mem_info_vram_*`, else `llama-server --list-devices`, for any backend; `known_total_mib` for the Models
+  page, refreshed at launch and after an install; `LLAMA_CODE_GPU`
+  stands in: `none`, `vulkan`, `amd:<gfx>[:rocm]`, `nvidia:<cuda>:<cc>`), `server.rs` (spawn llama-server; `tuning_args`:
   `-c` or automatic context via `--fit` (ctx 0), `-np 1` (one slot: hybrid models keep a recurrent
   state per slot), KV cache type, `--spec-type draft-mtp` plus `--spec-draft-n-ubatch 64` for GGUFs
   with an MTP head, detected in `models/gguf.rs`; `--slot-save-path <data>/slots`;
@@ -100,25 +108,8 @@ with an NVIDIA GPU.
   `ensure`/`resume` for the same spec starts it on the same port (the run keeps its URL) and
   restores the slot), `client.rs`
   (OpenAI-style streaming; `ChatMessage`, whose app-only fields `time`/`kind` are stripped in `to_api`),
-  `tune.rs` (auto-tuning, Settings → Model → Auto-tune and `llama_code tune [--save]`: the most
-  context that keeps generation and prompt reading at `SPEED_FLOOR` (half) of full speed. Any model:
-  units are the FFN tensors of each layer (MoE: expert tensors) from `gguf::layout` (tensor sizes
-  from header offsets), largest layers first, MTP layers left out; `-ot <pattern>=CPU` moves the
-  first k and `--fit` (automatic context, forced in probes) picks the context. Each probe starts
-  llama-server, measures prompt speed and generation on code, prose and JSON, and stops it.
-  Generation is compared by time per decoding step, not tokens/s: greedy runs part ways once the
-  arithmetic changes, so draft acceptance differs by chance, while weights in RAM only change the
-  step time, linearly in their bytes (Qwen3.8 27B: +0.036 ms/MiB on 30 ms). After full speed and a
-  2-layer probe (doubled while the model doesn't start) `predict` names k; the search tries it, its
-  neighbour, then bisects to the edge: the most units that keep the floor, or the fewest that reach
-  the trained context (Qwen3.8 27B: 4–5 probes, ~2–3 min; a 35 GB MoE takes minutes per probe).
-  llama.cpp's own placement (whole layers) cost 74% for 5 layers and MTP off 55%: neither is used;
-  the KV type (precision) is the user's. It manages `-fitt` only without one in the extra args
-  and without the projector on the GPU (llama-server adds its worst case to the target). The result
-  is `ModelSettings::tuning` (`Config::set_tuning`: forces ctx 0, stores `tuning_fingerprint`;
-  `tuning_outdated` flags it in Settings), applied by `tuning_args`; the GPU is held with
-  `ServerHandle::lock_gpu`, runs are refused meanwhile (`start_server`), `AppState::tune` holds the
-  progress; `--probe <k>` measures given unit counts with per-step details).
+  no auto-tune: it was removed on the user's request (2026-12-02), with its `-ot`/`-fitt` flags; old
+  settings files' `tuning` tables are ignored).
 - Image generation (optional, Settings → Images, `Config::images`): the GenerateImage tool
   (`tools/image.rs`) is offered only while it is on (`definitions(images)`, `AgentRun::images`)
   and runs in the agent loop (`agent::execute`): it takes `comfy::LOCK`, pauses llama-server
@@ -293,6 +284,8 @@ with an NVIDIA GPU.
 - Always-allow rules for commands, sites and web searches are saved per project folder
   (`Config::allowed`, `permissions::kept_per_project`; Settings → Permissions removes them);
   "Allow all edits" stays in the session (`Session::always_allow`).
+- Image generation needs NVIDIA (PyTorch's CUDA build): without an NVIDIA card Settings → Images says so
+  and its switch is disabled.
 - `src/doctor.rs`: requirements (`checks`: Needed / for source builds / Optional), distro from
   os-release and per-distro package names (`packages`, `install_command`); `llama_code doctor` and
   Settings → System (`settings::SystemSection`).
@@ -306,7 +299,7 @@ with an NVIDIA GPU.
   app never has); `libxdo.so.3` is gone from Arch and Fedora. OpenSSL 3 stays (dioxus's tungstenite with
   native-tls; Arch: `openssl-3`).
 - `src/install.rs` (install/uninstall launcher and icons), `src/single.rs` (single instance socket),
-  `src/cli.rs` (`llama_code run|serve|build|download|install|tune|...`; `serve` runs llama-server
+  `src/cli.rs` (`llama_code run|serve|build|download|install|doctor|...`; `serve` runs llama-server
   with the app's arguments, `server::command`).
 
 ## Commands
@@ -391,15 +384,10 @@ reinstall the release build so the KDE menu launcher runs the new version.
   llama_code strata install`, then `strata folder …/models` and `strata download inkling-2-mini SQ-15`
   (15 GB; Qwen3.6-35B-A3B UD-Q4_K_XL, 23 GB, also exercises tuning and Strata's Qwen engine). The
   user's own Strata (in their app, models on the 2 TB SSD) has Inkling-2-Mini SQ-15.
-- llama.cpp downloads: `llama_cpp_official_build_from_banner` serves a stand-in release list and small
-  archives (`serve_files`, `LLAMA_CODE_LLAMA_RELEASES_URL`) with `LLAMA_CODE_GPU` set; never the real
+- llama.cpp downloads: `llama_cpp_official_build_from_banner` and `official_rocm_build_falls_back_to_vulkan`
+  serve a stand-in release list and small archives with `fake_llama_server` (`--version`, `--list-devices`) (`serve_files`, `LLAMA_CODE_LLAMA_RELEASES_URL`) with `LLAMA_CODE_GPU` set; never the real
   GitHub list in tests (`source_build_names_missing_tools` points it at a closed port).
-- Auto-tune tests: `fake_tune_server` (Python; context and speeds follow how many layers its
-  `-ot` names, slow while `$FAKE_TUNE_SLOW` exists) with the real model's layout;
-  `auto_tune_real_model` tunes with the real llama-server (~2–3 min) only with
-  `LLAMA_CODE_TEST_TUNE=1`.
-- Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_TUNE_TRACE=1`
-  (per-step details of each tuning probe), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files|none` (the pane at launch; Session details when unset, `none` in the GUI tests),
+- Dev aids: `LLAMA_CODE_WEB_TRACE=1` (how each Chrome page load went), `LLAMA_CODE_AUTOPROMPT`, `LLAMA_CODE_PANE=info|diff|terminal|files|none` (the pane at launch; Session details when unset, `none` in the GUI tests),
   `LLAMA_CODE_EXPAND_TOOLS=1`, `LLAMA_CODE_COMPACT_AT=0.5` (compact earlier),
   `LLAMA_CODE_SERVER_URL` (use a running llama-server, e.g. from `llama_code serve --port N`,
   instead of starting one); data/config/sessions dirs can be overridden with
