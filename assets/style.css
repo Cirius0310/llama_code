@@ -545,6 +545,11 @@ a.link { color: var(--clay); cursor: pointer; }
 .meta-folder > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .meta-folder .icon { color: var(--text-2); }
 .cmp-meta .popover-anchor, .cmp-meta .popover-trigger { min-width: 0; }
+/* A narrow row: only the model's name (and a new session's folder) gives up room;
+   the permission mode and the context ring keep their size. The folder keeps a few
+   letters of its name (its auto margin hides the room when there is more). */
+.cmp-meta > .popover-anchor:not(:has(#model-btn)) { flex-shrink: 0; }
+.cmp-meta > .meta-folder-wrap { min-width: 96px; }
 .meta-btn:hover, .popover-anchor.open .meta-btn { background: var(--hover); }
 .meta-dim { color: var(--muted); }
 .meta-btn.mode-ask { color: var(--amber-text); }

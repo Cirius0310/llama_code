@@ -4827,6 +4827,82 @@ fn narrow_window_fits_the_panes() {
     h.screenshot("wide-again");
 }
 
+/// The composer's bottom row in a narrow main column (a 1440x900 window with the
+/// sidebar and the Changes pane open): only the model's name gives up room, cut
+/// off with an ellipsis; the permission mode and the context ring keep their size
+/// and don't run into each other. Also with the folder button of a new session.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn composer_meta_row_narrow() {
+    let Some(mut h) = Harness::start("meta_narrow", Opts { mode: "bypass", ..Default::default() }) else {
+        return;
+    };
+    // A long model name like the user's; the name comes from the path alone.
+    let model = h.sessions.parent().unwrap().join("Qwen3.8-27B-Abliterated-GSQ-Orca-IQ3_S-MTP.gguf");
+    std::fs::write(&model, b"").unwrap();
+    let id = "meta-narrow";
+    let session = serde_json::json!({
+        "id": id, "title": "Narrow composer", "project": h.project,
+        "created": "2026-11-24T10:00:00+00:00", "updated": "2026-11-24T10:00:00+00:00",
+        "messages": [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "Hi."}]
+    });
+    std::fs::write(h.sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+    h.stop_app();
+    let cfg: String = std::fs::read_to_string(&h.cfg_file)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("model_path") && !l.starts_with("last_session"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&h.cfg_file, format!("last_session = \"{id}\"\nmodel_path = {:?}\n{cfg}\n", model.display().to_string())).unwrap();
+    h.launch_app();
+    h.wait_js("session open", "document.querySelector('.tb-title-text')?.textContent === 'Narrow composer'", 10);
+    h.wait_js("model named", "document.querySelector('#model-btn')?.textContent.startsWith('Qwen3.8-27B-Abliterated')", 5);
+    if h.window("state")["maximized"] == true {
+        h.window("unmaximize");
+        h.wait_window("unmaximized", |s| s["maximized"] == false, 10);
+    }
+    h.xdo(&["windowsize", "--sync", &h.wid(), "1440", "900"]);
+    h.wait_js("1440 wide", "innerWidth >= 1430 && innerWidth <= 1450", 5);
+    h.click(".tb-btn[title=Changes]");
+    h.wait_js("changes pane", "!!document.querySelector('.diff-body')", 10);
+    assert!(h.js_bool("!!document.querySelector('.body > .sidebar')"), "the sidebar stays in its column");
+
+    // The model's name is cut off; the mode's label is whole, and the buttons
+    // follow each other inside the row without overlapping.
+    let fits = "(() => {
+        const row = document.querySelector('.cmp-meta');
+        const r = e => e.getBoundingClientRect();
+        const model = document.querySelector('#model-btn'), name = model.firstElementChild;
+        const mode = row.querySelector('.meta-btn[class*=mode-]'), ring = row.querySelector('.ctx-ring');
+        const folder = row.querySelector('#folder-btn');
+        return name.scrollWidth > name.clientWidth && name.clientWidth >= 24
+            && mode.scrollWidth <= mode.clientWidth && mode.textContent === 'Bypass permissions'
+            && (!folder || (r(folder).right <= r(model).left + 0.5 && folder.querySelector('span:not(.icon)').clientWidth >= 24))
+            && r(model).right <= r(mode).left + 0.5
+            && r(mode).right <= r(ring).left + 0.5
+            && r(ring).width >= 18 && r(ring).right <= r(row).right + 0.5;
+    })()";
+    let measure = "const row = document.querySelector('.cmp-meta');
+        const m = sel => { const e = sel ? row.querySelector(sel) : row; if (!e) return null; const b = e.getBoundingClientRect();
+            return [Math.round(b.left), Math.round(b.right), e.clientWidth, e.scrollWidth]; };
+        return { row: m(null), folder: m('#folder-btn'), folderName: m('#folder-btn > span:not(.icon)'), icons: [...row.querySelectorAll('#folder-btn > .icon')].map(e => e.getBoundingClientRect().width), model: m('#model-btn'), name: m('#model-btn > span'),
+            mode: m('.meta-btn[class*=mode-]'), ring: m('.ctx-ring') };";
+    let ok = h.js_bool(fits);
+    sleep(Duration::from_millis(400));
+    h.screenshot("session");
+    assert!(ok, "{}", h.js(measure));
+
+    // A new session adds the folder button at the left: it and the model's name
+    // share what is left, and the folder keeps a few letters of its name.
+    h.click_text(".side-item", "New");
+    h.wait_js("new session", "!!document.querySelector('#folder-btn')", 5);
+    let ok = h.js_bool(fits);
+    sleep(Duration::from_millis(400));
+    h.screenshot("new-session");
+    assert!(ok, "{}", h.js(measure));
+}
+
 #[test]
 #[ignore]
 fn sidebar_session_menu() {
