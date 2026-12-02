@@ -1,0 +1,116 @@
+# Models
+
+Settings → Model → **Model source** picks where the model runs:
+
+- **Local**: a GGUF model on this computer, run by llama.cpp's `llama-server`, which the app
+  builds itself.
+- **Strata**: a large mixture-of-experts model on this computer, shared between the
+  graphics card, RAM and SSD.
+- **OpenRouter**: models on OpenRouter's servers, paid per token (some are free).
+
+The model menu under the message box lists the models of all three, so picking one there
+also switches the source. Its **Effort** submenu sets how much the model thinks, for models
+that support it.
+
+Only one of llama-server and Strata holds the GPU at a time: starting one stops the other.
+**Unload model** in the ⋯ menu stops both.
+
+## Local models (llama.cpp)
+
+### llama.cpp builds
+
+The app keeps a llama.cpp checkout and builds `master` for the GPU it finds: CUDA (the
+architecture comes from `nvidia-smi`), Vulkan, or the CPU. At launch it compares the
+installed commit with the latest and shows a banner when there is a newer one. Each build
+goes to its own folder and the previous one stays as a fallback; the server restarts on the
+new build with the next message. Settings → llama.cpp shows both commits, the build log and
+llama-server's log (also while a model is loading).
+
+### Getting models
+
+**Models** (sidebar) → **On this computer**:
+
+- your models, with a ⋯ menu: model settings, show in folder, open on Hugging Face, and
+  delete (its files and a projector no other model uses). **Add vision** downloads the
+  projector of a model that has one on the Hub;
+- GGUFs already in the Hugging Face and llama.cpp caches;
+- unfinished downloads and unused projectors, to clean up;
+- Hugging Face: trending models and search. A repository lists its quantizations with
+  their size and whether each fits the GPU, partly spills to the CPU, or is too large.
+
+Downloads resume after a stop, are checked against the Hub's SHA-256, and handle split
+GGUFs.
+
+![The Models page](screenshots/models.png)
+
+### Settings per model
+
+Settings → **Model** (each model keeps its own):
+
+- **Context size**: 64k by default. 0 lets llama.cpp pick the largest context that fits in
+  VRAM next to the weights (at least 16k); the context ring then shows last time's size
+  until the model loads.
+- **Auto-tune**: finds the largest context the GPU can hold while generating and reading
+  prompts at half of full speed or more, by keeping some of the weights in system RAM.
+  It starts llama-server several times and takes a few minutes (Qwen3.8 27B: about 2–3).
+  Settings says when the result is out of date: after a change to the KV cache type, MTP,
+  vision, GPU layers or extra arguments.
+- **KV cache type** (f16 or q8_0), **GPU layers**, **extra llama-server arguments**.
+- **Multi-token prediction**: GGUFs with an MTP head (e.g. Qwen3.8) draft tokens with it,
+  on by default. The session details pane shows how many drafted tokens were accepted.
+- **Image input**: the vision projector on or off, on the GPU or the CPU, and the image
+  token budget.
+
+A model used for the first time starts from the settings of a model already set up with the
+same base model (same shape, size within 5%: another quantization or a fine-tune); Settings
+names which.
+
+Settings → **Sampling**: temperature, top-p, top-k, min-p, penalties, the most tokens a
+reply may have (no cap by default), reasoning effort, and presets from the model's vendor
+for known families. Empty fields use the GGUF's defaults.
+
+llama-server runs with one slot and a RAM prompt cache of a third of the RAM (8–32 GiB), so
+the conversation stays cached between turns and while a subagent runs.
+
+### Using a server that is already running
+
+`llama-code serve --port 8080` runs llama-server for the configured model with the app's
+arguments. Point the app (or several) at it with
+`LLAMA_CODE_SERVER_URL=http://127.0.0.1:8080`; the app's own server settings then don't
+apply.
+
+## Strata
+
+[Strata](https://github.com/niko1221/strata) runs mixture-of-experts models too large for
+the GPU, keeping the experts in RAM and on the SSD. The app installs and runs its own copy;
+it never uses a Strata installed elsewhere.
+
+1. Settings → **Strata** → **Install** (about 95 MB, plus the engine for your GPU). Choose
+   the **Model folder** there: models are large, so put it on a big disk. "Update Strata
+   automatically" checks Strata's signed update feed at launch and once a day.
+2. **Models** → **Strata** lists what Strata offers, each marked "Fits" or "May run
+   slower" on this computer. **Download** shows the plan first (disk space, license).
+3. Pick the model in the model menu, or in Settings → Model with Strata as the source.
+
+Settings → Model for a Strata model:
+
+- **Context**, **Pictures**, and for Qwen3.8-Flash-Next models **KV format** and
+  **Drafting**: changing these runs Strata's setup again (seconds), which recomputes how
+  the model is split between GPU, RAM and SSD.
+- **Leave RAM for my work** (keeps a fifth of the RAM, 5–8 GB, free), **Unload when idle**
+  and **Engine options**: applied at each start.
+- **Tune for this computer**: Strata's own tuner. Quick takes about 20 minutes, thorough up
+  to 2 hours; the result applies at every later start.
+
+Updates and **Remove Strata** wait while a run, download or tune uses Strata. Remove deletes
+Strata's programs, never the models.
+
+## OpenRouter
+
+1. Get an API key at openrouter.ai, then paste it in Settings → Model with OpenRouter as the
+   source (or set `OPENROUTER_API_KEY`). The key is stored in its own file, readable only by
+   you, not in `config.toml`.
+2. **Models** → **OpenRouter** lists the models that can use tools, with their context and
+   price per million tokens. **Use** runs one now; **Add to menu** keeps it in the model menu.
+3. **Context limit** caps how much of a model's window is used. Every step sends the whole
+   conversation and is paid per token, so a smaller window compacts sooner and costs less.
