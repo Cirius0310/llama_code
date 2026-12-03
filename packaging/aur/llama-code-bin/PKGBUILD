@@ -9,7 +9,7 @@ pkgdesc="Local coding agent desktop app powered by llama.cpp (release build)"
 arch=('x86_64')
 url="https://github.com/Cirius0310/llama_code"
 license=('MIT')
-depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'glib2' 'cairo' 'gdk-pixbuf2' 'openssl-3' 'gcc-libs' 'glibc')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'glib2' 'cairo' 'gdk-pixbuf2' 'openssl-3' 'libgcc' 'libstdc++' 'glibc' 'hicolor-icon-theme')
 optdepends=('git: the Diff pane, the branch menu, ComfyUI and llama.cpp builds from source'
             'chromium: Google searches and pages that need a browser'
             'poppler: WebFetch reads PDFs'
@@ -19,7 +19,7 @@ optdepends=('git: the Diff pane, the branch menu, ComfyUI and llama.cpp builds f
 provides=('llama-code')
 conflicts=('llama-code' 'llama-code-git')
 options=('!debug')
-source=("llama-code-$pkgver-linux-x86_64.tar.gz::$url/releases/download/v$pkgver/llama-code-$pkgver-linux-x86_64.tar.gz")
+source=("llama-code-$pkgver-linux-$CARCH.tar.gz::$url/releases/download/v$pkgver/llama-code-$pkgver-linux-$CARCH.tar.gz")
 sha256sums=('SKIP')
 
 package() {

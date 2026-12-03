@@ -9,7 +9,7 @@ pkgdesc="Local coding agent desktop app powered by llama.cpp (latest commit)"
 arch=('x86_64')
 url="https://github.com/Cirius0310/llama_code"
 license=('MIT')
-depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'glib2' 'cairo' 'gdk-pixbuf2' 'openssl' 'gcc-libs' 'glibc')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'glib2' 'cairo' 'gdk-pixbuf2' 'openssl' 'libgcc' 'libstdc++' 'glibc' 'hicolor-icon-theme')
 makedepends=('git' 'cargo' 'clang' 'cmake' 'pkgconf')
 optdepends=('git: the Diff pane, the branch menu, ComfyUI and llama.cpp builds from source'
             'chromium: Google searches and pages that need a browser'
