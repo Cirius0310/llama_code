@@ -14,7 +14,7 @@ with three quarters of the drafted tokens accepted.*
 
 - **Works in your project**: reads, edits and runs code, with a shell that keeps background
   tasks and answers interactive prompts, web pages and Google search through your own
-  Chrome, and subagents for broad questions.
+  Chrome (Yahoo, Bing and DuckDuckGo without it), and subagents for broad questions.
 - **Asks before it acts**: Ask, Accept edits, Plan and Bypass modes. It asks questions when
   a choice is yours, and in Plan mode shows a plan to approve before changing anything.
 - **Keeps long sessions going**: compacts the context with a record the app keeps itself,
@@ -56,4 +56,6 @@ download a model on the **Models** page, pick a folder, and describe a task.
 
 ## License
 
-[MIT](LICENSE). Icons are adapted from [Lucide](https://lucide.dev) (ISC license).
+[MIT](LICENSE). Icons are adapted from [Lucide](https://lucide.dev) (ISC license). WebFetch's
+and WebSearch's ways without a browser follow [sharp-search](https://github.com/Belluxx/sharp-search)
+(MIT).

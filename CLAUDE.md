@@ -45,11 +45,23 @@ with an NVIDIA GPU.
   (`ai_overview`) from its `main-col` column, the part behind "Show more" (`aria-hidden`, which
   Readability drops) included, images and "[Highlight start]" labels left out); per-site
   permission rules `WebFetch(host)`;
-  blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer);
+  blocked/refused/JavaScript-only pages go to `chrome.rs` (`settle` picks the answer); when no
+  browser got the page (Off, none installed, still blocked), `fetch_without_browser` asks as Safari
+  (`SAFARI`, wreq's Safari 26.4), then as Slack's and iMessage's link previews (`PREVIEW_AGENTS`):
+  sharp-search's (github.com/Belluxx/sharp-search, MIT) ways, 35 → 42 of its 61 bot-protected pages
+  without a browser on 2026-12-03 (its offline JS-challenge runner helped only Reddit, so not ported);
+  `detect_block` knows Anubis (`id="anubis_version"`), Akamai's `sec-if-cpt-container` and DuckDuckGo's
+  CAPTCHA, which answer 200;
   `llama_code fetch [--raw|--browser] <url>` to try it), `web_search.rs` (WebSearch: Google
   with `hl=en` in the user's Chrome only, through `extension::load`, read by `web::read_rendered`
-  and `google_results`; no separate-Chrome fallback; `LLAMA_CODE_SEARCH_URL` points it at a
-  test page; `llama_code web-search <query>` to try it), `extension.rs` ("Your Chrome":
+  and `google_results`; never the separate Chrome; when that Chrome isn't connected, fails or Google
+  turns the search away (`NoGoogle`), `metasearch.rs` asks Yahoo, Bing and DuckDuckGo's HTML pages at
+  once as Safari (Bing and DuckDuckGo refuse Chrome's fingerprint), unwraps their redirect links,
+  merges by Σ1/rank × engines; the answer starts "Web search: … From: …" and names engines that failed;
+  own parsers (SearXNG is AGPL; its "google cse" engine borrows another site's CX id, not used);
+  `LLAMA_CODE_SEARCH_URL` points Google at a test page, `LLAMA_CODE_SEARCH_ENGINES_URL` the engines
+  (`<base>/yahoo|bing|duckduckgo`; the GUI harness sets a closed port by default); `llama_code
+  web-search [--engines] <query>` to try it), `extension.rs` ("Your Chrome":
   the user's running Chrome through the extension in `assets/chrome-extension`, whose manifest
   key fixes its id; one minimized normal window per page (an active tab would un-minimize a
   shared one; no tab groups: Chrome saves them to the bookmarks bar; visits stay in the
@@ -384,6 +396,10 @@ reinstall the release build so the KDE menu launcher runs the new version.
   llama_code strata install`, then `strata folder …/models` and `strata download inkling-2-mini SQ-15`
   (15 GB; Qwen3.6-35B-A3B UD-Q4_K_XL, 23 GB, also exercises tuning and Strata's Qwen engine). The
   user's own Strata (in their app, models on the 2 TB SSD) has Inkling-2-Mini SQ-15.
+- Web fallbacks: `web_search_without_chrome_asks_other_engines` (stand-in Yahoo/Bing/DuckDuckGo pages)
+  and `web_fetch_without_a_browser_poses_as_a_link_preview` (a site that only serves Slackbot). Real
+  engines and bot-protected sites judge this IP: DuckDuckGo answered every query with a CAPTCHA after
+  a few dozen, and Google's widget rate-limited after ~150.
 - llama.cpp downloads: `llama_cpp_official_build_from_banner` and `official_rocm_build_falls_back_to_vulkan`
   serve a stand-in release list and small archives with `fake_llama_server` (`--version`, `--list-devices`) (`serve_files`, `LLAMA_CODE_LLAMA_RELEASES_URL`) with `LLAMA_CODE_GPU` set; never the real
   GitHub list in tests (`source_build_names_missing_tools` points it at a closed port).

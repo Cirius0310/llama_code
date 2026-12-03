@@ -56,7 +56,7 @@ is a temporary folder.
 | Command | What it does |
 |---|---|
 | `fetch [--raw] [--browser] [--offset N] <url>…` | What WebFetch would give the model |
-| `web-search [--page N] <query>` | What WebSearch would give the model |
+| `web-search [--page N] [--engines] <query>` | What WebSearch would give the model (`--engines`: Yahoo, Bing and DuckDuckGo, as without your Chrome) |
 | `setup-chrome` | Set up the Chrome extension and say whether it is connected |
 | `comfy install` / `update` / `status` | The app's ComfyUI and MOSS-Image |
 | `image <prompt> [-o out.png] [--aspect 16:9] [--width W --height H] [--seed N] [--fast]` | Make an image (GPU must be free) |

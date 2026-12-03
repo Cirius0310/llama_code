@@ -128,6 +128,10 @@ pub enum Command {
         /// Results page (1 = the first ten results).
         #[arg(long, default_value_t = 1)]
         page: u32,
+        /// Skip Google in your Chrome: ask Yahoo, Bing and DuckDuckGo directly, as
+        /// WebSearch does when that Chrome isn't there.
+        #[arg(long)]
+        engines: bool,
     },
     /// Set up the Llama Code extension, which lets WebFetch load pages in your own
     /// Chrome, and say whether it is connected.
@@ -411,7 +415,18 @@ pub async fn main(cmd: Command) -> Result<()> {
             }
             Ok(())
         }
-        Command::WebSearch { query, page } => {
+        Command::WebSearch { query, page, engines: true } => {
+            let q = query.join(" ");
+            match tools::web_search::without_chrome(&q, page).await {
+                Ok(p) => println!("{}", tools::web_search::render_engines(&q, page, &p, None)),
+                Err(e) => {
+                    println!("Web search: {q}\nError: {e}");
+                    std::process::exit(1);
+                }
+            }
+            Ok(())
+        }
+        Command::WebSearch { query, page, .. } => {
             let ctx = tools::ToolContext::new(std::env::current_dir()?);
             let args = serde_json::json!({ "query": query.join(" "), "page": page });
             let out = tools::execute("WebSearch", &args.to_string(), &ctx).await;

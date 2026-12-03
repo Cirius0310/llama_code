@@ -21,7 +21,16 @@ Settings → Web → **Load pages in a browser** picks which browser:
   up, the window comes forward so it can finish or you can solve it.
 - **Separate**: a hidden Chrome of the app's own with a fresh profile and no logins. It also
   stands in while your Chrome isn't connected.
-- **Off**: such pages are reported as blocked.
+- **Off**: no browser.
+
+When no browser gets the page (none installed, **Off**, or still blocked there), WebFetch asks
+again posing as Safari, then as the link previews of Slack and iMessage, which many sites
+let through so shared links show a preview. The page says which one got it. These tricks come
+from [sharp-search](https://github.com/Belluxx/sharp-search). On its list of 61 pages behind
+bot checks (Cloudflare, Akamai, DataDome, PerimeterX and others), WebFetch without a browser
+read 35 before and 42 with them (sharp-search: 38 in the same run); a site's verdict also
+depends on the IP and the day. Anubis's proof-of-work page and Akamai's and DuckDuckGo's
+CAPTCHAs are recognized as bot checks too.
 
 Except in Bypass mode, reading a page asks first; **Always allow** on the card covers that
 site in this project folder.
@@ -30,8 +39,14 @@ site in this project folder.
 
 WebSearch searches Google in your own Chrome, through the extension, whatever Settings → Web
 says: Google turns automated browsers away. The model gets the results (title, link,
-snippet) and Google's AI Overview, and reads the pages that matter with WebFetch. Without the
-extension connected, a search fails and says why.
+snippet) and Google's AI Overview, and reads the pages that matter with WebFetch.
+
+Without the extension connected, or when Google turns a search away, WebSearch asks Yahoo,
+Bing and DuckDuckGo directly (their plain HTML pages, posing as Safari), at once, and merges
+their lists: a page several engines list goes up. The results say where they came from and
+which engine didn't answer (DuckDuckGo asks for a CAPTCHA after many searches in a row). On
+25 coding and documentation searches the expected site was in the top 5 every time. The idea
+is sharp-search's, which merges engines through SearXNG.
 
 ## Setting up the extension
 
@@ -56,4 +71,5 @@ llama-code fetch https://example.com            # what the model would get
 llama-code fetch --browser https://example.com  # load it in a browser right away
 llama-code fetch --raw https://example.com      # the plain response: status, headers, body
 llama-code web-search "rust async traits"       # a Google search through your Chrome
+llama-code web-search --engines "rust async traits"  # Yahoo, Bing and DuckDuckGo instead
 ```

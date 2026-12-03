@@ -459,6 +459,8 @@ impl Harness {
             ("LLAMA_CODE_CHROME_USER_DATA", root.join("chrome-user")),
             // Its native host must not script the user's KWin (it shares their D-Bus).
             ("LLAMA_CODE_NO_KWIN", PathBuf::from("1")),
+            // WebSearch's fallback engines: nothing listens there unless a test serves them.
+            ("LLAMA_CODE_SEARCH_ENGINES_URL", PathBuf::from("http://127.0.0.1:9")),
         ]
     }
 
@@ -2584,8 +2586,9 @@ fn web_search_in_your_chrome() {
         return;
     };
 
-    // The extension isn't set up: the search fails at once, saying so, and no
-    // separate Chrome stands in (the tests' Settings say "separate").
+    // The extension isn't set up: Google fails at once, saying so, and no separate
+    // Chrome stands in (the tests' Settings say "separate"); the other engines are
+    // asked instead (nothing answers for them here).
     let out = h.cli_with(&["web-search", "heron census 2026"], env);
     assert!(out.contains("isn't set up") && out.contains("Settings > Web"), "{out}");
     let separate = h.sessions.with_file_name("browser").join("separate");
@@ -2658,6 +2661,153 @@ fn web_search_in_your_chrome() {
     assert!(overview.contains("Volunteers counted 4182 grey herons in 2026.") && overview.contains("1907 nests"), "{out}");
     assert!(!out.contains("base64") && !out.contains("Highlight") && !out.contains("AI Mode"), "{out}");
     drop(chrome);
+}
+
+/// A site that refuses browsers and plain requests alike (403), but serves Slack's
+/// link previews: WebFetch tries the plain request, the browser, then Safari's
+/// fingerprint and the link previews, and says the page came as Slack's preview.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn web_fetch_without_a_browser_poses_as_a_link_preview() {
+    use serde_json::json;
+    let article = "<html><head><title>Heron census</title></head><body><article><h1>Heron census</h1><p>Volunteers counted 4182 grey herons along the northern shore of the lake this year, more than in any year before, and 1907 nests in the reeds.</p><p>The count is done each spring from boats and from the shore, by teams that walk the same paths every year so the numbers can be compared.</p></article></body></html>";
+    let (site, log) = serve_http(move |_, head| {
+        if head.contains("Slackbot-LinkExpanding") {
+            ("200 OK", vec![("Content-Type", "text/html; charset=utf-8".to_string())], article.to_string())
+        } else {
+            ("403 Forbidden", vec![("Content-Type", "text/html".to_string())], "<html><body>Forbidden</body></html>".to_string())
+        }
+    });
+    let url = format!("http://127.0.0.1:{site}/census");
+    let say = |text: &str| {
+        sse(&[
+            json!({"choices":[{"delta":{"content":text}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ])
+    };
+    let args = json!({"urls": [url]}).to_string();
+    let (port, _seen) = serve_chat(move |req, idx| {
+        if req.get("tools").is_none() {
+            return say("Herons");
+        }
+        match idx {
+            0 => sse(&[
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"WebFetch","arguments":args}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ]),
+            _ => say("4182 grey herons."),
+        }
+    });
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", &*Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str()))]));
+    let Some(h) = Harness::start("fetch-preview", Opts { mode: "bypass", with_model: true, env, ..Default::default() }) else {
+        return;
+    };
+    h.send_prompt("How many herons were counted?");
+    h.wait_idle(90);
+    h.click(".tool-group > .muted-line");
+    h.wait_js("steps listed", "document.querySelectorAll('.tg-panel .step').length >= 1", 5);
+    h.click(".tg-panel .step-head");
+    h.wait_js(
+        "page as a link preview",
+        "[...document.querySelectorAll('.tg-panel .step-output')].some(o => o.textContent.includes(\"Loaded in: a plain request posing as Slack's link preview\") && o.textContent.includes('4182 grey herons'))",
+        10,
+    );
+    h.screenshot("preview");
+    let agents: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.lines().find(|l| l.to_ascii_lowercase().starts_with("user-agent:")).map(str::to_string))
+        .collect();
+    // Chrome's fingerprint first, Safari's before the previews, Slack's last.
+    assert!(agents.first().is_some_and(|a| a.contains("Chrome/")), "{agents:?}");
+    assert!(agents.iter().any(|a| a.contains("Safari/") && !a.contains("Chrome") && !a.contains("facebook")), "{agents:?}");
+    assert!(agents.last().is_some_and(|a| a.contains("Slackbot")), "{agents:?}");
+}
+
+/// WebSearch without the user's Chrome: the extension isn't set up, so Yahoo, Bing
+/// and DuckDuckGo are asked directly (stand-ins at `LLAMA_CODE_SEARCH_ENGINES_URL`);
+/// their results are merged (the page both Yahoo and Bing list comes first), the
+/// step says where they came from, and DuckDuckGo's CAPTCHA is named.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn web_search_without_chrome_asks_other_engines() {
+    use serde_json::json;
+    let yahoo = r#"<html><body><div class="dd algo algo-sr"><div class="compTitle"><a href="https://r.search.yahoo.com/_ylt=A/RV=2/RU=https%3a%2f%2fbirds.example%2fherons/RK=2/RS=x-"><h3 class="title"><span>Herons of the lake</span></h3></a></div><div class="compText"><p>Where the herons feed and nest.</p></div></div>
+        <div class="dd algo algo-sr"><div class="compTitle"><a href="https://r.search.yahoo.com/_ylt=B/RU=https%3a%2f%2fcensus.example%2fheron-2026/RK=2/RS=y-"><h3 class="title"><span>Heron census 2026</span></h3></a></div><div class="compText"><p>Volunteers counted 4182 grey herons.</p></div></div></body></html>"#;
+    let bing = r#"<html><body><ol id="b_results"><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=1&amp;u=a1aHR0cHM6Ly9jZW5zdXMuZXhhbXBsZS9oZXJvbi0yMDI2&amp;ntb=1">Heron census 2026 - results</a></h2><div class="b_caption"><p>The 2026 count of grey herons along the northern shore, by volunteers.<a href="https://www.bing.com/ck/a?u=x">Read more</a></p></div></li>
+        <li class="b_algo"><h2><a href="https://lake.example/">Lake guide</a></h2><p>Visiting the lake.</p></li></ol></body></html>"#;
+    let captcha = r#"<html><body><form id="challenge-form"><div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div></form></body></html>"#;
+    let (engines, log) = serve_http(move |path, _| {
+        let html = ("Content-Type", "text/html; charset=utf-8".to_string());
+        if path.starts_with("/yahoo?") {
+            ("200 OK", vec![html], yahoo.to_string())
+        } else if path.starts_with("/bing?") {
+            ("200 OK", vec![html], bing.to_string())
+        } else if path.starts_with("/duckduckgo") {
+            ("200 OK", vec![html], captcha.to_string())
+        } else {
+            ("404 Not Found", vec![], "not found".into())
+        }
+    });
+    let say = |text: &str| {
+        sse(&[
+            json!({"choices":[{"delta":{"content":text}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ])
+    };
+    let (port, _seen) = serve_chat(move |req, idx| {
+        if req.get("tools").is_none() {
+            return say("Herons");
+        }
+        match idx {
+            0 => sse(&[
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"WebSearch","arguments":"{\"query\":\"heron census 2026\"}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ]),
+            _ => say("The census counted 4182 grey herons."),
+        }
+    });
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_SERVER_URL", leak(format!("http://127.0.0.1:{port}"))),
+        ("LLAMA_CODE_SEARCH_ENGINES_URL", leak(format!("http://127.0.0.1:{engines}"))),
+    ]));
+    let Some(h) = Harness::start("search-engines", Opts { mode: "bypass", with_model: true, env, ..Default::default() }) else {
+        return;
+    };
+    h.send_prompt("How many herons did the 2026 census count?");
+    h.wait_idle(60);
+    h.wait_js(
+        "group summary",
+        "[...document.querySelectorAll('.tg-text')].some(t => /searched the web for/i.test(t.textContent))",
+        10,
+    );
+    h.click(".tool-group > .muted-line");
+    h.wait_js("steps listed", "document.querySelectorAll('.tg-panel .step').length >= 1", 5);
+    h.click_text(".tg-panel .step-head", "Searched the web for");
+    h.wait_js(
+        "results from the other engines",
+        "[...document.querySelectorAll('.tg-panel .step-output')].some(o => o.textContent.includes('From: Yahoo, Bing, asked directly'))",
+        5,
+    );
+    let out: String = serde_json::from_value(h.js(
+        "return [...document.querySelectorAll('.tg-panel .step-output')].map(o => o.textContent).find(t => t.includes('From: Yahoo')) ?? ''",
+    ))
+    .unwrap();
+    assert!(out.contains("Google in the user's Chrome wasn't available"), "{out}");
+    assert!(out.contains("No answer from DuckDuckGo"), "{out}");
+    // Both engines list the census page: it comes first, with Bing's longer snippet.
+    let first = out.find("census.example/heron-2026").unwrap_or(usize::MAX);
+    let lake = out.find("birds.example/herons").unwrap_or(0);
+    assert!(first < lake, "{out}");
+    assert!(out.contains("by volunteers") && !out.contains("Read more"), "{out}");
+    h.screenshot("results");
+    let requests = log.lock().unwrap().clone();
+    assert!(requests.iter().any(|r| r.starts_with("GET /yahoo?p=heron+census+2026")), "{requests:?}");
+    assert!(requests.iter().any(|r| r.starts_with("GET /bing?q=heron+census+2026")), "{requests:?}");
+    assert!(requests.iter().any(|r| r.starts_with("POST /duckduckgo")), "{requests:?}");
 }
 
 #[test]

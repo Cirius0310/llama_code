@@ -8,6 +8,10 @@
 //! extension (`extension.rs`), or a separate hidden one (`chrome.rs`), as
 //! Settings say. What is still blocked there is reported, so the model looks
 //! elsewhere.
+//! When no browser gets the page either (none installed, turned off, or still
+//! blocked there), `fetch_without_browser` tries what sharp-search
+//! (github.com/Belluxx/sharp-search, MIT) does: Safari's fingerprint, then the
+//! link previews of Slack and iMessage, which many sites let through.
 //! HTML is reduced to its readable part (Mozilla Readability's method, via
 //! `dom_smoothie`) and returned as Markdown.
 
@@ -152,6 +156,41 @@ static CLIENT: LazyLock<Result<wreq::Client, String>> = LazyLock::new(|| {
         .map_err(|e| e.to_string())
 });
 
+/// A client with Safari's TLS and HTTP/2 fingerprint and headers: some checks let
+/// Safari through where they stop Chrome's (Bing, DuckDuckGo, Bloomberg, Skyscanner
+/// on 2026-12-03). Also the fallback search's client (`metasearch.rs`).
+pub(super) static SAFARI: LazyLock<Result<wreq::Client, String>> = LazyLock::new(|| {
+    wreq::Client::builder()
+        .emulation(Emulation::builder().profile(Profile::Safari26_4).platform(Platform::MacOS).build())
+        .cookie_store(true)
+        .redirect(wreq::redirect::Policy::limited(10))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())
+});
+
+/// Link-preview fetchers (Slack's, then iMessage's, which names Facebook's and
+/// Twitter's too): sites that turn bots away often serve their pages to these, so
+/// shared links show a preview. sharp-search's list.
+const PREVIEW_AGENTS: [(&str, &str); 2] = [
+    ("Slack's link preview", "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)"),
+    (
+        "iMessage's link preview",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_11_1) AppleWebKit/601.2.4 (KHTML, like Gecko) Version/9.0.1 Safari/601.2.4 facebookexternalhit/1.1 Facebot Twitterbot/1.0",
+    ),
+];
+
+fn preview_client(agent: &str) -> Result<wreq::Client, String> {
+    wreq::Client::builder()
+        .user_agent(agent)
+        .redirect(wreq::redirect::Policy::limited(10))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 type Cache = HashMap<String, (Instant, Arc<Page>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
@@ -201,6 +240,17 @@ pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
         Err(Failure::Other("loading pages in Chrome is turned off in Settings".into()))
     } else {
         from_chrome(&url, mode).await
+    };
+    // No browser got it: the ways past bot checks that need none.
+    let second = match second {
+        Err(e) => {
+            let have = match &first {
+                Some(Ok(p)) => p.text.len(),
+                _ => 0,
+            };
+            fetch_without_browser(&url, have).await.ok_or(e)
+        }
+        ok => ok,
     };
     let result = settle(first, second);
     if let Ok(p) = &result {
@@ -342,12 +392,54 @@ pub(super) async fn read_rendered(url: &Url, r: Rendered, via: String) -> Result
 
 /// Fetch one URL over HTTP.
 async fn fetch_http(url: &Url) -> Result<Page, Failure> {
+    let client = CLIENT
+        .as_ref()
+        .map_err(|e| Failure::Other(format!("the HTTP client failed to start: {e}")))?;
+    fetch_http_with(client, url).await
+}
+
+/// Without a browser: ask as Safari, then as the link previews (`PREVIEW_AGENTS`).
+/// The first readable page wins; a page that needs JavaScript only when it has more
+/// text than `have` (what the plain request got). `None` when nothing got through.
+async fn fetch_without_browser(url: &Url, have: usize) -> Option<Page> {
+    let mut best: Option<Page> = None;
+    let mut most = have;
+    let mut consider = |p: Page, via: String| -> bool {
+        if !p.needs_js {
+            best = Some(Page { via, ..p });
+            return true;
+        }
+        if p.text.len() > most {
+            most = p.text.len();
+            best = Some(Page { via, ..p });
+        }
+        false
+    };
+    if let Ok(safari) = SAFARI.as_ref()
+        && let Ok(p) = fetch_http_with(safari, url).await
+        && consider(p, "a plain request posing as Safari (no browser got the page)".into())
+    {
+        return best;
+    }
+    for (name, agent) in PREVIEW_AGENTS {
+        let Ok(client) = preview_client(agent) else { continue };
+        if let Ok(p) = fetch_http_with(&client, url).await
+            && consider(p, format!("a plain request posing as {name} (no browser got the page)"))
+        {
+            return best;
+        }
+    }
+    best
+}
+
+/// Fetch one URL over HTTP with `client`.
+async fn fetch_http_with(client: &wreq::Client, url: &Url) -> Result<Page, Failure> {
     let Raw {
         status,
         headers,
         url: final_url,
         body,
-    } = fetch_raw(url).await?;
+    } = fetch_raw_with(client, url).await?;
     let ctype = header(&headers, "content-type");
     let mime = ctype.split(';').next().unwrap_or("").trim().to_string();
     let textual = is_textual(&mime) || (mime.is_empty() && !body.contains(&0));
@@ -383,6 +475,10 @@ pub async fn fetch_raw(url: &Url) -> Result<Raw, Failure> {
     let client = CLIENT
         .as_ref()
         .map_err(|e| Failure::Other(format!("the HTTP client failed to start: {e}")))?;
+    fetch_raw_with(client, url).await
+}
+
+async fn fetch_raw_with(client: &wreq::Client, url: &Url) -> Result<Raw, Failure> {
     let resp = client
         .get(url.as_str())
         .send()
@@ -545,6 +641,17 @@ pub fn detect_block(status: u16, headers: &HeaderMap, url: &Url, body: &str) -> 
     }
     if refused && (h("server").contains("akamaighost") || has("errors.edgesuite.net")) {
         return Some("Akamai refused the request (\"Access Denied\")".into());
+    }
+    // Anubis (proof of work; kernel.org, sourceware, ffmpeg) answers 200 with its
+    // page; Akamai's CAPTCHA too. Markers as sharp-search found them.
+    if has("id=\"anubis_version\"") {
+        return Some("Anubis answered with a proof-of-work check".into());
+    }
+    if has("id=\"sec-if-cpt-container\"") {
+        return Some("Akamai answered with a bot check (CAPTCHA)".into());
+    }
+    if host.ends_with("duckduckgo.com") && (has("anomaly-modal") || has("bots use duckduckgo")) {
+        return Some("DuckDuckGo answered with a CAPTCHA".into());
     }
     if refused && h("server") == "ddos-guard" {
         return Some("DDoS-Guard answered with a bot check".into());
@@ -1241,6 +1348,12 @@ mod tests {
         assert!(detect_block(429, &none, &url("https://s.com/"), "slow down").unwrap().contains("429"));
         let reddit = r#"<form hidden method="GET" action="/r/rust/"><input type="hidden" name="js_challenge" value="1"/><input type="hidden" name="jsc_token" value="ab"/></form>"#;
         assert!(detect_block(200, &none, &url("https://www.reddit.com/r/rust/"), reddit).unwrap().starts_with("Reddit answered with a JavaScript check"));
+        // Anubis and Akamai's CAPTCHA answer 200.
+        let anubis = r#"<title>LF git repositories</title><script id="anubis_version" type="application/json">"v1.21"</script>"#;
+        assert!(detect_block(200, &none, &url("https://lore.kernel.org/lkml/"), anubis).unwrap().contains("Anubis"));
+        assert!(detect_block(200, &none, &url("https://s.com/"), r#"<div id="sec-if-cpt-container">"#).unwrap().contains("Akamai"));
+        let ddg = r#"<div class="anomaly-modal__title">Unfortunately, bots use DuckDuckGo too.</div>"#;
+        assert!(detect_block(200, &none, &url("https://html.duckduckgo.com/html/?q=x"), ddg).unwrap().contains("DuckDuckGo"));
         assert_eq!(detect_block(404, &none, &url("https://s.com/"), "not found"), None);
         assert_eq!(detect_block(200, &none, &url("https://s.com/"), "<p>hello</p>"), None);
     }

@@ -68,6 +68,7 @@ folders, and nothing touches your desktop, Chrome or installs. They need
 | `LLAMA_CODE_LEGACY_DISPLAY=1` | XWayland with CPU drawing instead of native Wayland |
 | `LLAMA_CODE_GPU=none\|vulkan\|amd:<gfx>[:rocm]\|nvidia:<CUDA>:<compute>` | Stand-in for the graphics detection (e.g. `nvidia:13.0:8.9`, `amd:gfx1100:rocm`); with anything but `nvidia`, graphics memory comes from llama-server's `--list-devices` |
 | `LLAMA_CODE_LLAMA_RELEASES_URL` | Another list of llama.cpp releases (GitHub's JSON) |
+| `LLAMA_CODE_SEARCH_ENGINES_URL` | Where WebSearch's fallback engines are asked (`<base>/yahoo`, `/bing`, `/duckduckgo`) |
 
 ## Packages
 
