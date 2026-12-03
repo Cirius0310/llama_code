@@ -5968,6 +5968,51 @@ fn new_model_takes_settings_of_its_base_model() {
     assert!(h.js_bool("!document.querySelector('.settings-content').textContent.includes('copied from')"));
 }
 
+/// MiniCPM5-15B-A2.5B starts with its model card's sampling for thinking (no top-k,
+/// min-p 0), and Settings offers the card's set for thinking off too.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn minicpm5_starts_with_its_model_cards_sampling() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("data/models/openbmb__MiniCPM5-15B-A2.5B-GGUF/MiniCPM5-15B-A2.5B-Q8_0.gguf");
+    fake_gguf(&model, "minicpm5_moe", 28, 20_000_000);
+    let data: &'static str = Box::leak(dir.path().join("data").display().to_string().into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([("LLAMA_CODE_DATA_DIR", data)]));
+    let Some(h) = Harness::start("minicpm5-sampling", Opts { env, fresh_model_settings: true, ..Default::default() }) else {
+        return;
+    };
+    let name = "MiniCPM5-15B-A2.5B-Q8_0";
+    h.click_text(".side-item", "Models");
+    h.wait_js("model listed", &format!("!!document.querySelector(\"#local-models .row[data-name='{name}']\")"), 10);
+    h.js(&format!("document.querySelector(\"#local-models .row[data-name='{name}'] .btn.primary\").id = 'use-model'; return true;"));
+    h.click("#use-model");
+    h.wait_js("model active", &format!("!!document.querySelector(\"#local-models .row.active[data-name='{name}']\")"), 10);
+    let sampling = |m: &toml::Value| {
+        ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"]
+            .map(|k| m["sampling"].get(k).map(|v| v.as_float().unwrap_or_else(|| v.as_integer().unwrap() as f64)))
+    };
+    let ms = h.model_cfg().expect("settings stored on first use");
+    assert_eq!(sampling(&ms), [1.0, 0.95, 0.0, 0.0, 0.0, 1.0].map(Some), "{ms:?}");
+
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Sampling");
+    h.wait_js("sampling section", "!!document.querySelector('#s-temperature')", 10);
+    assert!(
+        h.js_bool("['s-temperature', 's-top_p', 's-top_k', 's-min_p'].map(id => document.getElementById(id).value).join() === '1,0.95,0,0'"),
+        "the fields show the preset: {:?}",
+        h.js("return ['s-temperature', 's-top_p', 's-top_k', 's-min_p'].map(id => document.getElementById(id).value);")
+    );
+    assert!(h.js_bool("document.querySelector('.settings-content').textContent.includes('one set for thinking, one for when thinking is off')"));
+    h.click_text(".set-buttons .btn", "Recommended (thinking off)");
+    h.wait_js("thinking-off preset", "document.querySelector('#s-presence_penalty').value === '1.5'", 5);
+    assert_eq!(sampling(&h.model_cfg().unwrap()), [0.7, 0.8, 20.0, 0.0, 1.5, 1.0].map(Some));
+    h.screenshot("presets");
+    h.click_text(".set-buttons .btn", "Recommended (thinking)");
+    h.wait_js("thinking preset", "document.querySelector('#s-top_k').value === '0'", 5);
+    assert_eq!(sampling(&h.model_cfg().unwrap()), [1.0, 0.95, 0.0, 0.0, 0.0, 1.0].map(Some));
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool and a model with an MTP head; run with --ignored"]
 fn mtp_drafts_and_speed_shown() {

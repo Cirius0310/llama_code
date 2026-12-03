@@ -434,6 +434,17 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
     };
     if m.contains("inkling") || m.contains("gpt-oss") {
         Some(s(1.0, 1.0, 0, 0.0))
+    } else if is_minicpm5_moe(&m) {
+        // MiniCPM5-15B-A2.5B's model card, thinking mode (see
+        // `recommended_sampling_no_thinking`). It names no top-k: none, as in vLLM and
+        // SGLang, where it was evaluated. Min-p 0 because llama.cpp's default of 0.05
+        // drops the unlikely tokens that get it out of repetition loops (its llama.cpp
+        // guide); a repeat penalty of 1.05 is its advice if it repeats anyway.
+        Some(Sampling {
+            presence_penalty: Some(0.0),
+            repeat_penalty: Some(1.0),
+            ..s(1.0, 0.95, 0, 0.0)
+        })
     } else if qwen3_minor(&m) == Some(8) {
         // Qwen3.8's model card, thinking mode (see `recommended_sampling_no_thinking`).
         Some(Sampling {
@@ -466,8 +477,10 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
 /// Vendor-recommended sampling with thinking switched off, for families that
 /// recommend a different set then. [`recommended_sampling`] is for thinking.
 pub fn recommended_sampling_no_thinking(model: &str) -> Option<Sampling> {
-    // Qwen3.8's model card, instruct (non-thinking) mode.
-    (qwen3_minor(&model.to_lowercase()) == Some(8)).then_some(Sampling {
+    // Qwen3.8's model card, instruct (non-thinking) mode; MiniCPM5-15B-A2.5B's card
+    // recommends the same set.
+    let m = model.to_lowercase();
+    (qwen3_minor(&m) == Some(8) || is_minicpm5_moe(&m)).then_some(Sampling {
         temperature: Some(0.7),
         top_p: Some(0.8),
         top_k: Some(20),
@@ -476,6 +489,12 @@ pub fn recommended_sampling_no_thinking(model: &str) -> Option<Sampling> {
         repeat_penalty: Some(1.0),
         max_tokens: None,
     })
+}
+
+/// MiniCPM5-15B-A2.5B (lowercase name), the MoE one: MiniCPM5-2B and 1B recommend
+/// other values.
+fn is_minicpm5_moe(name: &str) -> bool {
+    name.contains("minicpm5") && name.contains("a2.5b")
 }
 
 /// The minor version in a Qwen3.x model name (`qwen3.8-27b` → 8, `qwen3_5` → 5).
@@ -899,6 +918,24 @@ mod tests {
         // Older Qwen3 models keep their own presets.
         assert_eq!(recommended_sampling("Qwen3-8B-Q4_K_M").unwrap().temperature, Some(0.7));
         assert_eq!(recommended_sampling("Qwen3-Coder-30B").unwrap().repeat_penalty, Some(1.05));
+    }
+
+    #[test]
+    fn minicpm5_gets_its_model_cards_presets() {
+        let name = "MiniCPM5-15B-A2.5B-Q8_0";
+        let s = recommended_sampling(name).unwrap();
+        assert_eq!(
+            (s.temperature, s.top_p, s.top_k, s.min_p, s.presence_penalty, s.repeat_penalty),
+            (Some(1.0), Some(0.95), Some(0), Some(0.0), Some(0.0), Some(1.0))
+        );
+        let s = recommended_sampling_no_thinking(name).unwrap();
+        assert_eq!(
+            (s.temperature, s.top_p, s.top_k, s.min_p, s.presence_penalty, s.repeat_penalty),
+            (Some(0.7), Some(0.8), Some(20), Some(0.0), Some(1.5), Some(1.0))
+        );
+        // The small dense MiniCPM5 models recommend other values.
+        assert_eq!(recommended_sampling("MiniCPM5-2B-Q8_0"), None);
+        assert_eq!(recommended_sampling_no_thinking("MiniCPM5-1B-Q4_K_M"), None);
     }
 
     #[test]
