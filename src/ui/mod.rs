@@ -45,13 +45,14 @@ const CSS: &str = include_str!("../../assets/style.css");
 /// Activation requests from later launches (see `crate::single`).
 static INSTANCE_LISTENER: Mutex<Option<std::os::unix::net::UnixListener>> = Mutex::new(None);
 
-pub fn launch(listener: Option<std::os::unix::net::UnixListener>) {
+/// `compatible`: `--compatible-display` (else Settings → General decides).
+pub fn launch(listener: Option<std::os::unix::net::UnixListener>, compatible: bool) {
     // Name the app for the window manager so the desktop matches the window to
     // the launcher installed by `install`.
     // On Wayland the app id is the program name; on X11 it becomes the WM_CLASS
     // instance name (the class is GTK's capitalized "Llama-code").
     glib::set_prgname(Some(crate::install::APP_ID));
-    let native_wayland = frameclock::choose_backend();
+    let native_wayland = frameclock::choose_backend(compatible || Config::load().compatible_display);
     *INSTANCE_LISTENER.lock().unwrap() = listener;
     // No run has started yet, so no scratchpad or file history is in use.
     std::thread::spawn(|| {

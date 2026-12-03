@@ -2810,6 +2810,92 @@ fn web_search_without_chrome_asks_other_engines() {
     assert!(requests.iter().any(|r| r.starts_with("POST /duckduckgo")), "{requests:?}");
 }
 
+/// Desktops the app can't fully serve: on Wayland without KWin (played by
+/// `LLAMA_CODE_WINDOW_HIDING=no`) Settings → Web offers to show Chrome's page
+/// windows, and until then WebSearch doesn't ask Google in the user's Chrome but the
+/// other engines; Settings → General's compatible drawing is saved; a Chrome that
+/// is only a Flatpak (a stand-in system root, no Chrome on PATH) is named as one the
+/// app can't use.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn settings_for_other_desktops_and_browsers() {
+    let yahoo = r#"<div class="dd algo algo-sr"><div class="compTitle"><a href="https://r.search.yahoo.com/x/RU=https%3a%2f%2fbirds.example%2fherons/RK=2/RS=x-"><h3><span>Herons of the lake</span></h3></a></div><div class="compText"><p>Where they nest.</p></div></div>"#;
+    let (engines, _log) = serve_http(move |path, _| {
+        if path.starts_with("/yahoo?") {
+            ("200 OK", vec![("Content-Type", "text/html".to_string())], yahoo.to_string())
+        } else {
+            ("404 Not Found", vec![], "not found".into())
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let flatpak = dir.path().join("root/var/lib/flatpak/exports/bin/com.google.Chrome");
+    std::fs::create_dir_all(flatpak.parent().unwrap()).unwrap();
+    std::fs::write(&flatpak, "").unwrap();
+    // A PATH without Chrome.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["bash", "sh", "git", "tar", "env", "cat", "ls"] {
+        let real = String::from_utf8(Command::new("sh").args(["-c", &format!("command -v {tool}")]).output().unwrap().stdout).unwrap();
+        if !real.trim().is_empty() {
+            std::os::unix::fs::symlink(real.trim(), bin.join(tool)).unwrap();
+        }
+    }
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let engines_url = leak(format!("http://127.0.0.1:{engines}"));
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_WINDOW_HIDING", "no"),
+        ("LLAMA_CODE_SEARCH_ENGINES_URL", engines_url),
+    ]));
+    let Some(h) = Harness::start("desktops", Opts { env, ..Default::default() }) else {
+        return;
+    };
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click("#compatible-display");
+    h.wait_js("compatible drawing on", "document.getElementById('compatible-display')?.getAttribute('aria-checked') === 'true'", 5);
+    assert!(std::fs::read_to_string(&h.cfg_file).unwrap().contains("compatible_display = true"));
+
+    h.click_text(".settings-nav-item", "Web");
+    h.click_text("#web-browser button", "Your Chrome");
+    h.wait_js("page windows row", "!!document.getElementById('show-page-windows')", 10);
+    assert!(h.js_bool("document.getElementById('show-page-windows').getAttribute('aria-checked') === 'false'"));
+    h.screenshot("web");
+    // Off: Google in the user's Chrome isn't asked; the other engines answer.
+    let out = h.cli_with(&["web-search", "herons"], env);
+    assert!(out.contains("From: Yahoo") && out.contains("not asked: on this desktop (Wayland without KDE's KWin)"), "{out}");
+    assert!(out.contains("birds.example/herons"), "{out}");
+    // On: the user's Chrome is tried (the extension isn't set up here).
+    h.click("#show-page-windows");
+    h.wait_js("windows allowed", "document.getElementById('show-page-windows')?.getAttribute('aria-checked') === 'true'", 5);
+    assert!(std::fs::read_to_string(&h.cfg_file).unwrap().contains("show_page_windows = true"));
+    let out = h.cli_with(&["web-search", "herons"], env);
+    assert!(out.contains("it isn't connected"), "{out}");
+    drop(h);
+
+    // Only a Flatpak Chrome: named, with what to install instead.
+    let path = leak(bin.display().to_string());
+    let root = leak(dir.path().join("root").display().to_string());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([("PATH", path), ("LLAMA_CODE_SYSTEM_ROOT", root)]));
+    let Some(h) = Harness::start("flatpak-chrome", Opts { env, ..Default::default() }) else {
+        return;
+    };
+    h.click_text(".side-item", "Settings");
+    h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+    h.click_text(".settings-nav-item", "Web");
+    h.wait_js(
+        "flatpak named",
+        "document.querySelector('.settings-content').textContent.includes(\"Google Chrome (Flatpak) is installed, but the app can't use a Flatpak or Snap browser yet\")",
+        10,
+    );
+    h.screenshot("flatpak");
+    h.click_text(".settings-nav-item", "System");
+    h.wait_js(
+        "system names it",
+        "[...document.querySelectorAll('.set-row')].some(r => r.textContent.includes('Chrome or Chromium') && r.textContent.includes('found Google Chrome (Flatpak)'))",
+        15,
+    );
+}
+
 #[test]
 #[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
 fn settings_web_browser_choice() {

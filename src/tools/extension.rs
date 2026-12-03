@@ -143,6 +143,31 @@ pub fn register_host(exe: &Path) -> io::Result<PathBuf> {
 
 /// Everything Chrome needs from the app: the extension's files and the host.
 /// Returns the folder to load in Chrome.
+/// Whether the windows Chrome opens for pages can be kept out of sight here: on X11
+/// Chrome minimizes them itself; on Wayland only KWin can (`kwin.rs`). Elsewhere
+/// (GNOME, Sway… on Wayland) each page would show a window, so pages go to the
+/// separate Chrome and searches to the other engines unless the user allows the
+/// windows (`Config::show_page_windows`). `LLAMA_CODE_WINDOW_HIDING=yes|no` stands
+/// in (tests). Asks KWin over D-Bus once: call it off the UI thread.
+pub fn page_windows_hidden() -> bool {
+    if let Ok(v) = std::env::var("LLAMA_CODE_WINDOW_HIDING")
+        && !v.is_empty()
+    {
+        return v != "no";
+    }
+    static HIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HIDDEN.get_or_init(|| std::env::var_os("WAYLAND_DISPLAY").is_none() || kwin::available())
+}
+
+/// The user's Chrome may be used for pages and searches: its windows stay out of
+/// sight, or the user allowed them to show.
+pub async fn usable(show_page_windows: bool) -> bool {
+    show_page_windows || tokio::task::spawn_blocking(page_windows_hidden).await.unwrap_or(true)
+}
+
+/// Why the user's Chrome wasn't used, when its windows would show.
+pub const WINDOWS_WOULD_SHOW: &str = "on this desktop (Wayland without KDE's KWin) the app can't keep the windows Chrome opens for pages out of sight; Settings > Web can allow them";
+
 pub fn set_up(exe: &Path) -> io::Result<PathBuf> {
     let dir = write_extension()?;
     register_host(exe)?;

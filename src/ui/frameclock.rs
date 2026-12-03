@@ -48,13 +48,14 @@ static NATIVE_WAYLAND: AtomicBool = AtomicBool::new(false);
 /// variables). Returns true for native Wayland with GPU buffers; false means the
 /// old path (XWayland or X11, WebKit's GPU buffers off on Wayland desktops).
 ///
-/// `LLAMA_CODE_LEGACY_DISPLAY=1` forces the old path.
-pub fn choose_backend() -> bool {
+/// `compatible` (Settings → General → Compatible drawing, `--compatible-display`)
+/// or `LLAMA_CODE_LEGACY_DISPLAY=1` forces the old path.
+pub fn choose_backend(compatible: bool) -> bool {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let native = wants_native_wayland(
         env("WAYLAND_DISPLAY").as_deref(),
         env("GDK_BACKEND").as_deref(),
-        env("LLAMA_CODE_LEGACY_DISPLAY").is_some(),
+        compatible || env("LLAMA_CODE_LEGACY_DISPLAY").is_some(),
     );
     if native && std::env::var_os("WEBKIT_FORCE_DMABUF_RENDERER").is_none() {
         // Debian's WebKitGTK turns GPU buffers off on NVIDIA's driver

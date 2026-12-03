@@ -218,7 +218,8 @@ pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
     if let Some(p) = cached(&key).filter(|p| !browser || !p.via.is_empty()) {
         return Ok(p);
     }
-    let mode = crate::config::Config::load().web_browser;
+    let cfg = crate::config::Config::load();
+    let mode = cfg.web_browser;
     // A plain request where it can't work only adds to what makes a site wary.
     let plain = !browser && (mode == BrowserMode::Off || plain_first(&url));
     let first = if plain { Some(fetch_http(&url).await) } else { None };
@@ -239,7 +240,7 @@ pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
     let second = if mode == BrowserMode::Off {
         Err(Failure::Other("loading pages in Chrome is turned off in Settings".into()))
     } else {
-        from_chrome(&url, mode).await
+        from_chrome(&url, mode, cfg.show_page_windows).await
     };
     // No browser got it: the ways past bot checks that need none.
     let second = match second {
@@ -331,22 +332,26 @@ fn settle(first: Option<Result<Page, Failure>>, chrome: Result<Page, Failure>) -
 }
 
 /// Load a page in Chrome and read it like a fetched one.
-async fn from_chrome(url: &Url, mode: BrowserMode) -> Result<Page, Failure> {
+async fn from_chrome(url: &Url, mode: BrowserMode, show_windows: bool) -> Result<Page, Failure> {
     let separate = |why: Option<String>| async move {
         let r = chrome::load(url.as_str()).await.map_err(Failure::Other)?;
         let via = match why {
-            Some(why) => format!("a separate Chrome without the user's logins (the user's Chrome isn't connected: {why}; see Settings > Web)"),
+            Some(why) => format!("a separate Chrome without the user's logins ({why})"),
             None => "a separate Chrome without the user's logins".to_string(),
         };
         Ok::<_, Failure>((r, via))
     };
+    let mode = if mode == BrowserMode::Yours && !extension::usable(show_windows).await { None } else { Some(mode) };
     let (r, via) = match mode {
-        BrowserMode::Yours => match extension::load(url.as_str()).await {
+        None => separate(Some(format!("the user's Chrome isn't used: {}", extension::WINDOWS_WOULD_SHOW))).await?,
+        Some(BrowserMode::Yours) => match extension::load(url.as_str()).await {
             Ok(r) => (r, "the user's own Chrome (logged in as the user)".to_string()),
-            Err(extension::Error::NotConnected(why)) => separate(Some(why)).await?,
+            Err(extension::Error::NotConnected(why)) => {
+                separate(Some(format!("the user's Chrome isn't connected: {why}; see Settings > Web"))).await?
+            }
             Err(extension::Error::Failed(e)) => return Err(Failure::Other(e)),
         },
-        _ => separate(None).await?,
+        Some(_) => separate(None).await?,
     };
     read_rendered(url, r, via).await
 }

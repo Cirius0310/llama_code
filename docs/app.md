@@ -96,5 +96,8 @@ The **⋯** menu at the top right has **Unload model**, which stops llama-server
 free the GPU.
 
 On Wayland the app draws with the GPU and paces frames to the display (a steady 120 fps
-on a 4K 120 Hz screen). `LLAMA_CODE_LEGACY_DISPLAY=1` goes back to XWayland and CPU
-drawing if that misbehaves.
+on a 4K 120 Hz screen). If the window stays blank or flickers (some graphics drivers),
+Settings → General → **Compatible drawing** goes back to XWayland and CPU drawing from the
+next start. When the window is too blank to reach Settings, start the app with **Llama Code
+(compatible drawing)** from its launcher's right-click menu, or `llama-code
+--compatible-display`; `LLAMA_CODE_LEGACY_DISPLAY=1` does the same.

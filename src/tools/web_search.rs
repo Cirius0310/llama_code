@@ -45,8 +45,11 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
     }
     let page = page_no(args);
     let url = web::search_url(&q, page);
+    let show = crate::config::Config::load().show_page_windows;
     let google = tokio::select! {
-        r = search(&url) => r,
+        r = async {
+            if extension::usable(show).await { search(&url).await } else { Err(NoGoogle::WindowsWouldShow) }
+        } => r,
         _ = ctx.cancel.cancelled() => return ToolOutput::err("Interrupted."),
     };
     let failure = match google {
@@ -68,6 +71,7 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
 fn google_unavailable(f: &NoGoogle) -> String {
     match f {
         NoGoogle::NotConnected(why) => format!("it isn't connected ({why}); Settings > Web sets it up"),
+        NoGoogle::WindowsWouldShow => format!("not asked: {}", extension::WINDOWS_WOULD_SHOW),
         NoGoogle::Failed(Failure::Blocked(w)) => format!("Google turned the search away: {w}"),
         NoGoogle::Failed(Failure::Denied(e) | Failure::Other(e)) => e.clone(),
     }
@@ -150,6 +154,8 @@ async fn search(url: &Url) -> Result<Arc<Page>, NoGoogle> {
 enum NoGoogle {
     /// The extension isn't connected (why).
     NotConnected(String),
+    /// Not asked: the search's window would show on this desktop.
+    WindowsWouldShow,
     Failed(Failure),
 }
 
@@ -158,6 +164,7 @@ impl NoGoogle {
     fn failure(&self) -> Failure {
         match self {
             NoGoogle::NotConnected(why) => Failure::Other(not_connected(why)),
+            NoGoogle::WindowsWouldShow => Failure::Other(format!("Google in the user's Chrome wasn't asked: {}", extension::WINDOWS_WOULD_SHOW)),
             NoGoogle::Failed(f) => f.clone(),
         }
     }

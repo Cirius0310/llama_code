@@ -10,3 +10,8 @@ Categories=Development;IDE;
 Keywords=llama;llm;ai;agent;code;
 StartupNotify=true
 StartupWMClass=llama-code
+Actions=compatible-drawing;
+
+[Desktop Action compatible-drawing]
+Name=Llama Code (compatible drawing)
+Exec=llama-code --compatible-display

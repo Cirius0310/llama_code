@@ -64,6 +64,17 @@ windows on Wayland, so on KDE Plasma the app has KWin do it. If the extension do
 after Chrome starts, the separate Chrome stands in and the app waits 10 minutes before trying
 again.
 
+On other Wayland desktops (GNOME, Sway, Hyprland…) nothing can keep those windows out of
+sight, so the app doesn't use your Chrome there: pages load in the separate Chrome and
+searches go to Yahoo, Bing and DuckDuckGo. Settings → Web → **Show Chrome's page windows**
+uses your Chrome anyway, each page showing a window until it is read. On X11 Chrome minimizes
+them itself.
+
+Chrome or Chromium installed as a Flatpak or a Snap (Ubuntu's Chromium is only a Snap) can't
+be used yet: its sandbox keeps out the extension's helper and the separate Chrome's profile
+folder. Settings → Web and `llama-code doctor` name it; install Google Chrome from
+google.com/chrome, or Chromium from your distribution's packages.
+
 ## Trying it by hand
 
 ```bash

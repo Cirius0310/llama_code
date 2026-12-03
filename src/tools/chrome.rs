@@ -53,20 +53,77 @@ const KNOWN: &[(&str, Option<&str>, &str)] = &[
     ("microsoft-edge", Some("Microsoft Edge"), "microsoft-edge"),
 ];
 
-/// The first known browser on PATH.
+/// The first known browser on PATH, Snaps left out (`sandboxed`).
 pub fn find() -> Option<Install> {
     let path = std::env::var_os("PATH")?;
     let config = dirs::config_dir()?;
     KNOWN.iter().find_map(|(name, brand, data)| {
         let exe = std::env::split_paths(&path)
             .map(|d| d.join(name))
-            .find(|p| p.is_file())?;
+            .find(|p| p.is_file() && !is_snap(p))?;
         Some(Install {
             exe,
             brand: *brand,
             user_data: config.join(data),
         })
     })
+}
+
+/// A browser that runs as a Snap: under /snap, or Ubuntu's `chromium-browser`
+/// package, a script that starts the Snap.
+fn is_snap(exe: &Path) -> bool {
+    if exe.starts_with("/snap/") || exe.canonicalize().is_ok_and(|p| p.starts_with("/snap/")) {
+        return true;
+    }
+    std::fs::read(exe)
+        .ok()
+        .filter(|b| b.len() < 64 * 1024 && b.starts_with(b"#!"))
+        .is_some_and(|b| {
+            let text = String::from_utf8_lossy(&b);
+            text.contains("/snap/bin/") || text.contains("snap run")
+        })
+}
+
+/// Flatpak ids and names of the Chromium-based browsers.
+const FLATPAKS: &[(&str, &str)] = &[
+    ("com.google.Chrome", "Google Chrome"),
+    ("org.chromium.Chromium", "Chromium"),
+    ("com.brave.Browser", "Brave"),
+    ("com.microsoft.Edge", "Microsoft Edge"),
+    ("io.github.ungoogled_software.ungoogled_chromium", "Ungoogled Chromium"),
+];
+
+/// Snap names of the Chromium-based browsers.
+const SNAPS: &[(&str, &str)] = &[("chromium", "Chromium"), ("brave", "Brave")];
+
+/// Chromium-based browsers installed as Flatpaks or Snaps ("Chromium (Snap)"),
+/// which the app can't use yet: their sandbox keeps out the extension's helper (a
+/// program of the app's) and the separate Chrome's profile folder.
+/// `LLAMA_CODE_SYSTEM_ROOT` stands in for `/` (and `<it>/home` for the home folder; tests).
+pub fn sandboxed() -> Vec<String> {
+    if let Some(root) = std::env::var_os("LLAMA_CODE_SYSTEM_ROOT").filter(|r| !r.is_empty()) {
+        let root = PathBuf::from(root);
+        return sandboxed_in(&root, &root.join("home"));
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    sandboxed_in(Path::new("/"), &home)
+}
+
+fn sandboxed_in(root: &Path, home: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for (id, name) in FLATPAKS {
+        let system = root.join("var/lib/flatpak/exports/bin").join(id);
+        let user = home.join(".local/share/flatpak/exports/bin").join(id);
+        if system.exists() || user.exists() {
+            found.push(format!("{name} (Flatpak)"));
+        }
+    }
+    for (snap, name) in SNAPS {
+        if root.join("snap/bin").join(snap).exists() {
+            found.push(format!("{name} (Snap)"));
+        }
+    }
+    found
 }
 
 /// The app's browser folders: the separate Chrome's profile, the extension's
@@ -611,6 +668,30 @@ pub async fn load(url: &str) -> Result<Rendered, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn flatpak_and_snap_browsers_are_named_not_used() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        assert!(sandboxed_in(root.path(), home.path()).is_empty());
+        let touch = |p: std::path::PathBuf| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        };
+        touch(root.path().join("var/lib/flatpak/exports/bin/com.google.Chrome"));
+        touch(home.path().join(".local/share/flatpak/exports/bin/org.chromium.Chromium"));
+        touch(root.path().join("snap/bin/chromium"));
+        assert_eq!(sandboxed_in(root.path(), home.path()), ["Google Chrome (Flatpak)", "Chromium (Flatpak)", "Chromium (Snap)"]);
+        // Ubuntu's chromium-browser package is a script that runs the Snap.
+        let wrapper = root.path().join("chromium-browser");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n").unwrap();
+        assert!(is_snap(&wrapper));
+        let real = root.path().join("google-chrome");
+        std::fs::write(&real, "#!/bin/bash\nexec -a \"$0\" /opt/google/chrome/chrome \"$@\"\n").unwrap();
+        assert!(!is_snap(&real));
+        assert!(is_snap(Path::new("/snap/bin/chromium")));
+    }
+
     use super::*;
 
     #[test]

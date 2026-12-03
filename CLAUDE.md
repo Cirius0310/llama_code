@@ -76,7 +76,12 @@ with an NVIDIA GPU.
   script that minimizes that Chrome's windows titled `kwin::PAGE_TITLE` (each page window
   opens `page.html` first and waits for its title) and, when adopting, all its windows for
   6 s; bot checks raise their window through a one-off script (`LLAMA_CODE_NO_KWIN` turns
-  this off; the GUI tests set it). Chrome can keep running an extension's old code after its
+  this off; the GUI tests set it). Where nothing can hide them (`extension::page_windows_hidden`: X11, or
+  Wayland with KWin; `LLAMA_CODE_WINDOW_HIDING=yes|no` stands in) the user's Chrome isn't used unless
+  `Config::show_page_windows` (Settings → Web): pages go to the separate Chrome, WebSearch to the engines
+  (`NoGoogle::WindowsWouldShow`). Flatpak/Snap browsers aren't used (`chrome::find` skips Snaps and
+  Ubuntu's snap wrapper script; `chrome::sandboxed` names them for Settings → Web and doctor;
+  `LLAMA_CODE_SYSTEM_ROOT` stands in for `/`). Chrome can keep running an extension's old code after its
   files change (it reads the new manifest at start but not the code), so the code carries
   its own version (`CODE` in background.js, checked against the manifest in a unit test)
   and the app reloads the extension when "ping" reports another (checked once per host, known
@@ -396,6 +401,8 @@ reinstall the release build so the KDE menu launcher runs the new version.
   llama_code strata install`, then `strata folder …/models` and `strata download inkling-2-mini SQ-15`
   (15 GB; Qwen3.6-35B-A3B UD-Q4_K_XL, 23 GB, also exercises tuning and Strata's Qwen engine). The
   user's own Strata (in their app, models on the 2 TB SSD) has Inkling-2-Mini SQ-15.
+- Other desktops and browsers: `settings_for_other_desktops_and_browsers` (`LLAMA_CODE_WINDOW_HIDING=no`,
+  a stand-in root with a Flatpak Chrome and no Chrome on PATH, compatible drawing).
 - Web fallbacks: `web_search_without_chrome_asks_other_engines` (stand-in Yahoo/Bing/DuckDuckGo pages)
   and `web_fetch_without_a_browser_poses_as_a_link_preview` (a site that only serves Slackbot). Real
   engines and bot-protected sites judge this IP: DuckDuckGo answered every query with a CAPTCHA after
@@ -432,7 +439,9 @@ reinstall the release build so the KDE menu launcher runs the new version.
   (`ui/frameclock.rs::choose_backend`; Dioxus's default of XWayland with GPU buffers off
   paints every 4K frame on the CPU, ~30 fps). Debian's WebKitGTK disables GPU buffers on
   NVIDIA (`disable-nvidia-dmabuf.patch`); `WEBKIT_FORCE_DMABUF_RENDERER=1` turns them back
-  on. `LLAMA_CODE_LEGACY_DISPLAY=1` restores the old path. GUI tests run on X11 (old path).
+  on. `LLAMA_CODE_LEGACY_DISPLAY=1`, Settings → General → Compatible drawing (`Config::compatible_display`)
+  and `llama-code --compatible-display` (the launcher's "Llama Code (compatible drawing)" action, for a
+  blank window) restore the old path. GUI tests run on X11 (old path).
 - 120 Hz needs three pieces: `ui/vblank.rs` exports `drmWaitVBlank` (link flag in `build.rs`)
   because NVIDIA can't wait for vblanks and WebKit then falls back to a 60 Hz timer;
   `frameclock.rs` paces GTK's EGL painting with Wayland frame callbacks (GTK 3 does none

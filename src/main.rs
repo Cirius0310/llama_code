@@ -31,13 +31,13 @@ fn main() -> anyhow::Result<()> {
         Some(cmd) => tokio::runtime::Runtime::new()?.block_on(cli::main(cmd)),
         None => {
             match single::acquire() {
-                Ok(single::Instance::Primary(listener)) => ui::launch(Some(listener)),
+                Ok(single::Instance::Primary(listener)) => ui::launch(Some(listener), args.compatible_display),
                 Ok(single::Instance::Forwarded) => {
                     eprintln!("Llama Code is already running; brought its window to the front.");
                 }
                 Err(e) => {
                     eprintln!("single-instance check failed ({e}); starting anyway");
-                    ui::launch(None);
+                    ui::launch(None, args.compatible_display);
                 }
             }
             Ok(())

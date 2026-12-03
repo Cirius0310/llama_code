@@ -73,7 +73,13 @@ Categories=Development;IDE;
 Keywords=llama;llm;ai;agent;code;
 StartupNotify=true
 StartupWMClass={APP_ID}
+Actions=compatible-drawing;
+
+[Desktop Action compatible-drawing]
+Name=Llama Code (compatible drawing)
+Exec={} --compatible-display
 ",
+        binary.display(),
         binary.display()
     )
 }
@@ -193,6 +199,18 @@ mod tests {
         // packaging/llama-code.desktop goes into the .deb and .rpm.
         let packaged = include_str!("../packaging/llama-code.desktop");
         assert_eq!(packaged, desktop_entry(Path::new(APP_ID)));
+        // The right-click action for a window that stays blank.
+        let installed = desktop_entry(Path::new("/home/u/.local/bin/llama-code"));
+        assert!(installed.contains("Actions=compatible-drawing;\n"), "{installed}");
+        assert!(installed.contains("[Desktop Action compatible-drawing]\nName=Llama Code (compatible drawing)\nExec=/home/u/.local/bin/llama-code --compatible-display\n"), "{installed}");
+    }
+
+    #[test]
+    fn compatible_drawing_flag_parses() {
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from(["llama-code", "--compatible-display"]).unwrap();
+        assert!(cli.compatible_display && cli.command.is_none());
+        assert!(!crate::cli::Cli::try_parse_from(["llama-code"]).unwrap().compatible_display);
     }
 
     #[test]

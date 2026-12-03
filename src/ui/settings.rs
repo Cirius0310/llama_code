@@ -169,6 +169,9 @@ fn GeneralSection(q: String) -> Element {
         Row { title: "Generate session titles", desc: "Ask the model for a short title after the first exchange. When off, sessions are named after their first message.", q: q.clone(),
             Toggle { on: cfg.auto_titles, id: "auto-titles-toggle", onchange: move |v| { config.write().auto_titles = v; app.save_config(); } }
         }
+        Row { title: "Compatible drawing", desc: "Draw the window through XWayland on the CPU instead of on the GPU: slower on large screens, but works where GPU drawing leaves the window blank or flickering. Takes effect when the app starts again. If the window is blank, start it with “Llama Code (compatible drawing)” from the launcher's right-click menu.", q: q.clone(),
+            Toggle { on: cfg.compatible_display, id: "compatible-display", onchange: move |v| { config.write().compatible_display = v; app.save_config(); } }
+        }
     }
 }
 
@@ -1439,6 +1442,10 @@ fn WebSection(q: String) -> Element {
     let mut config = app.config;
     let cfg = config.read().clone();
     let install = use_hook(chrome::find);
+    let sandboxed = use_hook(chrome::sandboxed);
+    // Asks KWin over D-Bus the first time: off the UI thread.
+    let hidden = use_resource(|| async { tokio::task::spawn_blocking(extension::page_windows_hidden).await.unwrap_or(true) });
+    let windows_show = hidden.read().is_some_and(|h| !h);
     // The extension's state, checked every 2 s while this is shown.
     let mut ext = use_signal(|| None::<Result<extension::Status, extension::Error>>);
     let mut set_up = use_signal(extension::is_set_up);
@@ -1490,7 +1497,7 @@ fn WebSection(q: String) -> Element {
     rsx! {
         Heading { title: "Web", q: q.clone() }
         Row { title: "Load pages in a browser",
-            desc: "When a page turns away plain requests or only works with JavaScript, WebFetch loads it in a browser. Your Chrome: your own Chrome, through the Llama Code extension, so pages see the browser you use, logged in. Separate: a hidden Chrome with a fresh profile, without your logins (also used while your Chrome isn't connected). WebSearch always uses your Chrome.",
+            desc: "When a page turns away plain requests or only works with JavaScript, WebFetch loads it in a browser. Your Chrome: your own Chrome, through the Llama Code extension, so pages see the browser you use, logged in. Separate: a hidden Chrome with a fresh profile, without your logins (also used while your Chrome isn't connected). Without a browser, WebFetch tries posing as Safari or a link preview. WebSearch uses Google in your Chrome, else Yahoo, Bing and DuckDuckGo.",
             q: q.clone(),
             div { class: "segmented", id: "web-browser",
                 for (m, label) in [(BrowserMode::Yours, "Your Chrome"), (BrowserMode::Separate, "Separate"), (BrowserMode::Off, "Off")] {
@@ -1503,10 +1510,23 @@ fn WebSection(q: String) -> Element {
         }
         if install.is_none() {
             Row { title: "No Chrome found",
-                desc: "Install Google Chrome or Chromium for pages that need a browser; until then they are reported as blocked.",
+                desc: if sandboxed.is_empty() {
+                    "Install Google Chrome or Chromium for pages that need a browser and for Google searches. Until then WebFetch tries without one, and WebSearch asks Yahoo, Bing and DuckDuckGo.".to_string()
+                } else {
+                    format!("{} is installed, but the app can't use a Flatpak or Snap browser yet: the sandbox keeps the extension's helper and the app's browser profile out. Install Google Chrome from google.com/chrome, or Chromium from your distribution's packages (on Ubuntu, Chromium is only a Snap). Until then WebFetch tries without a browser, and WebSearch asks Yahoo, Bing and DuckDuckGo.", crate::doctor::list(&sandboxed.iter().map(String::as_str).collect::<Vec<_>>()))
+                },
                 q: q.clone(),
             }
         } else if cfg.web_browser == BrowserMode::Yours {
+            if windows_show {
+                Row { title: "Show Chrome's page windows",
+                    desc: "On this desktop (Wayland without KDE's KWin) the app can't keep the windows Chrome opens for pages out of sight. While this is off, pages load in the separate Chrome and searches go to Yahoo, Bing and DuckDuckGo; turned on, your Chrome is used and each page shows a window until it is read.",
+                    q: q.clone(),
+                    Toggle { on: cfg.show_page_windows, id: "show-page-windows",
+                        onchange: move |v| { config.write().show_page_windows = v; app.save_config(); }
+                    }
+                }
+            }
             Row { title: "Llama Code extension", desc: desc.clone(), q: q.clone(),
                 if status == "connected" {
                     span { class: "ext-status", id: "ext-status", span { class: "dot dot-ok" } "Connected" }
@@ -1614,8 +1634,8 @@ fn SystemSection(q: String) -> Element {
                         (false, false) => ("badge subtle", "Not installed"),
                     };
                     let desc = match &c.found {
-                        Some(f) => format!("{}. {f}", capitalize(c.purpose)),
-                        None => format!("{}.", capitalize(c.purpose)),
+                        Some(f) => format!("{}. {f}", capitalize(&c.purpose)),
+                        None => format!("{}.", capitalize(&c.purpose)),
                     };
                     rsx! {
                         Row { key: "{c.name}", title: c.name.to_string(), desc, q: q.clone(),

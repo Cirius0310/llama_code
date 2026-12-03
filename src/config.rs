@@ -59,6 +59,9 @@ pub struct Config {
     /// Check for a newer llama.cpp on launch (a release, or a commit on master when
     /// it is built from source).
     pub check_updates_on_launch: bool,
+    /// Draw the window the old way (XWayland, painted on the CPU) instead of natively
+    /// on Wayland with GPU buffers (Settings → General; read at launch).
+    pub compatible_display: bool,
     /// How the app gets llama.cpp (Settings → llama.cpp). Unset: an official build,
     /// unless the installed one was built here (`llama::build::method`).
     pub llama_cpp_from: Option<LlamaFrom>,
@@ -76,6 +79,9 @@ pub struct Config {
     pub last_auto_ctx: BTreeMap<String, u64>,
     /// Where WebFetch loads pages when plain requests aren't enough.
     pub web_browser: BrowserMode,
+    /// Use the user's Chrome even where the windows it opens for pages show on
+    /// screen (Wayland without KWin: `extension::page_windows_hidden`).
+    pub show_page_windows: bool,
     /// "Always allow" rules for commands and the web (`Bash(cargo)`,
     /// `WebFetch(docs.rs)`, `WebSearch`; `permissions::kept_per_project`), per
     /// project folder. "Allow all edits" stays with its session.
@@ -497,12 +503,14 @@ impl Default for Config {
             theme: "dark".into(),
             check_updates_on_launch: true,
             llama_cpp_from: None,
+            compatible_display: false,
             auto_titles: true,
             last_session: None,
             window: None,
             models: BTreeMap::new(),
             last_auto_ctx: BTreeMap::new(),
             web_browser: BrowserMode::Yours,
+            show_page_windows: false,
             allowed: BTreeMap::new(),
             images: ImageSettings::default(),
             model_source: ModelSource::Local,

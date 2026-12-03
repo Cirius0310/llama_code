@@ -41,7 +41,7 @@ pub struct Check {
     /// Where it was found (a path, a version); `None` when it is missing.
     pub found: Option<String>,
     /// What it is for, as a sentence fragment ("the agent's Bash tool").
-    pub purpose: &'static str,
+    pub purpose: String,
     pub level: Level,
     pub pkg: Pkg,
 }
@@ -68,11 +68,11 @@ fn nvcc() -> Option<PathBuf> {
 }
 
 fn git() -> Check {
-    Check { name: "Git", found: found(which("git")), purpose: "the Diff pane and branch menu, ComfyUI, and builds from source", level: Level::Needed, pkg: Pkg::Git }
+    Check { name: "Git", found: found(which("git")), purpose: "the Diff pane and branch menu, ComfyUI, and builds from source".into(), level: Level::Needed, pkg: Pkg::Git }
 }
 
 fn cmake() -> Check {
-    Check { name: "CMake", found: found(which("cmake")), purpose: "configures the llama.cpp build", level: Level::SourceBuild, pkg: Pkg::Cmake }
+    Check { name: "CMake", found: found(which("cmake")), purpose: "configures the llama.cpp build".into(), level: Level::SourceBuild, pkg: Pkg::Cmake }
 }
 
 fn compiler() -> Check {
@@ -82,43 +82,53 @@ fn compiler() -> Check {
         (Some(_), Some(cxx)) => Some(cxx.display().to_string()),
         _ => None,
     };
-    Check { name: "C/C++ compiler", found, purpose: "compiles llama.cpp", level: Level::SourceBuild, pkg: Pkg::Compiler }
+    Check { name: "C/C++ compiler", found, purpose: "compiles llama.cpp".into(), level: Level::SourceBuild, pkg: Pkg::Compiler }
 }
 
 /// The checks, for the chosen way of getting llama.cpp and this computer's graphics
 /// (which decide the source build's GPU toolkit).
 pub fn checks(gpus: &Gpus) -> Vec<Check> {
     let mut v = vec![
-        Check { name: "Bash", found: found(which("bash")), purpose: "runs the agent's commands", level: Level::Needed, pkg: Pkg::Bash },
+        Check { name: "Bash", found: found(which("bash")), purpose: "runs the agent's commands".into(), level: Level::Needed, pkg: Pkg::Bash },
         git(),
         cmake(),
         compiler(),
-        Check { name: "Ninja", found: found(which("ninja")), purpose: "makes builds from source faster (CMake's own Makefiles work too)", level: Level::Optional, pkg: Pkg::Ninja },
+        Check { name: "Ninja", found: found(which("ninja")), purpose: "makes builds from source faster (CMake's own Makefiles work too)".into(), level: Level::Optional, pkg: Pkg::Ninja },
     ];
     if gpus.nvidia.is_some() {
-        v.push(Check { name: "CUDA toolkit", found: found(nvcc()), purpose: "builds llama.cpp for NVIDIA cards (without it the build is for Vulkan or the CPU)", level: Level::SourceBuild, pkg: Pkg::CudaToolkit });
+        v.push(Check { name: "CUDA toolkit", found: found(nvcc()), purpose: "builds llama.cpp for NVIDIA cards (without it the build is for Vulkan or the CPU)".into(), level: Level::SourceBuild, pkg: Pkg::CudaToolkit });
     } else if !gpus.others.is_empty() {
         let found = which("glslc").filter(|_| crate::llama::build::vulkan_sdk());
-        v.push(Check { name: "Vulkan headers and glslc", found: found.map(|p| p.display().to_string()), purpose: "builds llama.cpp for the graphics card (without them the build is for the CPU)", level: Level::SourceBuild, pkg: Pkg::VulkanDev });
+        v.push(Check { name: "Vulkan headers and glslc", found: found.map(|p| p.display().to_string()), purpose: "builds llama.cpp for the graphics card (without them the build is for the CPU)".into(), level: Level::SourceBuild, pkg: Pkg::VulkanDev });
     }
     if !gpus.gfx.is_empty() {
         let found = gpus.rocm.as_ref().map(|d| match crate::llama::build::hipconfig() {
             Some(h) => format!("{} (HIP SDK: {})", d.display(), h.display()),
             None => d.display().to_string(),
         });
-        v.push(Check { name: "ROCm", found, purpose: "lets llama.cpp use ROCm instead of Vulkan on this AMD card (official builds need ROCm 7's runtime; builds from source its HIP SDK)", level: Level::Optional, pkg: Pkg::Rocm });
+        v.push(Check { name: "ROCm", found, purpose: "lets llama.cpp use ROCm instead of Vulkan on this AMD card (official builds need ROCm 7's runtime; builds from source its HIP SDK)".into(), level: Level::Optional, pkg: Pkg::Rocm });
     }
     let chrome = crate::tools::chrome::find().map(|i| match i.brand {
         Some(b) => format!("{} ({b})", i.exe.display()),
         None => i.exe.display().to_string(),
     });
     v.extend([
-        Check { name: "Chrome or Chromium", found: chrome, purpose: "WebSearch, and pages that need a browser", level: Level::Optional, pkg: Pkg::Chromium },
-        Check { name: "pdftotext", found: found(which("pdftotext")), purpose: "WebFetch reads PDFs with it", level: Level::Optional, pkg: Pkg::Pdftotext },
-        Check { name: "Python 3 or uv", found: found(first_of(&["uv", "python3"])), purpose: "image generation (the app's own ComfyUI)", level: Level::Optional, pkg: Pkg::Python },
-        Check { name: "xdg-open", found: found(which("xdg-open")), purpose: "opens links and files in other apps", level: Level::Optional, pkg: Pkg::XdgUtils },
+        Check { name: "Chrome or Chromium", found: chrome.clone(), purpose: chrome_purpose(chrome.is_none(), &crate::tools::chrome::sandboxed()), level: Level::Optional, pkg: Pkg::Chromium },
+        Check { name: "pdftotext", found: found(which("pdftotext")), purpose: "WebFetch reads PDFs with it".into(), level: Level::Optional, pkg: Pkg::Pdftotext },
+        Check { name: "Python 3 or uv", found: found(first_of(&["uv", "python3"])), purpose: "image generation (the app's own ComfyUI)".into(), level: Level::Optional, pkg: Pkg::Python },
+        Check { name: "xdg-open", found: found(which("xdg-open")), purpose: "opens links and files in other apps".into(), level: Level::Optional, pkg: Pkg::XdgUtils },
     ]);
     v
+}
+
+/// What Chrome is for, and the Flatpak or Snap browsers found when no other is.
+fn chrome_purpose(missing: bool, sandboxed: &[String]) -> String {
+    let what = "Google searches, and pages that need a browser";
+    if missing && !sandboxed.is_empty() {
+        format!("{what} (found {}, which the app can't use yet: the sandbox keeps the extension's helper and the app's browser profile out)", list(&sandboxed.iter().map(String::as_str).collect::<Vec<_>>()))
+    } else {
+        what.into()
+    }
 }
 
 /// Whether `c` must be there for llama.cpp got the way `from` says.
@@ -377,7 +387,7 @@ mod tests {
     use super::*;
 
     fn check(name: &'static str, pkg: Pkg, ok: bool) -> Check {
-        Check { name, found: ok.then(|| "/usr/bin/x".into()), purpose: "", level: Level::Optional, pkg }
+        Check { name, found: ok.then(|| "/usr/bin/x".into()), purpose: "".into(), level: Level::Optional, pkg }
     }
 
     #[test]
@@ -423,6 +433,13 @@ mod tests {
         let bash = Check { level: Level::Needed, ..check("Bash", Pkg::Bash, true) };
         assert!(needed(&bash, LlamaFrom::Release));
         assert!(!needed(&check("pdftotext", Pkg::Pdftotext, false), LlamaFrom::Source));
+    }
+
+    #[test]
+    fn chrome_check_names_sandboxed_browsers() {
+        assert_eq!(chrome_purpose(false, &["Chromium (Snap)".into()]), "Google searches, and pages that need a browser");
+        let p = chrome_purpose(true, &["Chromium (Snap)".into(), "Brave (Flatpak)".into()]);
+        assert!(p.contains("found Chromium (Snap) and Brave (Flatpak), which the app can't use yet"), "{p}");
     }
 
     #[test]

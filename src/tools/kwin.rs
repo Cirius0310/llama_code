@@ -34,6 +34,11 @@ fn bus() -> Option<gio::DBusConnection> {
     has.then_some(conn)
 }
 
+/// KWin is the session's window manager (and scripting isn't turned off).
+pub fn available() -> bool {
+    bus().is_some()
+}
+
 fn call(conn: &gio::DBusConnection, path: &str, iface: &str, method: &str, args: Option<glib::Variant>, reply: Option<&str>) -> Option<glib::Variant> {
     conn.call_sync(
         Some("org.kde.KWin"),

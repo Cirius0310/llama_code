@@ -1,7 +1,8 @@
 # Command line
 
 Installed, the binary is `llama-code`; in the source tree it is `target/release/llama_code`.
-Without a subcommand it opens the app. `llama-code help <command>` lists every option.
+Without a subcommand it opens the app (`--compatible-display`: XWayland and CPU drawing, for a
+window that stays blank). `llama-code help <command>` lists every option.
 
 ## Run the agent without the window
 

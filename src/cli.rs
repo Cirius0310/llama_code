@@ -27,6 +27,11 @@ use crate::tools::{self, ToolContext};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
+    /// Open the window with compatible drawing (XWayland, painted on the CPU), as
+    /// Settings → General → Compatible drawing does: for a window that stays blank
+    /// or flickers. The launcher's "Llama Code (compatible drawing)" passes it.
+    #[arg(long)]
+    pub compatible_display: bool,
 }
 
 #[derive(Subcommand, Debug)]
