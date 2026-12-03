@@ -1,0 +1,55 @@
+# Maintainer: Cirius0310
+# Built from the latest commit on main. Arch's OpenSSL 4 works (openssl-sys 0.9.118
+# supports it), unlike the release build, which needs openssl-3.
+pkgname=llama-code-git
+_repo=llama_code
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Local coding agent desktop app powered by llama.cpp (latest commit)"
+arch=('x86_64')
+url="https://github.com/Cirius0310/llama_code"
+license=('MIT')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'glib2' 'cairo' 'gdk-pixbuf2' 'openssl' 'gcc-libs' 'glibc')
+makedepends=('git' 'cargo' 'clang' 'cmake' 'pkgconf')
+optdepends=('git: the Diff pane, the branch menu, ComfyUI and llama.cpp builds from source'
+            'chromium: Google searches and pages that need a browser'
+            'poppler: WebFetch reads PDFs'
+            'python: image generation (ComfyUI)'
+            'vulkan-icd-loader: Vulkan builds of llama.cpp'
+            'cmake: building llama.cpp from source')
+provides=('llama-code')
+conflicts=('llama-code' 'llama-code-bin')
+# makepkg's LTO flags reach the C code BoringSSL builds; the release profile has its own.
+options=('!lto' '!debug')
+source=("git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_repo"
+  printf '%s.r%s.g%s' "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_repo"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_repo"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd "$_repo"
+  install -Dm755 target/release/llama_code "$pkgdir/usr/bin/llama-code"
+  install -Dm644 packaging/llama-code.desktop -t "$pkgdir/usr/share/applications"
+  local s
+  for s in 16 32 48 64 128 256 512; do
+    install -Dm644 "assets/icons/llama-code-$s.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/llama-code.png"
+  done
+  install -Dm644 assets/icons/llama-code.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/llama-code.svg"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+}

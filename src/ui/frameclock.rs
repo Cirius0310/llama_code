@@ -57,6 +57,20 @@ pub fn choose_backend(compatible: bool) -> bool {
         env("GDK_BACKEND").as_deref(),
         compatible || env("LLAMA_CODE_LEGACY_DISPLAY").is_some(),
     );
+    if old_path_on_wayland(
+        env("WAYLAND_DISPLAY").as_deref(),
+        env("DISPLAY").as_deref(),
+        env("GDK_BACKEND").as_deref(),
+        native,
+    ) {
+        // Dioxus asks for XWayland too (`with_disable_dma_buf_on_wayland`), but only
+        // after its event loop has started GTK, which has picked Wayland by then.
+        // SAFETY: called before any other thread exists (see above).
+        unsafe {
+            std::env::set_var("GDK_BACKEND", "x11");
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
     if native && std::env::var_os("WEBKIT_FORCE_DMABUF_RENDERER").is_none() {
         // Debian's WebKitGTK turns GPU buffers off on NVIDIA's driver
         // (disable-nvidia-dmabuf.patch), leaving shared-memory frames that GTK
@@ -67,6 +81,12 @@ pub fn choose_backend(compatible: bool) -> bool {
     }
     NATIVE_WAYLAND.store(native, Ordering::Relaxed);
     native
+}
+
+/// The old path asked for on a Wayland desktop: GTK must be sent to XWayland (when
+/// there is one and GTK wasn't told otherwise) before it starts.
+fn old_path_on_wayland(wayland_display: Option<&str>, display: Option<&str>, gdk_backend: Option<&str>, native: bool) -> bool {
+    !native && wayland_display.is_some() && display.is_some() && gdk_backend.is_none()
 }
 
 /// Native Wayland when there is a Wayland display, GTK isn't told to use another
@@ -374,5 +394,17 @@ mod tests {
         assert!(!native(None, None, false));
         assert!(!native(Some("wayland-0"), Some("x11"), false));
         assert!(!native(Some("wayland-0"), None, true));
+    }
+
+    #[test]
+    fn the_old_path_on_wayland_goes_to_xwayland() {
+        use super::old_path_on_wayland as xwayland;
+        // Compatible drawing on a Wayland desktop with XWayland.
+        assert!(xwayland(Some("wayland-0"), Some(":1"), None, false));
+        // Native drawing, no XWayland, an X11 session, or GTK told already: as is.
+        assert!(!xwayland(Some("wayland-0"), Some(":1"), None, true));
+        assert!(!xwayland(Some("wayland-0"), None, None, false));
+        assert!(!xwayland(None, Some(":0"), None, false));
+        assert!(!xwayland(Some("wayland-0"), Some(":1"), Some("x11"), false));
     }
 }

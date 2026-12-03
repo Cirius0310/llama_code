@@ -19,6 +19,28 @@ The Linux packages come from `.github/workflows/release.yml`:
 A manual run (Actions → Linux packages → Run workflow) does the first two and keeps the
 packages as the run's artifacts.
 
+## The AUR packages
+
+`aur/llama-code-bin` installs the release tarball (it needs `openssl-3`: Arch has OpenSSL 4);
+`aur/llama-code-git` builds the latest commit with Arch's own Rust and OpenSSL. The workflow's
+`aur` job builds both with `makepkg` on Arch (the `-git` one from the commit being tested),
+installs each and runs `smoke.sh`, and keeps the PKGBUILDs with their `.SRCINFO` as the `aur`
+artifact. A release attaches `aur-llama-code-bin.tar.gz`: the `-bin` PKGBUILD and `.SRCINFO`
+with that release's version and checksum.
+
+Publishing them takes an AUR account with an SSH key (aur.archlinux.org → My Account):
+
+```bash
+git clone ssh://aur@aur.archlinux.org/llama-code-bin.git
+cd llama-code-bin
+tar xzf ~/Downloads/aur-llama-code-bin.tar.gz --strip-components=1   # from the release
+git add PKGBUILD .SRCINFO && git commit -m "0.1.0" && git push
+```
+
+`llama-code-git` the same way, once, with `aur/llama-code-git/PKGBUILD` and the `.SRCINFO` from
+the `aur` artifact (or `makepkg --printsrcinfo > .SRCINFO` on Arch); its version comes from
+the commit when it is built, so it needs no update per release.
+
 ## Making a release
 
 Set `version` in `Cargo.toml`, commit, then tag and push the tag:

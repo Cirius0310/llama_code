@@ -29,8 +29,8 @@ with three quarters of the drafted tokens accepted.*
 
 ## Quick start
 
-Install the `.deb` or `.rpm` from a release (or the tarball on other distributions), or
-build it yourself; [docs/install.md](docs/install.md) has both, and the packages each
+Install the `.deb` or `.rpm` from a release, `llama-code-bin` or `llama-code-git` from the
+AUR on Arch (or the tarball on other distributions), or build it yourself; [docs/install.md](docs/install.md) has both, and the packages each
 distribution needs. From source:
 
 ```bash

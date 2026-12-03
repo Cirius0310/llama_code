@@ -311,7 +311,10 @@ with an NVIDIA GPU.
   `smoke.sh`: doctor + the window on Xvfb via the automation bridge), `.github/workflows/release.yml`
   (build on ubuntu:22.04 → glibc 2.35, smoke on Ubuntu/Debian/Fedora/openSUSE/Arch containers, GitHub
   release on `v*` tags; `.rpm` requirements from `packaging/rpm-requires.sh`, the binary's own NEEDED
-  sonames). `install` does nothing for the packaged `/usr/bin/llama-code`. No libxdo: `.cargo/config.toml`
+  sonames; the tarball carries the launcher and icons). AUR: `packaging/aur/llama-code-bin` (release
+  tarball, `openssl-3`) and `llama-code-git` (builds main with Arch's Rust and OpenSSL 4); the `aur` job
+  builds both with makepkg on Arch, installs and smoke-tests them, and a release attaches the `-bin`
+  PKGBUILD/.SRCINFO with its checksum. Pushing to the AUR needs the user's account (packaging/README.md). `install` does nothing for the packaged `/usr/bin/llama-code`. No libxdo: `.cargo/config.toml`
   overrides libxdo-sys's link step and `src/xdo_stub.rs` defines the three symbols muda names (menu items the
   app never has); `libxdo.so.3` is gone from Arch and Fedora. OpenSSL 3 stays (dioxus's tungstenite with
   native-tls; Arch: `openssl-3`).
@@ -339,10 +342,13 @@ reinstall the release build so the KDE menu launcher runs the new version.
 - Verify UI work in the real app, not just unit tests. GUI tests (`tests/gui.rs`) run the app on a
   private Xvfb display with openbox, drive it with `xdotool`, and read state through the automation
   bridge (`LLAMA_CODE_AUTOMATION_PORT`). Each test gets temp config, sessions and project dirs.
-- Never send input to, or open windows on, the user's real desktop. Never run a nested compositor
-  or desktop component (e.g. `kwin_wayland --virtual`) on the user's session D-Bus or `~/.config`:
-  one did once and disabled all of the user's KWin shortcuts until they logged out. If one is
-  really needed, use `dbus-run-session` and separate `XDG_CONFIG_HOME`/`XDG_RUNTIME_DIR`.
+- Testing on the user's real desktop is allowed (the user said so on 2026-12-03): opening the app's
+  windows there and sending input, e.g. to check what only native Wayland, KWin or the real GPU shows.
+  Use throwaway `LLAMA_CODE_CONFIG_DIR`/`DATA_DIR`/`SESSIONS_DIR` so the user's own settings and
+  sessions stay as they are, and close what you opened. The GUI suite itself stays on Xvfb. Never run
+  a nested compositor or desktop component (e.g. `kwin_wayland --virtual`) on the user's session
+  D-Bus or `~/.config`: one did once and disabled all of the user's KWin shortcuts until they logged
+  out. If one is really needed, use `dbus-run-session` and separate `XDG_CONFIG_HOME`/`XDG_RUNTIME_DIR`.
 - The app is a webview inside the binary, so the global "test web UIs in a CDP Chrome" rule doesn't
   apply; use the Xvfb harness.
 - Look at the screenshots: `h.screenshot("name")` writes `target/tmp/gui-shots/<test>-<name>.png`,

@@ -1,0 +1,36 @@
+# Maintainer: Cirius0310
+# The release build (made on Ubuntu 22.04). pkgver and sha256sums are filled in for
+# each release by .github/workflows/release.yml, which attaches this PKGBUILD and its
+# .SRCINFO to the GitHub release; see packaging/README.md.
+pkgname=llama-code-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local coding agent desktop app powered by llama.cpp (release build)"
+arch=('x86_64')
+url="https://github.com/Cirius0310/llama_code"
+license=('MIT')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'glib2' 'cairo' 'gdk-pixbuf2' 'openssl-3' 'gcc-libs' 'glibc')
+optdepends=('git: the Diff pane, the branch menu, ComfyUI and llama.cpp builds from source'
+            'chromium: Google searches and pages that need a browser'
+            'poppler: WebFetch reads PDFs'
+            'python: image generation (ComfyUI)'
+            'vulkan-icd-loader: Vulkan builds of llama.cpp'
+            'cmake: building llama.cpp from source')
+provides=('llama-code')
+conflicts=('llama-code' 'llama-code-git')
+options=('!debug')
+source=("llama-code-$pkgver-linux-x86_64.tar.gz::$url/releases/download/v$pkgver/llama-code-$pkgver-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "llama-code-$pkgver"
+  install -Dm755 llama-code "$pkgdir/usr/bin/llama-code"
+  install -Dm644 llama-code.desktop -t "$pkgdir/usr/share/applications"
+  local s
+  for s in 16 32 48 64 128 256 512; do
+    install -Dm644 "icons/llama-code-$s.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/llama-code.png"
+  done
+  install -Dm644 icons/llama-code.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/llama-code.svg"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

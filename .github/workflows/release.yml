@@ -3,8 +3,10 @@ name: Linux packages
 # Builds the Linux packages (.deb, .rpm and a tarball) on Ubuntu 22.04, so the
 # binary runs on distributions with glibc 2.35 or newer, then installs them on
 # other distributions and runs packaging/smoke.sh there (doctor, and the window
-# drawn on Xvfb). A tag `v*` publishes them as a GitHub release; a manual run
-# keeps them as the run's artifacts. See packaging/README.md.
+# drawn on Xvfb). The aur job builds the two AUR packages (packaging/aur) with
+# makepkg on Arch, installs and smoke-tests each, and keeps their PKGBUILD and
+# .SRCINFO. A tag `v*` publishes the packages and the AUR files as a GitHub
+# release; a manual run keeps them as the run's artifacts. See packaging/README.md.
 
 on:
   push:
@@ -60,7 +62,9 @@ jobs:
           DIR="llama-code-$VERSION"
           mkdir -p "$DIR"
           cp target/release/llama_code "$DIR/llama-code"
-          cp README.md LICENSE "$DIR/"
+          cp README.md LICENSE packaging/llama-code.desktop "$DIR/"
+          mkdir -p "$DIR/icons"
+          cp assets/icons/llama-code.svg assets/icons/llama-code-*.png "$DIR/icons/"
           tar czf "dist/llama-code-$VERSION-linux-x86_64.tar.gz" "$DIR"
           ls -la dist
           ./target/release/llama_code doctor || true
@@ -115,8 +119,69 @@ jobs:
           path: smoke-*.png
           if-no-files-found: ignore
 
+  aur:
+    needs: build
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install makepkg's tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git sudo namcap xorg-server-xvfb curl imagemagick
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          sudo -u builder git config --global --add safe.directory '*'
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: llama-code-bin, from this run's tarball
+        run: |
+          set -e
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          TARBALL="llama-code-$VERSION-linux-x86_64.tar.gz"
+          SUM=$(sha256sum "dist/$TARBALL" | cut -d' ' -f1)
+          mkdir -p /tmp/aur/llama-code-bin
+          cd /tmp/aur/llama-code-bin
+          sed "s/^pkgver=.*/pkgver=$VERSION/; s/^sha256sums=.*/sha256sums=('$SUM')/" "$GITHUB_WORKSPACE/packaging/aur/llama-code-bin/PKGBUILD" > PKGBUILD
+          cp "$GITHUB_WORKSPACE/dist/$TARBALL" .
+          chown -R builder /tmp/aur
+          sudo -u builder makepkg --printsrcinfo > .SRCINFO
+          sudo -u builder makepkg -si --noconfirm
+          namcap PKGBUILD ./*.pkg.tar.zst || true
+      - name: Smoke test llama-code-bin
+        run: bash packaging/smoke.sh llama-code aur-bin.png && pacman -Rns --noconfirm llama-code-bin
+      - name: llama-code-git, from this commit
+        run: |
+          set -e
+          mkdir -p /tmp/aur/llama-code-git /tmp/build-git
+          cp packaging/aur/llama-code-git/PKGBUILD /tmp/aur/llama-code-git/
+          # Build this commit rather than main's latest.
+          sed "s|^source=.*|source=(\"git+file://$GITHUB_WORKSPACE#commit=$GITHUB_SHA\")|" packaging/aur/llama-code-git/PKGBUILD > /tmp/build-git/PKGBUILD
+          chown -R builder /tmp/aur /tmp/build-git
+          cd /tmp/aur/llama-code-git && sudo -u builder makepkg --printsrcinfo > .SRCINFO
+          cd /tmp/build-git && sudo -u builder makepkg -si --noconfirm
+          namcap ./*.pkg.tar.zst || true
+      - name: Smoke test llama-code-git
+        run: bash packaging/smoke.sh llama-code aur-git.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur
+          path: |
+            /tmp/aur/llama-code-bin/PKGBUILD
+            /tmp/aur/llama-code-bin/.SRCINFO
+            /tmp/aur/llama-code-git/PKGBUILD
+            /tmp/aur/llama-code-git/.SRCINFO
+          include-hidden-files: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-aur
+          path: aur-*.png
+          if-no-files-found: ignore
+
   release:
-    needs: [build, smoke]
+    needs: [build, smoke, aur]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -126,9 +191,15 @@ jobs:
         with:
           name: packages
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: aur
+          path: aur
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The AUR files with this release's checksum, ready to push (packaging/README.md).
+          tar czf dist/aur-llama-code-bin.tar.gz -C aur llama-code-bin
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "Llama Code ${GITHUB_REF_NAME#v}" --generate-notes
