@@ -528,7 +528,7 @@ const MIN_REASONING: u32 = 512;
 /// Most thinking one response may do at an effort level. Only the highest levels
 /// get [`MAX_REASONING`]: templates' lower levels often just ask for less thinking
 /// (Qwen3.8's medium asks for nothing at all), and the model may not listen.
-fn effort_cap(effort: Option<&str>) -> u32 {
+pub fn effort_cap(effort: Option<&str>) -> u32 {
     match effort {
         Some("none" | "minimal") => 2_048,
         Some("low") => 4_096,
@@ -540,13 +540,17 @@ fn effort_cap(effort: Option<&str>) -> u32 {
 /// Thinking budget for a request of `prompt` tokens: half of what is left of the
 /// window (the other half is for the answer that follows), at most the cap of the
 /// effort level (`effort`: the level in use, the template's default if none was
-/// chosen) and at least [`MIN_REASONING`]. `None` when thinking is off.
-pub fn reasoning_budget(n_ctx: f64, prompt: u64, effort: Option<&str>) -> Option<u32> {
-    if effort == Some("off") {
+/// chosen) and at least [`MIN_REASONING`]. `setting` is the model's Thinking budget
+/// in Settings ([`crate::config::Sampling::thinking_budget`]): a number replaces the
+/// effort's cap (and may go below the floor), `Some(0)` turns the budget off.
+/// `None` when thinking or the budget is off.
+pub fn reasoning_budget(n_ctx: f64, prompt: u64, effort: Option<&str>, setting: Option<u32>) -> Option<u32> {
+    if effort == Some("off") || setting == Some(0) {
         return None;
     }
+    let cap = setting.unwrap_or_else(|| effort_cap(effort));
     let free = (n_ctx - prompt as f64).max(0.0);
-    Some(((free / 2.0) as u32).clamp(MIN_REASONING, effort_cap(effort).max(MIN_REASONING)))
+    Some(((free / 2.0) as u32).clamp(MIN_REASONING.min(cap), cap))
 }
 
 /// The note that tells the model its reply was cut off at the end of the window
@@ -663,6 +667,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
                     n_ctx,
                     tokens_at(sent_chars, ratio),
                     run.effort.as_deref().or(run.default_effort.as_deref()),
+                    run.sampling.thinking_budget,
                 )
                 .map(|b| match run.role {
                     // A request parameter, unlike the effort (the template writes
@@ -2039,23 +2044,32 @@ mod tests {
     #[test]
     fn reasoning_budget_is_half_the_free_window() {
         // A fresh task in a 52k window: the full budget.
-        assert_eq!(reasoning_budget(52_000.0, 4_000, None), Some(MAX_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, None, None), Some(MAX_REASONING));
         // 70% full: half of the 15.6k left, so the answer keeps the other half.
-        assert_eq!(reasoning_budget(52_000.0, 36_400, Some("xhigh")), Some(7_800));
+        assert_eq!(reasoning_budget(52_000.0, 36_400, Some("xhigh"), None), Some(7_800));
         // Nearly or over full: a small floor (compaction comes first anyway).
-        assert_eq!(reasoning_budget(52_000.0, 51_900, None), Some(MIN_REASONING));
-        assert_eq!(reasoning_budget(52_000.0, 60_000, None), Some(MIN_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 51_900, None, None), Some(MIN_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 60_000, None, None), Some(MIN_REASONING));
         // Thinking off: no budget.
-        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("off")), None);
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("off"), None), None);
         // Lower effort levels think less: a lower cap, still half the free window
         // when that is less, never under the floor.
-        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("medium")), Some(8_192));
-        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("low")), Some(4_096));
-        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("minimal")), Some(2_048));
-        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("high")), Some(MAX_REASONING));
-        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("on")), Some(MAX_REASONING));
-        assert_eq!(reasoning_budget(52_000.0, 46_000, Some("medium")), Some(3_000));
-        assert_eq!(reasoning_budget(52_000.0, 51_900, Some("low")), Some(MIN_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("medium"), None), Some(8_192));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("low"), None), Some(4_096));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("minimal"), None), Some(2_048));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("high"), None), Some(MAX_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("on"), None), Some(MAX_REASONING));
+        assert_eq!(reasoning_budget(52_000.0, 46_000, Some("medium"), None), Some(3_000));
+        assert_eq!(reasoning_budget(52_000.0, 51_900, Some("low"), None), Some(MIN_REASONING));
+        // The budget set in Settings replaces the effort's cap, above or below it,
+        // and still leaves half the free window to the answer.
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("low"), Some(12_000)), Some(12_000));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, None, Some(30_000)), Some(24_000));
+        assert_eq!(reasoning_budget(52_000.0, 4_000, None, Some(200)), Some(200));
+        assert_eq!(reasoning_budget(52_000.0, 51_900, None, Some(2_000)), Some(MIN_REASONING));
+        // Budget off, or thinking off: none.
+        assert_eq!(reasoning_budget(52_000.0, 4_000, None, Some(0)), None);
+        assert_eq!(reasoning_budget(52_000.0, 4_000, Some("off"), Some(8_000)), None);
         assert_eq!(thousands(51_234), "51,234");
         assert_eq!(thousands(999), "999");
         assert_eq!(thousands(1_000_000), "1,000,000");
@@ -2095,19 +2109,26 @@ mod tests {
 
     #[tokio::test]
     async fn budget_follows_the_effort_or_the_template_default() {
-        for (effort, default, budget) in [
-            (Some("low"), Some("xhigh"), json!(4_096)),
-            (None, Some("medium"), json!(8_192)),
-            (None, Some("xhigh"), json!(MAX_REASONING)),
-            (Some("off"), Some("xhigh"), Value::Null),
+        for (effort, default, setting, budget) in [
+            (Some("low"), Some("xhigh"), None, json!(4_096)),
+            (None, Some("medium"), None, json!(8_192)),
+            (None, Some("xhigh"), None, json!(MAX_REASONING)),
+            (Some("off"), Some("xhigh"), None, Value::Null),
+            // Settings → Sampling → Thinking budget: a number, or off.
+            (None, Some("xhigh"), Some(6_000), json!(6_000)),
+            (None, Some("xhigh"), Some(0), Value::Null),
         ] {
             let (url, seen) = mock_server(|_, _| Reply::Text("Done.", 10)).await;
             let (mut run, _d) = agent(url, vec![ChatMessage::user("go")], 52_000);
             run.effort = effort.map(String::from);
             run.default_effort = default.map(String::from);
+            run.sampling.thinking_budget = setting;
             run_collect(run).await;
             let seen = seen.lock().unwrap();
-            assert_eq!(seen[0]["reasoning_budget_tokens"], budget, "{effort:?} / {default:?}");
+            assert_eq!(seen[0]["reasoning_budget_tokens"], budget, "{effort:?} / {default:?} / {setting:?}");
+            if budget.is_null() {
+                assert!(seen[0].get("reasoning_budget_message").is_none());
+            }
         }
     }
 

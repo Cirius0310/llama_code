@@ -5968,6 +5968,89 @@ fn new_model_takes_settings_of_its_base_model() {
     assert!(h.js_bool("!document.querySelector('.settings-content').textContent.includes('copied from')"));
 }
 
+/// Settings → Sampling → Thinking budget: on and automatic by default (the cap of the
+/// effort level shown), a number goes into each request instead, and switched off
+/// the requests carry no budget.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn thinking_budget_setting() {
+    use serde_json::json;
+    let (port, seen) = serve_chat(|_, _| {
+        sse(&[
+            json!({"choices":[{"delta":{"content": "Done."}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":3600,"completion_tokens":10}}),
+        ])
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("Fake-8B-Q4_K_M.gguf");
+    fake_gguf(&model, "llama", 32, 10_000_000);
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", url)]));
+    let Some(mut h) = Harness::start("thinking-budget", Opts { mode: "bypass", env, fresh_model_settings: true, ..Default::default() }) else {
+        return;
+    };
+    // A model without effort levels, so the automatic budget is the full one.
+    h.stop_app();
+    let cfg: String = std::fs::read_to_string(&h.cfg_file)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("model_path"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&h.cfg_file, format!("model_path = {:?}\n{cfg}\n", model.display().to_string())).unwrap();
+    h.launch_app();
+    let open_sampling = || {
+        h.click_text(".side-item", "Settings");
+        h.wait_js("dialog", "!!document.querySelector('.settings-modal')", 10);
+        h.click_text(".settings-nav-item", "Sampling");
+        h.wait_js("sampling section", "!!document.querySelector('#thinking-budget-toggle')", 10);
+    };
+    let close_settings = || {
+        h.key("Escape");
+        h.wait_js("dialog closed", "!document.querySelector('.settings-modal')", 5);
+    };
+    let budget = || h.model_cfg().and_then(|m| m["sampling"].get("thinking_budget").and_then(|v| v.as_integer()));
+    // The last agent request (titles have no tools).
+    let last_request = || seen.lock().unwrap().iter().rev().find(|r| r.get("tools").is_some()).cloned().unwrap();
+
+    // On by default, automatic: the field is empty and says what that means.
+    open_sampling();
+    assert!(h.js_bool("document.querySelector('#thinking-budget-toggle').getAttribute('aria-checked') === 'true'"));
+    assert!(
+        h.js_bool("document.querySelector('#s-thinking_budget').value === '' && document.querySelector('#s-thinking_budget').placeholder === 'Automatic (16,384)'"),
+        "{:?}",
+        h.js("return document.querySelector('#s-thinking_budget').placeholder;")
+    );
+    // A number of tokens.
+    h.set_field("s-thinking_budget", "6000");
+    assert_eq!(budget(), Some(6000));
+    h.screenshot("budget-set");
+    close_settings();
+    h.send_prompt("Say done");
+    h.wait_idle(30);
+    assert_eq!(last_request()["reasoning_budget_tokens"], 6000);
+
+    // Off: the field goes away and requests carry no budget.
+    open_sampling();
+    h.wait_js("field shows the number", "document.querySelector('#s-thinking_budget')?.value === '6000'", 5);
+    h.click("#thinking-budget-toggle");
+    h.wait_js("field hidden", "!document.querySelector('#s-thinking_budget')", 5);
+    assert_eq!(budget(), Some(0));
+    h.screenshot("budget-off");
+    close_settings();
+    h.send_prompt("Say done again");
+    h.wait_idle(30);
+    let r = last_request();
+    assert!(r.get("reasoning_budget_tokens").is_none() && r.get("reasoning_budget_message").is_none(), "{r}");
+
+    // On again: automatic.
+    open_sampling();
+    h.click("#thinking-budget-toggle");
+    h.wait_js("field back, empty", "document.querySelector('#s-thinking_budget')?.value === ''", 5);
+    assert_eq!(budget(), None);
+}
+
 /// MiniCPM5-15B-A2.5B starts with its model card's sampling for thinking (no top-k,
 /// min-p 0), and Settings offers the card's set for thinking off too.
 #[test]

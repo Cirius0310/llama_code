@@ -196,6 +196,7 @@ fn show_sampling(s: &Sampling) {
     set_input_value("s-repeat_penalty", &fmt(s.repeat_penalty));
     set_input_value("s-presence_penalty", &fmt(s.presence_penalty));
     set_input_value("s-max_tokens", &fmt(s.max_tokens));
+    set_input_value("s-thinking_budget", &fmt(s.thinking_budget.filter(|n| *n > 0)));
 }
 
 #[component]
@@ -876,15 +877,17 @@ fn SamplingSection(q: String) -> Element {
     };
     let (mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7, mut s9) =
         (set, set, set, set, set, set, set, set);
-    // A preset replaces the sampling values but keeps the output limit.
+    let (mut s10, mut s11) = (set, set);
+    // A preset replaces the sampling values but keeps the output limit and the
+    // thinking budget.
     let use_preset = move |r: Sampling| {
         move |_| {
             let r = r.clone();
             let mut set = set;
             set(Box::new(move |s| {
-                let keep = s.max_tokens;
+                let keep = (s.max_tokens, s.thinking_budget);
                 *s = r;
-                s.max_tokens = keep;
+                (s.max_tokens, s.thinking_budget) = keep;
             }));
             show_sampling(&config.read().sampling());
         }
@@ -896,6 +899,13 @@ fn SamplingSection(q: String) -> Element {
             "Provider's default",
         ),
         ModelSource::Local | ModelSource::Strata => ("Longest single response. Empty means no limit.", "No limit"),
+    };
+    // The thinking budget goes to llama-server and Strata; OpenRouter's models keep
+    // their own limits per effort.
+    let budget_on = s.thinking_budget != Some(0);
+    let budget_placeholder = match effective_effort.as_deref() {
+        Some("off") => "Automatic".to_string(),
+        e => format!("Automatic ({})", crate::agent::thousands(crate::agent::effort_cap(e).into())),
     };
     let presets_desc = match (&recommended, &no_thinking) {
         (Some(_), Some(_)) => "Recommended values come from the model's vendor: one set for thinking, one for when thinking is off.",
@@ -981,6 +991,18 @@ fn SamplingSection(q: String) -> Element {
                         }
                     }
                 }
+            }
+        }
+        if cfg.model_source != ModelSource::OpenRouter {
+            Row { title: "Thinking budget", q: q.clone(),
+                desc: "Ends the model's thinking after this many tokens, so it moves on to act. Empty: automatic, less at lower reasoning effort. Never more than half of the context still free. Off: thinking has no limit.",
+                if budget_on {
+                    input { class: "input set-input", id: "s-thinking_budget", r#type: "number", min: "1", step: "1024",
+                        initial_value: "{fmt(s.thinking_budget)}", placeholder: "{budget_placeholder}",
+                        onchange: move |e| { let v = opt::<u32>(&e.value()).filter(|n| *n > 0); s10(Box::new(move |s| s.thinking_budget = v)); } }
+                }
+                Toggle { on: budget_on, id: "thinking-budget-toggle",
+                    onchange: move |on: bool| s11(Box::new(move |s| s.thinking_budget = if on { None } else { Some(0) })) }
             }
         }
         Row { title: "Presets", desc: presets_desc, q: q.clone(),

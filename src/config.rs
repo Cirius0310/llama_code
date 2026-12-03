@@ -340,6 +340,11 @@ pub struct Sampling {
     pub presence_penalty: Option<f32>,
     /// Maximum tokens per response; `None` = no limit.
     pub max_tokens: Option<u32>,
+    /// Most tokens the model may think in one response before the server ends its
+    /// thinking (`agent::reasoning_budget`): `None` = automatic, by effort level;
+    /// `Some(0)` = no budget (thinking unlimited). Not sent to OpenRouter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<u32>,
 }
 
 /// Settings that belong to one model.
@@ -487,7 +492,7 @@ pub fn recommended_sampling_no_thinking(model: &str) -> Option<Sampling> {
         min_p: Some(0.0),
         presence_penalty: Some(1.5),
         repeat_penalty: Some(1.0),
-        max_tokens: None,
+        ..Default::default()
     })
 }
 

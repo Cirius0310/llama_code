@@ -850,6 +850,7 @@ select.input { appearance: none; -webkit-appearance: none; }
 .settings-content .btn.danger-fill { background: var(--btn-primary); color: var(--btn-primary-text); font-weight: 400; }
 .settings-content .btn.danger-fill:hover:not(:disabled) { background: var(--btn-primary-hover); }
 .set-control > .btn + .btn, .set-control > .popover-anchor + .btn { margin-left: 8px; }
+.set-control > .set-input + .toggle { margin-left: 12px; }
 .settings-content .segmented { background: var(--control); border: none; border-radius: 8px; padding: 0; }
 .settings-content .segmented button { height: 28px; padding: 0 12px; border-radius: 7px; font-size: 15px; color: var(--text); }
 .settings-content .segmented button.on { background: var(--control-on); box-shadow: inset 0 0 0 1px #585858; }
