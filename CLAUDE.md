@@ -45,7 +45,10 @@ with an NVIDIA GPU.
   (`agent::plan_note`, again after a compaction hid the last one); the tool is always offered,
   so the tool list stays fixed for the cache), `fs.rs` (Read/Write/Edit/LS),
   `bash.rs` (Bash, TaskOutput, TaskStop; the script reaches bash in an environment variable, not
-  its arguments, so `pkill -f`/`ps | grep` in a command can't find the shell running it), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
+  its arguments, so `pkill -f`/`ps | grep` in a command can't find the shell running it; processes a
+  command leaves in its process group are stopped when it ends, also `(server >/dev/null 2>&1 &)`, which
+  doesn't hold the output (`group_still_running`), and the model is told; a background task's when it
+  finishes. Claude Code leaves them running (checked 2026-12-04); the user chose the stricter way), `search.rs` (Glob/Grep), `tasks.rs` (registry of shell
   tasks with live output; background tasks are reported to the model once, as `<task-notification>`),
   `web.rs` (WebFetch: `wreq` with a Chrome profile, bot-check detection in `detect_block`,
   Readability → Markdown, link shortening, Google results pages as a list (`google_results`:

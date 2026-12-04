@@ -17,6 +17,10 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Told to the model when a foreground command left processes running.
 const KILLED_CHILDREN_NOTE: &str = "[Note: processes this command left running in the background (e.g. started with `&`) were stopped when it finished, so they are no longer running. To keep a server or watcher running, start it in its own Bash call with run_in_background: true and without `&`.]";
 
+/// Told to the model, in the task's output, when a background task's shell finished
+/// but left processes running.
+const KILLED_TASK_CHILDREN_NOTE: &str = "[Note: processes this task left running in the background (e.g. started with `&`) were stopped when it finished. To keep a server or watcher running, make it the task's own command, without `&`.]";
+
 pub(crate) fn kill_group(pid: Option<u32>) {
     if let Some(pid) = pid {
         // SAFETY: plain libc call; negative pid targets the process group we created.
@@ -24,6 +28,30 @@ pub(crate) fn kill_group(pid: Option<u32>) {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
+}
+
+/// Whether a process the shell started is still running in its group (`pgid`, the
+/// shell's pid) after the shell itself ended, e.g. `(server >/dev/null 2>&1 &)`,
+/// which doesn't keep the output pipe open. Ended processes that only wait to be
+/// reaped (zombies) don't count. Processes that left the group (`setsid`) aren't seen.
+fn group_still_running(pgid: Option<u32>) -> bool {
+    let Some(pgid) = pgid else { return false };
+    // SAFETY: plain libc call; signal 0 only asks whether the group has members.
+    if unsafe { libc::kill(-(pgid as i32), 0) } != 0 {
+        return false;
+    }
+    let pgid = pgid.to_string();
+    let Ok(procs) = std::fs::read_dir("/proc") else { return true };
+    procs.flatten().any(|entry| {
+        std::fs::read_to_string(entry.path().join("stat")).is_ok_and(|stat| {
+            // `pid (comm) state ppid pgrp …`; comm may hold spaces and parentheses.
+            stat.rsplit_once(')').is_some_and(|(_, rest)| {
+                let mut fields = rest.split_whitespace();
+                let state = fields.next();
+                state != Some("Z") && fields.nth(1) == Some(pgid.as_str())
+            })
+        })
+    })
 }
 
 /// Environment variable that hands the script to bash (see [`shell`]).
@@ -148,6 +176,10 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutput {
         killed_children = note.is_none();
         // A process that left our group may still hold the pipe: stop reading it.
         reader.abort();
+    } else if note.is_none() && group_still_running(pid) {
+        // Left running without the output pipe, e.g. `(server >/dev/null 2>&1 &)`.
+        kill_group(pid);
+        killed_children = true;
     }
     if let Ok(new_cwd) = std::fs::read_to_string(&cwd_file) {
         let new_cwd = std::path::PathBuf::from(new_cwd.trim_end_matches('\n'));
@@ -369,6 +401,14 @@ fn run_background(args: &Value, command: &str, cwd: &std::path::Path, ctx: &Tool
                     kill_group(pid);
                     stopped = true;
                 }
+            }
+            // Ones without the pipe (`(server >/dev/null 2>&1 &)`) would outlive the
+            // task, where TaskStop can't reach them.
+            if !stopped && group_still_running(pid) {
+                kill_group(pid);
+                let ends_line = t.raw_output().last().is_none_or(|&b| b == b'\n');
+                let sep = if ends_line { "" } else { "\n" };
+                t.append(format!("{sep}{KILLED_TASK_CHILDREN_NOTE}\n").as_bytes());
             }
         } else if tokio::time::timeout(Duration::from_secs(2), reader).await.is_err() {
             kill_group(pid);
@@ -748,5 +788,55 @@ mod tests {
         let s = task_stop(&json!({"task_id": id}), &ctx).await;
         assert!(s.content.contains("stopped"), "{}", s.content);
         assert_eq!(task.status(), TaskStatus::Stopped);
+    }
+
+    /// Whether process `pid` still runs (a zombie has ended, it only waits to be reaped).
+    fn running(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')))
+    }
+
+    async fn ends_soon(pid: &str) -> bool {
+        for _ in 0..50 {
+            if !running(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn foreground_stops_leftovers_that_let_go_of_the_output() {
+        let ctx = ToolContext::new(std::env::temp_dir());
+        // Like `(python3 -m http.server >/dev/null 2>&1 &)`: nothing holds the output,
+        // and before, the server ran on after the command (a Qwen4 run used one two
+        // calls later, then started a second on the same port).
+        let out = run(&json!({"command":"(sleep 30 >/dev/null 2>&1 & echo $!)\necho up"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        let (pid, rest) = out.content.split_once('\n').unwrap();
+        assert!(rest.starts_with("up") && rest.contains(KILLED_CHILDREN_NOTE), "{}", out.content);
+        assert!(ends_soon(pid).await, "sleep {pid} still runs");
+        // A child that ended before the command did gets no note.
+        let out = run(&json!({"command":"true &\nsleep 0.2\necho done"}), &ctx).await;
+        assert_eq!(out.content, "done");
+    }
+
+    #[tokio::test]
+    async fn background_task_stops_leftovers_when_it_finishes() {
+        let mut ctx = ToolContext::new(std::env::temp_dir());
+        ctx.owner = "bash-bg-detached-test".into();
+        let out = run(
+            &json!({"command":"(sleep 30 >/dev/null 2>&1 & echo $!)\necho shell done", "run_in_background": true}),
+            &ctx,
+        )
+        .await;
+        let task = registry().get(&background_id(&out.content)).expect("task registered");
+        assert!(task.wait(Duration::from_secs(5)).await, "the task ends with its shell");
+        assert_eq!(task.status(), TaskStatus::Done);
+        let output = task.output();
+        assert!(output.ends_with(&format!("shell done\n{KILLED_TASK_CHILDREN_NOTE}\n")), "{output}");
+        let pid = output.lines().next().unwrap();
+        assert!(ends_soon(pid).await, "sleep {pid} still runs");
     }
 }
