@@ -6025,7 +6025,7 @@ fn thinking_budget_setting() {
     open_sampling();
     assert!(h.js_bool("document.querySelector('#thinking-budget-toggle').getAttribute('aria-checked') === 'true'"));
     assert!(
-        h.js_bool("document.querySelector('#s-thinking_budget').value === '' && document.querySelector('#s-thinking_budget').placeholder === 'Automatic (16,384)'"),
+        h.js_bool("document.querySelector('#s-thinking_budget').value === '' && document.querySelector('#s-thinking_budget').placeholder === 'Automatic (32,768)'"),
         "{:?}",
         h.js("return document.querySelector('#s-thinking_budget').placeholder;")
     );
