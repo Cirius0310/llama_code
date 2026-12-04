@@ -31,8 +31,14 @@ pub struct Endpoint {
     pub model: String,
     /// Bearer token (OpenRouter's API key).
     pub key: Option<String>,
-    /// The effort that thinks least ([`Thinking::Least`]) where efforts are sent
-    /// as such (OpenRouter); `None`: the model doesn't think, send none.
+    /// The effort that thinks least ([`Thinking::Least`]). OpenRouter: the level to
+    /// send, `None` when the model doesn't think (send none). llama-server: the
+    /// template's own "thinking off" level (Qwen4's `off`), sent like a chosen effort
+    /// ([`effort_kwargs`]: `off` is `enable_thinking: false` alone), since such a
+    /// template refuses `enable_thinking: false` beside another effort, and
+    /// `reasoning_effort: "off"` beside the `enable_thinking: true` llama-server passes
+    /// by default; `None` sends both `enable_thinking: false` and
+    /// `reasoning_effort: "low"`.
     pub least_effort: Option<String>,
 }
 
@@ -659,12 +665,15 @@ pub fn request_body(to: &Endpoint, req: &ChatRequest<'_>) -> Value {
                 match &req.thinking {
                     Thinking::Default => None,
                     Thinking::Effort(e) => effort_kwargs(Some(e)),
-                    // Qwen-style templates read `enable_thinking`, gpt-oss-style
-                    // ones `reasoning_effort`; each ignores the other.
-                    Thinking::Least => Some(json!({
-                        "enable_thinking": false,
-                        "reasoning_effort": "low",
-                    })),
+                    Thinking::Least => match &to.least_effort {
+                        Some(e) => effort_kwargs(Some(e)),
+                        // Qwen-style templates read `enable_thinking`, gpt-oss-style
+                        // ones `reasoning_effort`; each ignores the other.
+                        None => Some(json!({
+                            "enable_thinking": false,
+                            "reasoning_effort": "low",
+                        })),
+                    },
                 },
             );
             if let Some(b) = req.reasoning_budget {
@@ -1077,6 +1086,13 @@ mod tests {
         assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false, "reasoning_effort": "low"}));
         assert_eq!(body["repeat_penalty"], 1.5);
         assert!(body.get("reasoning").is_none() && body.get("repetition_penalty").is_none());
+        // Qwen4's template has its own "off": it refuses enable_thinking=false beside
+        // "low", and "off" beside the enable_thinking=true llama-server passes by default.
+        let qwen4 = Endpoint { least_effort: Some("off".into()), ..Endpoint::llama("http://x") };
+        let body = request_body(&qwen4, &req(Thinking::Least));
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
+        let body = request_body(&qwen4, &req(Thinking::Effort("off".into())));
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
     }
 
     #[test]

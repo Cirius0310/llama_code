@@ -148,8 +148,8 @@ pub async fn generate(
         )),
     ];
     // An OpenRouter model that always thinks (its least effort isn't "none")
-    // spends part of the cap on that.
-    let thinks_anyway = endpoint.least_effort.as_deref().is_some_and(|e| e != "none");
+    // spends part of the cap on that. (A local template's least is "off" or "none".)
+    let thinks_anyway = endpoint.least_effort.as_deref().is_some_and(|e| e != "none" && e != "off");
     let sampling = crate::config::Sampling {
         temperature: Some(0.3),
         max_tokens: Some(if thinks_anyway { 2048 } else { 256 }),

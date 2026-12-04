@@ -15,6 +15,9 @@ use crate::models::download::{self, human_size};
 
 /// Split "Qwen3-4B-Instruct-2507-Q4_K_M" into ("Qwen3-4B-Instruct-2507", "Q4_K_M").
 pub fn split_quant(stem: &str) -> (String, String) {
+    // A split model's first file: `…-UD-Q8_K_XL-00001-of-00002`.
+    let shard = regex::Regex::new(r"-\d{5}-of-\d{5}$").unwrap();
+    let stem = shard.find(stem).map_or(stem, |m| &stem[..m.start()]);
     let re =
         regex::Regex::new(r"(?i)[-_.]((?:UD-)?(?:I?Q\d[\w]*|BF16|F16|F32|MXFP4\w*)(?:[-_.]mtp)?)$")
             .unwrap();
@@ -1026,5 +1029,9 @@ mod tests {
             ("Qwen3.8-27B-GSQ-RCO".into(), "IQ3_S-mtp".into())
         );
         assert_eq!(split_quant("plain"), ("plain".into(), String::new()));
+        assert_eq!(
+            split_quant("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002"),
+            ("Qwen4-35B-A3B".into(), "UD-Q8_K_XL".into())
+        );
     }
 }

@@ -507,8 +507,12 @@ pub struct ServerInfo {
 impl ServerInfo {
     /// Where a run on this server sends its requests.
     pub fn target(&self) -> crate::llama::client::Target {
+        let least_effort = crate::models::gguf::cached_info(&self.model).and_then(|i| i.least_effort);
         crate::llama::client::Target {
-            endpoint: crate::llama::client::Endpoint::llama(&self.base_url),
+            endpoint: crate::llama::client::Endpoint {
+                least_effort,
+                ..crate::llama::client::Endpoint::llama(&self.base_url)
+            },
             n_ctx: self.n_ctx,
             vision: self.vision,
             name: model_alias(&self.model),

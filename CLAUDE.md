@@ -20,7 +20,12 @@ with an NVIDIA GPU.
   thinking with `client::BUDGET_MESSAGE`), because Qwen3.8 at Extra high or Medium would
   otherwise draft whole programs in its head until the window is full. A reply cut off at the
   end of the window is kept for the transcript as kind `cut-off` (never sent again), and the
-  step is retried once after a `note` to the model; two in a row end the run. Also
+  step is retried once after a `note` to the model; two in a row end the run. Effort levels come
+  from the chat template (`gguf::effort_levels`); a template whose allow-list has its own "off"
+  (Qwen4: xhigh/high/low/off, default high) refuses `enable_thinking: false` beside another effort,
+  and "off" beside the `enable_thinking: true` llama-server passes by default, so requests that
+  should think least (titles) send that level like a chosen one (`off` = `enable_thinking: false`
+  alone; `gguf::least_effort` → `Endpoint::least_effort`, set in `ServerInfo::target`). Also
   `ledger.rs` (state the app records itself at compaction: user messages + final replies,
   files changed, commands, todos), `history.rs` (History tool over the full conversation,
   run inside the agent loop). A tool result is cut to a sixth of the window in tokens
@@ -226,6 +231,13 @@ with an NVIDIA GPU.
   `download::leftovers` (unfinished `.part` downloads, projectors with no model left),
   `delete_plan`/`delete_files` (a model's shards and its unused projector, then the empty
   folder; refused outside the app's models folder), `fit` (GPU / partly on CPU / too large).
+  Qwen4 (unsloth/Qwen4-35B-A3B-GGUF, arch `qwen4exp`): each quant's second file holds only the
+  20B-value n-gram table (`per_layer_token_embd`, "engram"), which llama.cpp reads from disk as
+  tokens need it (`--lazy-mode auto`, tables over 4 GiB, needs mmap): `hf::repo_files` reads the
+  last file's header of split variants (`gguf::holds_only_per_layer_table`, 64 KiB range) and
+  counts it as `Variant::on_disk`, left out of the fit; `mtp-*.gguf` (an MTP head alone; the
+  quants carry it) is no model; its projector is taken in BF16 (`download::prefers_bf16_projector`);
+  shard numbers are dropped from displayed names (`composer::split_quant`).
 - `src/ui/`: `mod.rs` (launch, root `App`), `state.rs` (signals), `actions.rs` (sending, runs,
   wake-ups, rewind/edit; one run at a time in the whole app (`AppState::live`, the server has one
   slot), but any session can be opened meanwhile: the running session's state is parked

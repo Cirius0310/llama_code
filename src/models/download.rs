@@ -474,6 +474,7 @@ pub async fn download_mmproj(
         label: f.path.trim_end_matches(".gguf").to_string(),
         total_size: f.size,
         files: vec![f],
+        ..Default::default()
     };
     download_variant(&v, cancel, on_progress).await
 }
@@ -556,13 +557,14 @@ fn pick_mmproj(model: &Path, mut found: Vec<PathBuf>) -> Option<PathBuf> {
                 .collect();
         }
     }
-    // Prefer full precision, then 8-bit.
+    // Prefer full precision (BF16 first for models that want it), then 8-bit.
+    let bf16_first = prefers_bf16_projector(&base_name(model));
     let rank = |p: &PathBuf| {
         let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
         if n.contains("f16") && !n.contains("bf16") {
-            0
+            if bf16_first { 1 } else { 0 }
         } else if n.contains("bf16") {
-            1
+            if bf16_first { 0 } else { 1 }
         } else if n.contains("q8") {
             2
         } else {
@@ -571,6 +573,13 @@ fn pick_mmproj(model: &Path, mut found: Vec<PathBuf>) -> Option<PathBuf> {
     };
     found.sort_by_key(rank);
     found.into_iter().next()
+}
+
+/// Models (by repo or model name) whose vision projector is best taken in BF16,
+/// its precision in the checkpoint, rather than F16: Qwen4 (asked for by the user
+/// on 2026-12-03).
+pub fn prefers_bf16_projector(name: &str) -> bool {
+    crate::config::is_qwen4(&name.to_lowercase())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -586,7 +595,8 @@ fn is_loadable_gguf(path: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if !name.ends_with(".gguf") || name.starts_with("mmproj") || name.contains("-mmproj") {
+    // Nor an MTP head on its own (`mtp-Qwen4-35B-A3B-Q8_0.gguf`).
+    if !name.ends_with(".gguf") || name.starts_with("mmproj") || name.contains("-mmproj") || name.starts_with("mtp-") {
         return false;
     }
     // Only the first shard of split models is loadable.
@@ -991,6 +1001,8 @@ mod tests {
         assert!(is_loadable_gguf(Path::new("a/m-00001-of-00003.gguf")));
         assert!(!is_loadable_gguf(Path::new("a/m-00002-of-00003.gguf")));
         assert!(!is_loadable_gguf(Path::new("a/mmproj-F16.gguf")));
+        assert!(!is_loadable_gguf(Path::new("a/mtp-Qwen4-35B-A3B-Q8_0.gguf")));
+        assert!(is_loadable_gguf(Path::new("a/Qwen3.8-27B-IQ3_S-mtp.gguf")));
         assert!(!is_loadable_gguf(Path::new("a/m.gguf.part")));
     }
 
@@ -1291,6 +1303,20 @@ mod tests {
         assert_eq!(
             name(find_mmproj(&d.join("M-Q8_0.gguf"))).as_deref(),
             Some("mmproj-F16.gguf")
+        );
+        // Qwen4 takes its projector in BF16, as in the checkpoint.
+        let d = touch(
+            "qwen4",
+            &[
+                "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+                "mmproj-BF16.gguf",
+                "mmproj-F16.gguf",
+            ],
+        );
+        assert_eq!(
+            name(find_mmproj(&d.join("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"))).as_deref(),
+            Some("mmproj-BF16.gguf")
         );
 
         // A shared folder: the projector named after the model, or none.

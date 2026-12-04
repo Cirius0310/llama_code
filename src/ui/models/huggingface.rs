@@ -163,7 +163,7 @@ fn variant_name(label: &str, model: &str) -> String {
 fn recommended(variants: &[Variant], vram: Option<u64>, ram: Option<u64>) -> Option<String> {
     variants
         .iter()
-        .filter(|v| download::fit(v.total_size, vram, ram) == Fit::Gpu)
+        .filter(|v| download::fit(v.loaded_size(), vram, ram) == Fit::Gpu)
         .max_by_key(|v| v.total_size)
         .map(|v| v.label.clone())
 }
@@ -258,12 +258,18 @@ fn RepoDetail(repo: RepoInfo, on_back: EventHandler<MouseEvent>) -> Element {
                             for v in variants.into_iter() {
                                 {
                                     let quant = variant_name(&v.label, repo.name());
-                                    let fit = download::fit(v.total_size, vram, ram);
+                                    let fit = download::fit(v.loaded_size(), vram, ram);
                                     let (fit_class, fit_text, fit_tip) = match fit {
                                         Fit::Gpu => ("fit fit-good", "Fits on the GPU", "Runs all on the GPU, with room for the context"),
                                         Fit::Partial => ("fit fit-partial", "Partly on the CPU", "Some layers run from RAM: slower (mixture-of-experts models much less so)"),
                                         Fit::TooLarge => ("fit fit-bad", "Too large", "Bigger than GPU memory and RAM together"),
                                         Fit::Unknown => ("fit fit-unknown", "", ""),
+                                    };
+                                    // The n-gram table llama.cpp reads from disk as it goes.
+                                    let fit_tip = if v.on_disk > 0 && !fit_text.is_empty() {
+                                        format!("{fit_tip}. The {} n-gram table stays on disk; llama.cpp reads it as needed", human_size(v.on_disk))
+                                    } else {
+                                        fit_tip.to_string()
                                     };
                                     let first = v.files.first().map(|f| dir.join(f.path.rsplit('/').next().unwrap_or(&f.path)));
                                     let local = first.clone().filter(|p| p.is_file());
@@ -280,6 +286,11 @@ fn RepoDetail(repo: RepoInfo, on_back: EventHandler<MouseEvent>) -> Element {
                                                 span { class: "hf-quant-name", "{quant}" }
                                                 if is_best { span { class: "tag tag-ok", title: "The largest that runs all on the GPU", "Best fit" } }
                                                 if v.files.len() > 1 { span { class: "muted small", "{v.files.len()} parts" } }
+                                                if v.on_disk > 0 {
+                                                    span { class: "muted small hf-on-disk", title: "The n-gram table ({human_size(v.on_disk)}): llama.cpp reads it from disk as tokens need it, so it takes no GPU memory and little RAM",
+                                                        "table read from disk"
+                                                    }
+                                                }
                                             }
                                             span { class: "hf-size", "{human_size(v.total_size)}" }
                                             span { class: "hf-fit", if !fit_text.is_empty() { span { class: fit_class, title: fit_tip, "{fit_text}" } } }
@@ -348,7 +359,7 @@ mod tests {
     #[test]
     fn recommends_the_largest_that_fits_the_gpu() {
         let gib = 1u64 << 30;
-        let v = |label: &str, size: u64| Variant { repo: "r".into(), label: label.into(), files: Vec::new(), total_size: size };
+        let v = |label: &str, size: u64| Variant { repo: "r".into(), label: label.into(), files: Vec::new(), total_size: size, on_disk: 0 };
         let list = [v("m-Q2_K", 8 * gib), v("m-Q4_K_M", 13 * gib), v("m-Q8_0", 24 * gib)];
         assert_eq!(recommended(&list, Some(16 * gib), Some(64 * gib)).as_deref(), Some("m-Q4_K_M"));
         assert_eq!(recommended(&list, Some(8 * gib), Some(64 * gib)), None, "none fits all on the GPU");

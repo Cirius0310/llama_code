@@ -450,8 +450,9 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
             repeat_penalty: Some(1.0),
             ..s(1.0, 0.95, 0, 0.0)
         })
-    } else if qwen3_minor(&m) == Some(8) {
-        // Qwen3.8's model card, thinking mode (see `recommended_sampling_no_thinking`).
+    } else if qwen3_minor(&m) == Some(8) || is_qwen4(&m) {
+        // Qwen3.8's and Qwen4's model cards, thinking mode (see
+        // `recommended_sampling_no_thinking`).
         Some(Sampling {
             presence_penalty: Some(0.0),
             repeat_penalty: Some(1.0),
@@ -482,10 +483,10 @@ pub fn recommended_sampling(model: &str) -> Option<Sampling> {
 /// Vendor-recommended sampling with thinking switched off, for families that
 /// recommend a different set then. [`recommended_sampling`] is for thinking.
 pub fn recommended_sampling_no_thinking(model: &str) -> Option<Sampling> {
-    // Qwen3.8's model card, instruct (non-thinking) mode; MiniCPM5-15B-A2.5B's card
-    // recommends the same set.
+    // Qwen3.8's model card, instruct (non-thinking) mode; Qwen4's and
+    // MiniCPM5-15B-A2.5B's cards recommend the same set.
     let m = model.to_lowercase();
-    (qwen3_minor(&m) == Some(8) || is_minicpm5_moe(&m)).then_some(Sampling {
+    (qwen3_minor(&m) == Some(8) || is_qwen4(&m) || is_minicpm5_moe(&m)).then_some(Sampling {
         temperature: Some(0.7),
         top_p: Some(0.8),
         top_k: Some(20),
@@ -500,6 +501,12 @@ pub fn recommended_sampling_no_thinking(model: &str) -> Option<Sampling> {
 /// other values.
 fn is_minicpm5_moe(name: &str) -> bool {
     name.contains("minicpm5") && name.contains("a2.5b")
+}
+
+/// A Qwen4 model (lowercase name: `qwen4-35b-a3b`, `qwen4.1-…`), not Qwen3.8-Flash-Next,
+/// whose files carry the same architecture name.
+pub fn is_qwen4(name: &str) -> bool {
+    regex::Regex::new(r"qwen4([-._]|$)").unwrap().is_match(name)
 }
 
 /// The minor version in a Qwen3.x model name (`qwen3.8-27b` → 8, `qwen3_5` → 5).
@@ -923,6 +930,23 @@ mod tests {
         // Older Qwen3 models keep their own presets.
         assert_eq!(recommended_sampling("Qwen3-8B-Q4_K_M").unwrap().temperature, Some(0.7));
         assert_eq!(recommended_sampling("Qwen3-Coder-30B").unwrap().repeat_penalty, Some(1.05));
+    }
+
+    #[test]
+    fn qwen4_gets_its_model_cards_presets() {
+        let name = "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002";
+        let s = recommended_sampling(name).unwrap();
+        assert_eq!(
+            (s.temperature, s.top_p, s.top_k, s.min_p, s.presence_penalty, s.repeat_penalty),
+            (Some(1.0), Some(0.95), Some(20), Some(0.0), Some(0.0), Some(1.0))
+        );
+        let s = recommended_sampling_no_thinking(name).unwrap();
+        assert_eq!(
+            (s.temperature, s.top_p, s.top_k, s.min_p, s.presence_penalty, s.repeat_penalty),
+            (Some(0.7), Some(0.8), Some(20), Some(0.0), Some(1.5), Some(1.0))
+        );
+        assert!(is_qwen4("qwen4-35b-a3b") && is_qwen4("qwen4.1-9b") && is_qwen4("qwen4"));
+        assert!(!is_qwen4("qwen40-x") && !is_qwen4("qwen3.8-flash-next"));
     }
 
     #[test]

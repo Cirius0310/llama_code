@@ -276,12 +276,23 @@ pub struct RemoteFile {
 }
 
 /// One downloadable model variant (a quantization), possibly split into shards.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Variant {
     pub repo: String,
     pub label: String,
     pub files: Vec<RemoteFile>,
     pub total_size: u64,
+    /// Bytes llama.cpp reads from disk as needed instead of loading them: a split
+    /// file holding only a per-layer embedding table over 4 GiB (Qwen4's n-gram
+    /// table). Found by [`repo_files`]; 0 elsewhere.
+    pub on_disk: u64,
+}
+
+impl Variant {
+    /// What has to fit in GPU memory and RAM.
+    pub fn loaded_size(&self) -> u64 {
+        self.total_size.saturating_sub(self.on_disk)
+    }
 }
 
 pub async fn list_variants(repo: &str) -> Result<Vec<Variant>> {
@@ -298,11 +309,57 @@ pub struct RepoFiles {
 pub async fn repo_files(repo: &str) -> Result<RepoFiles> {
     let files = list_gguf_files(repo).await?;
     let mut mmproj: Vec<RemoteFile> = files.iter().filter(|f| is_mmproj(&f.path)).cloned().collect();
-    mmproj.sort_by_key(|f| mmproj_rank(&f.path));
-    Ok(RepoFiles {
-        variants: group_variants(repo, files),
-        mmproj,
-    })
+    mmproj.sort_by_key(|f| mmproj_rank(repo, &f.path));
+    let mut variants = group_variants(repo, files);
+    let on_disk = futures::future::join_all(variants.iter().map(on_disk_bytes)).await;
+    for (v, n) in variants.iter_mut().zip(on_disk) {
+        v.on_disk = n;
+    }
+    Ok(RepoFiles { variants, mmproj })
+}
+
+/// [`Variant::on_disk`]: the last file of a split variant when its header shows
+/// only the per-layer embedding table (Unsloth's Qwen4 quants: `-00002-of-00002`).
+/// Reads the first 64 KiB of that file; answers are kept for the session, and a
+/// failed read counts nothing.
+async fn on_disk_bytes(v: &Variant) -> u64 {
+    static SEEN: LazyLock<Mutex<std::collections::HashMap<String, bool>>> = LazyLock::new(Default::default);
+    let Some(f) = v.files.last().filter(|f| v.files.len() > 1 && f.size > crate::models::gguf::LAZY_TABLE_MIN)
+    else {
+        return 0;
+    };
+    let url = file_url(&v.repo, &f.path);
+    let known = SEEN.lock().unwrap().get(&url).copied();
+    let table = match known {
+        Some(t) => t,
+        None => {
+            let head = tokio::time::timeout(Duration::from_secs(10), file_head(&url, 64 << 10)).await;
+            let Ok(Ok(head)) = head else { return 0 };
+            let t = crate::models::gguf::holds_only_per_layer_table(&head);
+            SEEN.lock().unwrap().insert(url, t);
+            t
+        }
+    };
+    if table { f.size } else { 0 }
+}
+
+/// The first `n` bytes of the file at `url` (fewer if it is shorter). Stops
+/// reading after `n` even when the server ignores the range.
+async fn file_head(url: &str, n: usize) -> Result<Vec<u8>> {
+    let mut resp = authed_get(url)
+        .header(reqwest::header::RANGE, format!("bytes=0-{}", n - 1))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        match resp.chunk().await? {
+            Some(c) => out.extend_from_slice(&c),
+            None => break,
+        }
+    }
+    out.truncate(n);
+    Ok(out)
 }
 
 fn is_mmproj(path: &str) -> bool {
@@ -316,26 +373,30 @@ pub fn mmproj_variant(repo: &str, f: &RemoteFile) -> Variant {
         label: f.path.trim_end_matches(".gguf").to_string(),
         total_size: f.size,
         files: vec![f.clone()],
+        ..Default::default()
     }
 }
 
-/// Vision projector files in a repo, best first (F16, BF16, Q8, others).
+/// Vision projector files in a repo, best first (F16, BF16, Q8, others; BF16
+/// first for models that want it, [`crate::models::download::prefers_bf16_projector`]).
 pub async fn list_mmproj(repo: &str) -> Result<Vec<RemoteFile>> {
     let mut v: Vec<RemoteFile> = list_gguf_files(repo)
         .await?
         .into_iter()
         .filter(|f| is_mmproj(&f.path))
         .collect();
-    v.sort_by_key(|f| mmproj_rank(&f.path));
+    v.sort_by_key(|f| mmproj_rank(repo, &f.path));
     Ok(v)
 }
 
-pub fn mmproj_rank(path: &str) -> u8 {
+/// Order of a projector file of `repo` among its others (lowest first).
+pub fn mmproj_rank(repo: &str, path: &str) -> u8 {
     let n = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let bf16_first = crate::models::download::prefers_bf16_projector(repo);
     if n.contains("bf16") {
-        1
+        if bf16_first { 0 } else { 1 }
     } else if n.contains("f16") {
-        0
+        if bf16_first { 1 } else { 0 }
     } else if n.contains("q8") {
         2
     } else {
@@ -393,7 +454,9 @@ pub async fn list_files(repo: &str) -> Result<Vec<RemoteFile>> {
     Ok(files)
 }
 
-/// Group shard files (`name-00001-of-00003.gguf`) and skip vision projectors.
+/// Group shard files (`name-00001-of-00003.gguf`) and skip vision projectors and
+/// MTP heads on their own (Unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`: the quants
+/// carry that head already, and it is no model by itself).
 pub fn group_variants(repo: &str, files: Vec<RemoteFile>) -> Vec<Variant> {
     static SHARD: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?i)-(\d{5})-of-(\d{5})\.gguf$").unwrap());
@@ -401,7 +464,7 @@ pub fn group_variants(repo: &str, files: Vec<RemoteFile>) -> Vec<Variant> {
     let mut groups: BTreeMap<String, Vec<RemoteFile>> = BTreeMap::new();
     for f in files {
         let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_lowercase();
-        if name.starts_with("mmproj") || name.contains("-mmproj") {
+        if name.starts_with("mmproj") || name.contains("-mmproj") || name.starts_with("mtp-") {
             continue;
         }
         let key = shard.replace(&f.path, "").to_string();
@@ -418,6 +481,7 @@ pub fn group_variants(repo: &str, files: Vec<RemoteFile>) -> Vec<Variant> {
                 total_size: files.iter().map(|f| f.size).sum(),
                 label,
                 files,
+                ..Default::default()
             }
         })
         .collect();
@@ -455,8 +519,13 @@ mod tests {
             Some("Qwen/Qwen3-4B-GGUF")
         );
         assert_eq!(repo_for_model(Path::new("/tmp/m.gguf")), None);
-        assert!(mmproj_rank("mmproj-F16.gguf") < mmproj_rank("mmproj-BF16.gguf"));
-        assert!(mmproj_rank("mmproj-BF16.gguf") < mmproj_rank("mmproj-Q8_0.gguf"));
+        let r = |path| mmproj_rank("unsloth/Qwen3.5-9B-GGUF", path);
+        assert!(r("mmproj-F16.gguf") < r("mmproj-BF16.gguf"));
+        assert!(r("mmproj-BF16.gguf") < r("mmproj-Q8_0.gguf"));
+        // Qwen4's projector in its own precision.
+        let r = |path| mmproj_rank("unsloth/Qwen4-35B-A3B-GGUF", path);
+        assert!(r("mmproj-BF16.gguf") < r("mmproj-F16.gguf"));
+        assert!(r("mmproj-F16.gguf") < r("mmproj-F32.gguf"));
     }
 
     #[test]
@@ -504,6 +573,12 @@ mod tests {
             RemoteFile {
                 path: "mmproj-F16.gguf".into(),
                 size: 1,
+                sha256: None,
+            },
+            // An MTP head on its own, no model.
+            RemoteFile {
+                path: "MTP/mtp-m-Q8_0.gguf".into(),
+                size: 2,
                 sha256: None,
             },
         ];

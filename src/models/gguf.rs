@@ -134,17 +134,24 @@ struct TensorRecord {
 struct Header {
     meta: HashMap<String, MetaValue>,
     tensors: Vec<TensorRecord>,
+    /// Tensors the header announces (more than `tensors` when it was cut off).
+    n_tensors: u64,
 }
 
 /// Metadata key/values and the tensor records that follow them in the header (a few
 /// hundred short records, cheap to read). A header that ends inside the tensor list
 /// yields the records read so far.
 fn read_header(path: &Path) -> Result<Header> {
-    let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let r = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    read_header_from(r).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+
+/// [`read_header`] from any reader (e.g. the first bytes of a file on the Hub).
+fn read_header_from(mut r: impl Read) -> Result<Header> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != b"GGUF" {
-        bail!("{} is not a GGUF file", path.display());
+        bail!("not a GGUF file");
     }
     let version = read_u32(&mut r)?;
     if version < 2 {
@@ -159,7 +166,8 @@ fn read_header(path: &Path) -> Result<Header> {
         meta.insert(key, read_value(&mut r, ty)?);
     }
     let mut tensors = Vec::new();
-    let read_info = |r: &mut BufReader<std::fs::File>| -> Result<TensorRecord> {
+    let read_info = |mut r: &mut dyn Read| -> Result<TensorRecord> {
+        let r = &mut r;
         let name = read_string(r, true)?;
         let n_dims = read_u32(r)?;
         if n_dims > 8 {
@@ -178,7 +186,28 @@ fn read_header(path: &Path) -> Result<Header> {
             Err(_) => break,
         }
     }
-    Ok(Header { meta, tensors })
+    Ok(Header { meta, tensors, n_tensors })
+}
+
+/// The per-layer embedding table of Gemma 4 and Qwen4-style models (Qwen4's
+/// "engram" n-gram table). llama.cpp reads it from disk row by row as tokens need
+/// it when it is larger than 4 GiB (`--lazy-mode auto`, its default with mmap), so
+/// it takes neither GPU memory nor much RAM.
+pub const PER_LAYER_TABLE: &str = "per_layer_token_embd.weight";
+
+/// Size from which llama.cpp reads a per-layer table on demand (`--lazy-mode auto`).
+pub const LAZY_TABLE_MIN: u64 = 4 << 30;
+
+/// Whether the GGUF header in `head` (the start of a file) is that of a split file
+/// holding only the per-layer embedding table (Unsloth's Qwen4 quants keep it in
+/// their second file). False for anything else, or a header cut off before its
+/// tensor list ends.
+pub fn holds_only_per_layer_table(head: &[u8]) -> bool {
+    read_header_from(head).is_ok_and(|h| {
+        h.n_tensors > 0
+            && h.tensors.len() as u64 == h.n_tensors
+            && h.tensors.iter().all(|t| t.name == PER_LAYER_TABLE)
+    })
 }
 
 /// Whether the model carries a multi-token prediction (MTP / NextN) head that
@@ -205,6 +234,10 @@ pub struct ModelInfo {
     pub effort_levels: Vec<String>,
     /// Default effort used by the template when none is given.
     pub default_effort: Option<String>,
+    /// The level that switches thinking off when the template's own list of efforts
+    /// has one (Qwen4: `off`), for requests that should think least
+    /// ([`least_effort`]).
+    pub least_effort: Option<String>,
     /// Sampling defaults embedded in the file (`general.sampling.*`).
     pub sampling: crate::config::Sampling,
     /// The file has a multi-token prediction head for speculative decoding.
@@ -252,6 +285,7 @@ pub fn model_info(path: &Path) -> Result<ModelInfo> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let (effort_levels, default_effort) = effort_levels(template);
+    let least_effort = least_effort(template);
     let f = |k: &str| {
         meta.get(&format!("general.sampling.{k}"))
             .and_then(|v| v.as_f64())
@@ -272,6 +306,7 @@ pub fn model_info(path: &Path) -> Result<ModelInfo> {
         context_length: ctx,
         effort_levels,
         default_effort,
+        least_effort,
         sampling,
     })
 }
@@ -304,6 +339,24 @@ fn effort_rank(level: &str) -> u8 {
         "max" => 7,
         _ => 4,
     }
+}
+
+/// The levels in a template's allow-list (`reasoning_effort not in ('xhigh', ...)`).
+fn listed_efforts(template: &str) -> Vec<String> {
+    let list = regex::Regex::new(r"reasoning_effort\s+not\s+in\s*[(\[]([^)\]]*)[)\]]").unwrap();
+    let Some(c) = list.captures(template) else {
+        return Vec::new();
+    };
+    let quoted = regex::Regex::new(r#"["']([A-Za-z_]+)["']"#).unwrap();
+    quoted.captures_iter(&c[1]).map(|q| q[1].to_string()).collect()
+}
+
+/// The effort that switches thinking off, when the template's allow-list has one
+/// (Qwen4: `off`). Such a template refuses `enable_thinking: false` next to another
+/// effort, so a request that should think least sends only this level
+/// (`client::Endpoint::least_effort`).
+pub fn least_effort(template: &str) -> Option<String> {
+    listed_efforts(template).into_iter().find(|l| effort_rank(l) == 0)
 }
 
 /// Find the reasoning-effort levels a chat template accepts.
@@ -345,27 +398,26 @@ pub fn effort_levels(template: &str) -> (Vec<String>, Option<String>) {
     }
     // Qwen3.8 style: an allow-list (`reasoning_effort not in ('xhigh', 'medium', 'low')`)
     // with a default (`reasoning_effort|default('xhigh')`), plus `enable_thinking`
-    // to switch thinking off entirely.
-    let list = regex::Regex::new(r"reasoning_effort\s+not\s+in\s*[(\[]([^)\]]*)[)\]]").unwrap();
-    if let Some(c) = list.captures(template) {
-        let quoted = regex::Regex::new(r#"["']([A-Za-z_]+)["']"#).unwrap();
-        let mut levels: Vec<String> = quoted
-            .captures_iter(&c[1])
-            .map(|q| q[1].to_string())
-            .collect();
-        if !levels.is_empty() {
-            let def = regex::Regex::new(r#"reasoning_effort\s*\|\s*default\(\s*["']([A-Za-z_]+)["']"#)
-                .unwrap()
-                .captures(template)
-                .map(|d| d[1].to_string())
-                .filter(|d| levels.contains(d));
-            if template.contains("enable_thinking") && !levels.iter().any(|l| l == "off") {
-                levels.push("off".into());
-            }
-            levels.sort_by_key(|l| effort_rank(l));
-            levels.dedup();
-            return (levels, def);
+    // to switch thinking off entirely. Qwen4's list has `off` itself, and its
+    // default comes as `reasoning_effort if reasoning_effort is not none else 'high'`.
+    let mut levels = listed_efforts(template);
+    if !levels.is_empty() {
+        let def = regex::Regex::new(r#"reasoning_effort\s*\|\s*default\(\s*["']([A-Za-z_]+)["']"#)
+            .unwrap()
+            .captures(template)
+            .or_else(|| {
+                regex::Regex::new(r#"reasoning_effort\s+is\s+not\s+none\s+else\s+["']([A-Za-z_]+)["']"#)
+                    .unwrap()
+                    .captures(template)
+            })
+            .map(|d| d[1].to_string())
+            .filter(|d| levels.contains(d));
+        if template.contains("enable_thinking") && !levels.iter().any(|l| l == "off") {
+            levels.push("off".into());
         }
+        levels.sort_by_key(|l| effort_rank(l));
+        levels.dedup();
+        return (levels, def);
     }
     // gpt-oss style: reasoning_effort low / medium / high, default medium.
     (
@@ -498,6 +550,59 @@ mod tests {
         let (l, d) = effort_levels(t);
         assert_eq!(l, vec!["off", "low", "medium", "xhigh"]);
         assert_eq!(d.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
+    fn qwen4_efforts_with_off_in_the_list() {
+        // Excerpt of Qwen4's template: "off" is one of the efforts, the default
+        // ("high") is set in an if/else, and enable_thinking=false beside another
+        // effort is an error.
+        let t = r#"{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+{%- endif -%}"#;
+        let (l, d) = effort_levels(t);
+        assert_eq!(l, vec!["off", "low", "high", "xhigh"]);
+        assert_eq!(d.as_deref(), Some("high"));
+        assert_eq!(least_effort(t).as_deref(), Some("off"));
+        // Qwen3.8 only switches thinking off with enable_thinking: no such level.
+        assert_eq!(least_effort("reasoning_effort not in ('xhigh', 'medium', 'low') enable_thinking"), None);
+    }
+
+    #[test]
+    fn finds_split_files_that_hold_only_the_per_layer_table() {
+        // The second file of an Unsloth Qwen4 quant: one tensor, the n-gram table.
+        let file = |names: &[&str], announced: u64| {
+            let mut b = Vec::new();
+            b.extend(b"GGUF");
+            b.extend(3u32.to_le_bytes());
+            b.extend(announced.to_le_bytes());
+            b.extend(1u64.to_le_bytes());
+            kv_str(&mut b, "general.architecture", "qwen4exp");
+            for t in names {
+                b.extend((t.len() as u64).to_le_bytes());
+                b.extend(t.as_bytes());
+                b.extend(2u32.to_le_bytes());
+                b.extend(128u64.to_le_bytes());
+                b.extend(160_003_584u64.to_le_bytes());
+                b.extend(8u32.to_le_bytes());
+                b.extend(0u64.to_le_bytes());
+            }
+            b
+        };
+        assert!(holds_only_per_layer_table(&file(&[PER_LAYER_TABLE], 1)));
+        assert!(!holds_only_per_layer_table(&file(&[PER_LAYER_TABLE, "blk.0.attn_q.weight"], 2)));
+        assert!(!holds_only_per_layer_table(&file(&["token_embd.weight"], 1)));
+        // Cut off before the list ends: unknown, so not counted.
+        assert!(!holds_only_per_layer_table(&file(&[PER_LAYER_TABLE], 3)));
+        assert!(!holds_only_per_layer_table(b"GGUF"));
     }
 
     /// A GGUF header with `n_blocks` blocks and the given tensor names.

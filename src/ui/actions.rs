@@ -2094,6 +2094,7 @@ pub fn start_mmproj_download(app: AppState, repo: String) {
                         label: f.path.trim_end_matches(".gguf").to_string(),
                         total_size: f.size,
                         files: vec![f],
+                        ..Default::default()
                     },
                 ),
                 None => {

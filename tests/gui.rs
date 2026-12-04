@@ -5734,9 +5734,16 @@ fn rewritten_reply_image_is_shown_fresh() {
     h.wait_js("viewer closed", "!document.querySelector('.viewer')", 5);
 }
 
-/// Whether the test model has a multi-token prediction head (by its file name).
+/// Whether the test model has a multi-token prediction head: by its file name, or
+/// the head's tensor in its header (Qwen4's quants carry one without saying so).
 fn has_mtp(h: &Harness) -> bool {
-    let mtp = h.model.as_ref().unwrap().to_string_lossy().to_lowercase().contains("mtp");
+    use std::io::Read;
+    let path = h.model.as_ref().unwrap();
+    let mtp = path.to_string_lossy().to_lowercase().contains("mtp") || {
+        let mut head = Vec::new();
+        let _ = std::fs::File::open(path).map(|f| f.take(32 << 20).read_to_end(&mut head));
+        head.windows(13).any(|w| w == b"nextn.eh_proj")
+    };
     if !mtp {
         eprintln!("skipping: the test model has no MTP head");
     }
@@ -6094,6 +6101,259 @@ fn minicpm5_starts_with_its_model_cards_sampling() {
     h.click_text(".set-buttons .btn", "Recommended (thinking)");
     h.wait_js("thinking preset", "document.querySelector('#s-top_k').value === '0'", 5);
     assert_eq!(sampling(&h.model_cfg().unwrap()), [1.0, 0.95, 0.0, 0.0, 0.0, 1.0].map(Some));
+}
+
+/// The parts of Qwen4's chat template the app reads: its efforts ("off" among
+/// them), the default set in an if/else, and the refusal of enable_thinking=false
+/// beside another effort.
+const QWEN4_TEMPLATE: &str = r#"{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}"#;
+
+/// [`fake_gguf`] with a chat template.
+fn fake_gguf_with_template(path: &Path, arch: &str, layers: u32, template: &str, size: u64) {
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(4u64.to_le_bytes());
+    let key = |b: &mut Vec<u8>, k: &str, ty: u32| {
+        b.extend((k.len() as u64).to_le_bytes());
+        b.extend(k.as_bytes());
+        b.extend(ty.to_le_bytes());
+    };
+    key(&mut b, "general.architecture", 8);
+    b.extend((arch.len() as u64).to_le_bytes());
+    b.extend(arch.as_bytes());
+    key(&mut b, &format!("{arch}.block_count"), 4);
+    b.extend(layers.to_le_bytes());
+    key(&mut b, &format!("{arch}.embedding_length"), 4);
+    b.extend(2048u32.to_le_bytes());
+    key(&mut b, "tokenizer.chat_template", 8);
+    b.extend((template.len() as u64).to_le_bytes());
+    b.extend(template.as_bytes());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b).unwrap();
+    std::fs::File::options().write(true).open(path).unwrap().set_len(size).unwrap();
+}
+
+/// Qwen4-35B-A3B: its model card's sampling on first use, its template's efforts
+/// (Off, Low, High, Extra high; High when none is chosen), runs that leave the
+/// effort to the template, and session titles asked for with thinking switched off
+/// alone (the template refuses enable_thinking=false beside another effort, which
+/// the title request used to send).
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn qwen4_efforts_presets_and_titles() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let name = "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002";
+    let model = dir.path().join(format!("data/models/unsloth__Qwen4-35B-A3B-GGUF/{name}.gguf"));
+    fake_gguf_with_template(&model, "qwen4exp", 41, QWEN4_TEMPLATE, 20_000_000);
+    let (port, seen) = serve_chat(|req, _| {
+        let say = |text: &str| {
+            sse(&[
+                json!({"choices":[{"delta":{"content": text}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":3600,"completion_tokens":10}}),
+            ])
+        };
+        if req.get("tools").is_none() {
+            return say("Prime checker");
+        }
+        say("def is_prime(n): ...")
+    });
+    let data: &'static str = Box::leak(dir.path().join("data").display().to_string().into_boxed_str());
+    let url: &'static str = Box::leak(format!("http://127.0.0.1:{port}").into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_DATA_DIR", data),
+        ("LLAMA_CODE_SERVER_URL", url),
+        ("LLAMA_CODE_SERVER_BIN", "/bin/true"),
+    ]));
+    let Some(h) = Harness::start("qwen4", Opts { mode: "bypass", env, fresh_model_settings: true, ..Default::default() }) else {
+        return;
+    };
+    h.click_text(".side-item", "Models");
+    h.wait_js("model listed", &format!("!!document.querySelector(\"#local-models .row[data-name='{name}']\")"), 10);
+    h.js(&format!("document.querySelector(\"#local-models .row[data-name='{name}'] .btn.primary\").id = 'use-model'; return true;"));
+    h.click("#use-model");
+    h.wait_js("model active", &format!("!!document.querySelector(\"#local-models .row.active[data-name='{name}']\")"), 10);
+    let sampling = |m: &toml::Value| {
+        ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"]
+            .map(|k| m["sampling"].get(k).map(|v| v.as_float().unwrap_or_else(|| v.as_integer().unwrap() as f64)))
+    };
+    let ms = h.model_cfg().expect("settings stored on first use");
+    assert_eq!(sampling(&ms), [1.0, 0.95, 20.0, 0.0, 0.0, 1.0].map(Some), "{ms:?}");
+
+    // The template's efforts, High by default.
+    h.click_text(".side-item", "New");
+    h.wait_js("empty chat", "!!document.querySelector('.empty')", 5);
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    let levels: Vec<String> = serde_json::from_value(h.js(
+        "return [...document.querySelectorAll('.submenu .model-row-name')].map(e => e.textContent);",
+    ))
+    .unwrap();
+    assert_eq!(levels, ["Off", "Low", "High", "Extra high"]);
+    // Its name without the file's shard number and quantization.
+    assert!(
+        h.js_bool("document.querySelector('#model-btn').textContent === 'Qwen4-35B-A3BHigh'"),
+        "{:?}",
+        h.js("return document.querySelector('#model-btn').textContent;")
+    );
+    h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
+    h.wait_js("effort flyout", "getComputedStyle(document.querySelector('.submenu')).visibility === 'visible'", 5);
+    h.screenshot("effort-menu");
+    h.key("Escape");
+    h.wait_js("menu closed", "!document.querySelector('.model-menu-keys')", 5);
+
+    // A run leaves the effort to the template; the title switches thinking off with
+    // enable_thinking=false alone (the real template refuses it beside "low", which
+    // went with it before, and refuses reasoning_effort="off" beside the
+    // enable_thinking=true llama-server passes by default).
+    h.send_prompt("Write a Python function that checks whether a number is prime.");
+    h.wait_idle(60);
+    h.wait_js("reply", "document.querySelector('.transcript').textContent.includes('def is_prime')", 10);
+    h.wait_js("generated title", "document.querySelector('.tb-title-text')?.textContent.trim() === 'Prime checker'", 30);
+    h.screenshot("titled");
+    let reqs = seen.lock().unwrap().clone();
+    let run = reqs.iter().find(|r| r.get("tools").is_some()).expect("a run request");
+    assert!(run.get("chat_template_kwargs").is_none(), "the template's default: {run}");
+    assert_eq!((run["temperature"].as_f64(), run["top_k"].as_i64()), (Some(1.0), Some(20)));
+    let title = reqs.iter().find(|r| r.get("tools").is_none()).expect("a title request");
+    assert_eq!(title["chat_template_kwargs"], json!({"enable_thinking": false}), "{title}");
+
+    // Off from the menu: thinking switched off, as the template allows.
+    h.click("#model-btn");
+    h.wait_js("model menu", "!!document.querySelector('.model-menu-keys')", 5);
+    h.move_to(h.point(".sub-trigger", None, 0.5, 0.5));
+    h.wait_js("effort flyout", "getComputedStyle(document.querySelector('.submenu')).visibility === 'visible'", 5);
+    h.click_text(".submenu .model-row", "Off");
+    h.wait_js("menu closed", "!document.querySelector('.model-menu-keys')", 5);
+    assert_eq!(h.model_cfg().unwrap()["effort"].as_str(), Some("off"));
+    let before = seen.lock().unwrap().len();
+    h.send_prompt("And one for even numbers.");
+    h.wait_idle(60);
+    let reqs = seen.lock().unwrap().clone();
+    let run = reqs[before..].iter().find(|r| r.get("tools").is_some()).expect("a run request");
+    assert_eq!(run["chat_template_kwargs"], json!({"enable_thinking": false}), "{run}");
+}
+
+/// The Models page on Unsloth's Qwen4 repo: the MTP head on its own isn't offered
+/// as a model, the vision projector offered is the BF16 one, and the n-gram table
+/// in each quant's second file counts as read from disk (not loaded) for the fit.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool; run with --ignored"]
+fn qwen4_repo_on_the_models_page() {
+    use serde_json::json;
+    let repo = "unsloth/Qwen4-35B-A3B-GGUF";
+    let gb = 1_000_000_000u64;
+    let tree = json!([
+        {"type": "file", "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "size": 2 * gb, "lfs": {"size": 2 * gb}},
+        {"type": "file", "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "size": 12 * gb, "lfs": {"size": 12 * gb}},
+        {"type": "file", "path": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", "size": 3 * gb, "lfs": {"size": 3 * gb}},
+        {"type": "file", "path": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf", "size": 22 * gb, "lfs": {"size": 22 * gb}},
+        {"type": "file", "path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "size": 2 * gb, "lfs": {"size": 2 * gb}},
+        {"type": "file", "path": "mmproj-F16.gguf", "size": 899_000_000u64, "lfs": {"size": 899_000_000u64}},
+        {"type": "file", "path": "mmproj-BF16.gguf", "size": 902_822_144u64, "lfs": {"size": 902_822_144u64}},
+        {"type": "file", "path": "mmproj-F32.gguf", "size": 1_786_000_000u64, "lfs": {"size": 1_786_000_000u64}},
+        {"type": "file", "path": "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", "size": 22 * gb, "lfs": {"size": 22 * gb}}
+    ])
+    .to_string();
+    let info = json!({"id": repo, "downloads": 1000, "likes": 50, "lastModified": "2026-12-01T10:00:00.000Z",
+        "pipeline_tag": "image-text-to-text", "gguf": {"total": 56_376_690_560u64, "context_length": 1_048_576}, "tags": ["gguf"]});
+    // The header of a quant's second file: only the per-layer table. Its numbers
+    // are kept below 0x80 so the stand-in can serve it as text.
+    let mut table = Vec::new();
+    table.extend(b"GGUF");
+    table.extend(3u32.to_le_bytes());
+    table.extend(1u64.to_le_bytes());
+    table.extend(1u64.to_le_bytes());
+    let k = "split.count";
+    table.extend((k.len() as u64).to_le_bytes());
+    table.extend(k.as_bytes());
+    table.extend(2u32.to_le_bytes());
+    table.extend(2u16.to_le_bytes());
+    let t = "per_layer_token_embd.weight";
+    table.extend((t.len() as u64).to_le_bytes());
+    table.extend(t.as_bytes());
+    table.extend(2u32.to_le_bytes());
+    table.extend(64u64.to_le_bytes());
+    table.extend(100u64.to_le_bytes());
+    table.extend(8u32.to_le_bytes());
+    table.extend(0u64.to_le_bytes());
+    let table = String::from_utf8(table).unwrap();
+    let (hub, hub_seen) = serve_http(move |path, _| {
+        let js = |v: String| ("200 OK", vec![("Content-Type", "application/json".to_string())], v);
+        if path.starts_with("/api/models?") {
+            return js(json!([info]).to_string());
+        }
+        if path.starts_with("/api/models/unsloth/Qwen4-35B-A3B-GGUF/tree/main") {
+            return js(tree.clone());
+        }
+        if path.ends_with("-00002-of-00002.gguf") {
+            return ("200 OK", vec![("Content-Type", "application/octet-stream".into())], table.clone());
+        }
+        ("404 Not Found", vec![], String::new())
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data: &'static str = Box::leak(dir.path().join("data").display().to_string().into_boxed_str());
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_DATA_DIR", data),
+        ("LLAMA_CODE_HF_URL", &*Box::leak(format!("http://127.0.0.1:{hub}").into_boxed_str())),
+    ]));
+    let Some(h) = Harness::start("qwen4-repo", Opts { env, ..Default::default() }) else {
+        return;
+    };
+    h.click_text(".side-item", "Models");
+    h.wait_js("results", "document.querySelectorAll('#hf-results .row').length === 1", 10);
+    h.js("document.querySelector('#hf-results .row').click(); return true;");
+    h.wait_js("variants", "document.querySelectorAll('#hf-variants .hf-variant').length >= 1", 10);
+    let labels = h.js("return [...document.querySelectorAll('#hf-variants .hf-quant-name')].map(e => e.textContent);");
+    assert_eq!(labels, json!(["UD-Q4_K_XL", "UD-Q8_K_XL"]), "no MTP head, no engram file");
+    // The BF16 projector (861.0 MB), not the F16 one (857.3 MB).
+    assert!(
+        h.js_bool("document.querySelector('#hf-with-vision').textContent.includes('(861.0 MB)')"),
+        "{:?}",
+        h.js("return document.querySelector('#hf-with-vision')?.textContent;")
+    );
+    // Both tables' headers were read; a quant counts without its table.
+    let heads: Vec<String> = hub_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.lines().next().map(String::from))
+        .filter(|l| l.contains("-00002-of-00002.gguf "))
+        .collect();
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    let q8 = ".hf-variant[data-label=\"Qwen4-35B-A3B-UD-Q8_K_XL\"]";
+    let fit = h.js(&format!("return document.querySelector('{q8} .fit')?.textContent ?? '';"));
+    if fit == "" {
+        eprintln!("graphics memory unknown here: no fit shown");
+    } else {
+        // 3 GB loaded (of 25 GB) fits a GPU, so the Q8 is the best fit.
+        assert_eq!(fit, "Fits on the GPU");
+        assert!(h.js_bool(&format!("document.querySelector('{q8}').textContent.includes('Best fit')")));
+        assert!(h.js_bool(&format!(
+            "document.querySelector('{q8} .fit').title.includes('The 20.5 GB n-gram table stays on disk')"
+        )));
+    }
+    assert!(h.js_bool(&format!("document.querySelector('{q8} .hf-on-disk').title.startsWith('The n-gram table (20.5 GB)')")));
+    sleep(Duration::from_millis(400));
+    h.screenshot("repo");
 }
 
 #[test]

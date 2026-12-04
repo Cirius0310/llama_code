@@ -579,11 +579,15 @@ pub async fn main(cmd: Command) -> Result<()> {
                 println!("\nSaved to {}", path.display());
                 return Ok(());
             }
-            let variants = hf::list_variants(&repo).await?;
             let Some(q) = quant else {
-                for v in variants {
+                for v in hf::repo_files(&repo).await?.variants {
+                    let disk = if v.on_disk > 0 {
+                        format!(", {} n-gram table read from disk", download::human_size(v.on_disk))
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "{:<50} {:>10}  ({} file(s))",
+                        "{:<50} {:>10}  ({} file(s){disk})",
                         v.label,
                         download::human_size(v.total_size),
                         v.files.len()
@@ -591,6 +595,7 @@ pub async fn main(cmd: Command) -> Result<()> {
                 }
                 return Ok(());
             };
+            let variants = hf::list_variants(&repo).await?;
             let v = variants
                 .iter()
                 .find(|v| v.label.to_lowercase().ends_with(&q.to_lowercase()))
