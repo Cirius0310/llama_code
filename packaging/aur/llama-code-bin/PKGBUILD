@@ -3,7 +3,7 @@
 # each release by .github/workflows/release.yml, which attaches this PKGBUILD and its
 # .SRCINFO to the GitHub release; see packaging/README.md.
 pkgname=llama-code-bin
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Local coding agent desktop app powered by llama.cpp (release build)"
 arch=('x86_64')

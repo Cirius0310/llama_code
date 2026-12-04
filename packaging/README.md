@@ -34,7 +34,7 @@ Publishing them takes an AUR account with an SSH key (aur.archlinux.org → My A
 git clone ssh://aur@aur.archlinux.org/llama-code-bin.git
 cd llama-code-bin
 tar xzf ~/Downloads/aur-llama-code-bin.tar.gz --strip-components=1   # from the release
-git add PKGBUILD .SRCINFO && git commit -m "0.1.0" && git push
+git add PKGBUILD .SRCINFO && git commit -m "0.1.1" && git push
 ```
 
 `llama-code-git` the same way, once, with `aur/llama-code-git/PKGBUILD` and the `.SRCINFO` from
