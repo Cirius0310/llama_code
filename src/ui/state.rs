@@ -798,8 +798,10 @@ mod tests {
         // A new session, or another model (a new server: nothing cached), reads it again.
         assert!(core.system_prompt("s2", dir.path(), "m", false).contains("second notes"));
         assert!(core.system_prompt("s1", dir.path(), "other", false).contains("second notes"));
-        // Turning image generation on adds its section (2 megapixels unless asked otherwise).
+        // Turning image generation on adds its section (2 megapixels unless asked otherwise;
+        // MOSS-Image wants long, detailed prompts and draws text well).
         let on = core.system_prompt("s1", dir.path(), "other", true);
         assert!(on.contains("# Making images") && on.contains("about 2 megapixels") && on.contains("aspect_ratio"), "{on}");
+        assert!(on.contains("long, detailed prompts") && on.contains("good at drawing text"), "{on}");
     }
 }

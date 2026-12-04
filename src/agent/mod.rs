@@ -449,9 +449,14 @@ Put temporary files in the scratchpad directory, not in the project and not in /
 }
 
 /// How to make images, while GenerateImage is offered. MOSS-Image works best at 1 to
-/// 2 megapixels; the user wants 2 unless they say otherwise.
+/// 2 megapixels (the user wants 2 unless they say otherwise) and with long, detailed
+/// prompts, and it draws text well.
 const IMAGES_SECTION: &str = "\n# Making images\n\
 GenerateImage draws a picture from a description with a local image model and saves it as a PNG. \
+The model, MOSS-Image, works best with long, detailed prompts: write a full paragraph rather than a short phrase or a \
+few keywords, describing the subject, composition and camera angle, style or medium, lighting, colors and mood, and \
+fill in the details the user left open. It is also good at drawing text, so it can make posters, signs, book covers, \
+labels and title cards with legible words: put the exact text in double quotes in the prompt. \
 Unless the user asks for a particular size, make images of about 2 megapixels: leave width and height out and give \
 aspect_ratio for the shape the picture calls for (1:1, 4:3 or 3:4, 3:2 or 2:3, 16:9 or 9:16; a banner is wide, a poster \
 or phone wallpaper tall), and the image is made at about 2 megapixels in that shape. Pass width and height only when \
