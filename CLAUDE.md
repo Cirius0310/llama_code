@@ -351,8 +351,10 @@ cargo test --test gui -- --ignored <name>                                      #
 cargo build --release && ./target/release/llama_code install                   # update the user's installed app
 ```
 
-Before committing: clippy clean, unit tests and the full GUI suite pass, and `pgrep -c llama-server`
-prints 0 afterwards (no stray servers). After a finished feature: commit and push to `main`, then
+Before committing: clippy clean and unit tests pass. Run the full GUI suite only when necessary:
+changes to the UI, the agent loop, servers or other behavior the GUI tests cover (wording-only
+changes, e.g. prompt text, don't need it; run the affected GUI tests instead when there are any).
+After any GUI tests, `pgrep -c llama-server` prints 0 (no stray servers). After a finished feature: commit and push to `main`, then
 reinstall the release build so the KDE menu launcher runs the new version.
 
 ## Testing rules

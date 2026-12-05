@@ -803,5 +803,7 @@ mod tests {
         let on = core.system_prompt("s1", dir.path(), "other", true);
         assert!(on.contains("# Making images") && on.contains("about 2 megapixels") && on.contains("aspect_ratio"), "{on}");
         assert!(on.contains("long, detailed prompts") && on.contains("good at drawing text"), "{on}");
+        // Qwen left character names out of prompts for fear of copyright.
+        assert!(on.contains("Keep the names the user gives") && on.contains("fan art"), "{on}");
     }
 }

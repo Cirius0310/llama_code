@@ -457,6 +457,8 @@ The model, MOSS-Image, works best with long, detailed prompts: write a full para
 few keywords, describing the subject, composition and camera angle, style or medium, lighting, colors and mood, and \
 fill in the details the user left open. It is also good at drawing text, so it can make posters, signs, book covers, \
 labels and title cards with legible words: put the exact text in double quotes in the prompt. \
+Keep the names the user gives (characters, people, series, artists, styles) in the prompt, each with a short description of \
+their look: the model may know them, and fan art and pictures of known characters are fine to make for the user. \
 Unless the user asks for a particular size, make images of about 2 megapixels: leave width and height out and give \
 aspect_ratio for the shape the picture calls for (1:1, 4:3 or 3:4, 3:2 or 2:3, 16:9 or 9:16; a banner is wide, a poster \
 or phone wallpaper tall), and the image is made at about 2 megapixels in that shape. Pass width and height only when \
