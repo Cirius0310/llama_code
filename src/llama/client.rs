@@ -743,6 +743,36 @@ pub async fn count_tokens(to: &Endpoint, text: &str) -> Result<usize> {
         .ok_or_else(|| anyhow!("no tokens in llama-server's /tokenize reply"))
 }
 
+/// Requests to a model on this computer (llama-server, Strata) being answered now.
+static LOCAL_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a model on this computer is answering one of our requests: it is
+/// using the GPU, so the window draws less meanwhile (`ui::frameclock`).
+pub fn local_model_busy() -> bool {
+    LOCAL_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Counts a local request in [`LOCAL_IN_FLIGHT`] while it lives.
+struct InFlight(bool);
+
+impl InFlight {
+    fn start(api: Api) -> Self {
+        let local = api != Api::OpenRouter;
+        if local {
+            LOCAL_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        InFlight(local)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.0 {
+            LOCAL_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// Stream one completion. `on_event` receives deltas; returns the full assistant message.
 pub async fn stream_chat(
     to: &Endpoint,
@@ -751,6 +781,7 @@ pub async fn stream_chat(
     on_event: impl FnMut(StreamEvent),
 ) -> Result<(ChatMessage, Option<Usage>, Option<String>)> {
     let body = request_body(to, &req);
+    let _busy = InFlight::start(to.api);
 
     let client = reqwest::Client::new();
     let resp = tokio::select! {
@@ -1272,5 +1303,18 @@ mod tests {
             panic!("{err}");
         };
         assert_eq!(m.content.as_deref(), Some("Half an"));
+    }
+
+    #[test]
+    fn local_requests_count_as_a_busy_model() {
+        // Other tests may stream meanwhile, so check only what holding one guarantees.
+        let llama = InFlight::start(Api::Llama);
+        assert!(local_model_busy());
+        let strata = InFlight::start(Api::Strata);
+        drop(llama);
+        assert!(local_model_busy());
+        drop(strata);
+        let remote = InFlight::start(Api::OpenRouter);
+        assert!(!remote.0, "OpenRouter answers elsewhere: not counted");
     }
 }

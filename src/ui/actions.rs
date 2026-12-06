@@ -240,8 +240,20 @@ pub fn wake(app: AppState, core: Arc<Core>) {
     start_run(live, core);
 }
 
-/// How often streamed text is pushed to the view.
-const STREAM_FLUSH: std::time::Duration = std::time::Duration::from_millis(40);
+/// How often streamed text is pushed to the view (`LLAMA_CODE_STREAM_FLUSH_MS`
+/// overrides it, for measuring). About the window's frame interval while a local
+/// model is busy (`frameclock::BUSY_FPS`): every update the window draws costs
+/// the model GPU time, and updates between frames would only cost the app work.
+fn stream_flush() -> std::time::Duration {
+    static FLUSH: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *FLUSH.get_or_init(|| {
+        let ms = std::env::var("LLAMA_CODE_STREAM_FLUSH_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(160);
+        std::time::Duration::from_millis(ms)
+    })
+}
 
 /// Streamed text received since the last flush to `AppState::stream`.
 #[derive(Default)]
@@ -258,13 +270,13 @@ impl DeltaBuf {
 
     /// Whether enough time passed since the last flush to show new text now.
     fn due(&self) -> bool {
-        self.last_flush.is_none_or(|t| t.elapsed() >= STREAM_FLUSH)
+        self.last_flush.is_none_or(|t| t.elapsed() >= stream_flush())
     }
 
     fn deadline(&self) -> tokio::time::Instant {
         let at = self
             .last_flush
-            .map_or_else(std::time::Instant::now, |t| t + STREAM_FLUSH);
+            .map_or_else(std::time::Instant::now, |t| t + stream_flush());
         tokio::time::Instant::from_std(at)
     }
 
@@ -441,7 +453,7 @@ fn start_run(live: Live, core: Arc<Core>) {
         let mut buf = DeltaBuf::default();
         let mut finished = false;
         loop {
-            // Streamed text is shown in batches (STREAM_FLUSH apart), so a fast
+            // Streamed text is shown in batches (`stream_flush` apart), so a fast
             // model doesn't re-render the view once per token.
             let ev = if buf.is_empty() {
                 rx.recv().await

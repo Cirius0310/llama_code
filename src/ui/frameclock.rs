@@ -19,6 +19,14 @@
 //!   display's rate, which matters because WebKit renders CSS animations as fast
 //!   as GTK takes its frames (400+ fps of 4K frames once nothing held it back).
 //!
+//! While a model on this computer answers a request, the window paints at most
+//! `BUSY_FPS` times a second unless the user is using it (input in the last
+//! second): the model shares the GPU, and each frame of a 4K window costs it
+//! time, because WebKit marks the whole view as changed on every frame and GTK
+//! and KWin then recomposite all of it. A reply streaming at 25 updates a second
+//! with the spinners at 120 fps took Qwen4 from 33.7 to 29.6 tokens/s (measured
+//! 2026-12-06 on a 4K desktop). `LLAMA_CODE_BUSY_FPS` sets the rate (0: no cap).
+//!
 //! WebKit's own frame timing (requestAnimationFrame) comes from `vblank.rs`,
 //! which ticks just after each vblank. (Not after frame callbacks: KWin often
 //! composites right after a commit, so a callback marks our own commit, not
@@ -42,6 +50,39 @@ const PAINT_INTERVAL_US: i64 = 1000;
 const REFRESH_INTERVAL_SLOT: usize = 7;
 
 static NATIVE_WAYLAND: AtomicBool = AtomicBool::new(false);
+
+/// Frames a second while a local model is busy and the user isn't using the
+/// window (see the module docs).
+const BUSY_FPS: u64 = 6;
+
+/// The cap stays off this long after the user's last input.
+const INPUT_GRACE_NS: u64 = 1_000_000_000;
+
+/// When the user last used the window (`vblank::monotonic_ns`), 0 for never.
+static LAST_INPUT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The shortest time between frames while a local model is busy, in ns (0: no cap).
+fn busy_frame_ns() -> u64 {
+    static NS: OnceLock<u64> = OnceLock::new();
+    *NS.get_or_init(|| {
+        let fps = std::env::var("LLAMA_CODE_BUSY_FPS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(BUSY_FPS);
+        1_000_000_000u64.checked_div(fps).unwrap_or(0)
+    })
+}
+
+/// How long to wait before the next paint, if painting is capped now: `last` is
+/// when the window last committed a frame, `input` when the user last used it.
+fn cap_wait_ns(now: u64, last: u64, input: u64, frame_ns: u64, busy: bool) -> Option<u64> {
+    if frame_ns == 0 || !busy || (input != 0 && now.saturating_sub(input) < INPUT_GRACE_NS) {
+        return None;
+    }
+    let next = last.saturating_add(frame_ns);
+    // Not for the last couple of milliseconds: a timer that short isn't worth it.
+    (next > now + 2_000_000).then(|| next - now)
+}
 
 /// Decide how the window is drawn and set up WebKit for it. Call before the
 /// webview starts, while the program has a single thread (it sets environment
@@ -118,6 +159,7 @@ pub fn install(window: &gtk::ApplicationWindow) {
             eprintln!("frame clock: Wayland frame callbacks unavailable; painting unpaced");
         }
         PACER.with(|p| *p.borrow_mut() = pacer);
+        watch_input();
         // The toplevel draws whenever the window paints (and, with GL, commits).
         w.connect_draw(|_, _| {
             PACER.with(|p| {
@@ -141,7 +183,8 @@ pub fn install(window: &gtk::ApplicationWindow) {
             let hold = PACER.with(|p| p.borrow_mut().as_mut().and_then(Pacer::after_paint));
             if let Some(generation) = hold {
                 // If the compositor never answers (e.g. the window is hidden), paint anyway.
-                glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                let wait = std::time::Duration::from_millis(250).max(std::time::Duration::from_nanos(busy_frame_ns() + 50_000_000));
+                glib::timeout_add_local_once(wait, move || {
                     PACER.with(|p| {
                         if let Some(p) = p.borrow_mut().as_mut() {
                             p.release(Some(generation));
@@ -228,7 +271,7 @@ unsafe extern "C" fn frame_done(_data: *mut c_void, callback: *mut c_void, _time
             super::presentation::trace(b'D', super::vblank::monotonic_ns());
             // SAFETY: our callback, done firing; nothing else refers to it.
             unsafe { (p.wl.destroy)(callback) };
-            p.release(None);
+            p.frame_done();
         }
     });
 }
@@ -251,6 +294,10 @@ struct Pacer {
     /// Updates are held; the number tells holds apart (for the timeout).
     held: Option<u64>,
     generation: u64,
+    /// When the window last committed a frame (`vblank::monotonic_ns`).
+    last_commit: u64,
+    /// The hold continues past its frame callback for the busy-model cap.
+    capped: bool,
 }
 
 impl Pacer {
@@ -274,6 +321,8 @@ impl Pacer {
             painted: false,
             held: None,
             generation: 0,
+            last_commit: 0,
+            capped: false,
         })
     }
 
@@ -312,6 +361,7 @@ impl Pacer {
             return None;
         }
         let now = super::vblank::monotonic_ns();
+        self.last_commit = now;
         super::presentation::note_commit(now);
         super::presentation::trace(b'C', now);
         if self.pending.is_none() || self.held.is_some() {
@@ -323,11 +373,39 @@ impl Pacer {
         Some(self.generation)
     }
 
+    /// The compositor answered the last commit: paint again, now or, while a
+    /// local model is busy, once the frame interval since that commit is over.
+    fn frame_done(&mut self) {
+        let wait = cap_wait_ns(
+            super::vblank::monotonic_ns(),
+            self.last_commit,
+            LAST_INPUT_NS.load(Ordering::Relaxed),
+            busy_frame_ns(),
+            crate::llama::client::local_model_busy(),
+        );
+        match (wait, self.held) {
+            (Some(ns), Some(generation)) => {
+                self.capped = true;
+                glib::timeout_add_local_once(std::time::Duration::from_nanos(ns), move || {
+                    PACER.with(|p| {
+                        if let Some(p) = p.borrow_mut().as_mut()
+                            && p.held == Some(generation)
+                        {
+                            p.release(None);
+                        }
+                    });
+                });
+            }
+            _ => self.release(None),
+        }
+    }
+
     /// Let the window paint again (`only`: just if that hold is still on).
     fn release(&mut self, only: Option<u64>) {
         if only.is_some() && self.held != only {
             return;
         }
+        self.capped = false;
         if self.held.take().is_some() {
             if only.is_some() {
                 super::presentation::trace(b'T', super::vblank::monotonic_ns());
@@ -343,6 +421,45 @@ impl Pacer {
             self.window.thaw_updates();
         }
     }
+}
+
+/// Note the user's input (pointer, keys, scrolling, touch) before GTK handles
+/// it: the busy-model cap is off for a second after it, and a capped hold ends
+/// at once so the window answers without delay.
+fn watch_input() {
+    unsafe extern "C" fn on_event(ev: *mut gdk::ffi::GdkEvent, _data: glib::ffi::gpointer) {
+        use gdk::ffi::*;
+        // SAFETY: GDK passes a valid event; `type_` is the union's common field.
+        let kind = unsafe { (*ev).type_ };
+        if matches!(
+            kind,
+            GDK_MOTION_NOTIFY
+                | GDK_BUTTON_PRESS
+                | GDK_BUTTON_RELEASE
+                | GDK_SCROLL
+                | GDK_KEY_PRESS
+                | GDK_KEY_RELEASE
+                | GDK_TOUCH_BEGIN
+                | GDK_TOUCH_UPDATE
+                | GDK_TOUCHPAD_SWIPE
+                | GDK_TOUCHPAD_PINCH
+        ) {
+            LAST_INPUT_NS.store(super::vblank::monotonic_ns(), Ordering::Relaxed);
+            PACER.with(|p| {
+                if let Ok(mut p) = p.try_borrow_mut()
+                    && let Some(p) = p.as_mut()
+                    && p.capped
+                {
+                    p.release(None);
+                }
+            });
+        }
+        // SAFETY: what GTK's own handler does with every event.
+        unsafe { gtk::ffi::gtk_main_do_event(ev) };
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: replaces GTK's handler (gtk_main_do_event), which ours calls.
+    ONCE.call_once(|| unsafe { gdk::ffi::gdk_event_handler_set(Some(on_event), std::ptr::null_mut(), None) });
 }
 
 /// Write `refresh_interval` into `timings`, if the field is where we expect it.
@@ -394,6 +511,25 @@ mod tests {
         assert!(!native(None, None, false));
         assert!(!native(Some("wayland-0"), Some("x11"), false));
         assert!(!native(Some("wayland-0"), None, true));
+    }
+
+    #[test]
+    fn busy_model_caps_painting_unless_the_user_is_active() {
+        use super::cap_wait_ns as wait;
+        const MS: u64 = 1_000_000;
+        let frame = 125 * MS;
+        let now = 10_000 * MS;
+        // Idle model, or no cap: paint at once.
+        assert_eq!(wait(now, now - 10 * MS, 0, frame, false), None);
+        assert_eq!(wait(now, now - 10 * MS, 0, 0, true), None);
+        // Busy: wait out the frame interval since the last commit.
+        assert_eq!(wait(now, now - 10 * MS, 0, frame, true), Some(115 * MS));
+        // Interval over (or nearly): paint now.
+        assert_eq!(wait(now, now - 124 * MS, 0, frame, true), None);
+        assert_eq!(wait(now, now - 300 * MS, 0, frame, true), None);
+        // Input in the last second lifts the cap; older input doesn't.
+        assert_eq!(wait(now, now - 10 * MS, now - 500 * MS, frame, true), None);
+        assert_eq!(wait(now, now - 10 * MS, now - 1500 * MS, frame, true), Some(115 * MS));
     }
 
     #[test]

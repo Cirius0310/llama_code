@@ -496,6 +496,19 @@ reinstall the release build so the KDE menu launcher runs the new version.
   `WAYLAND_DEBUG` on: the logging itself makes frames miss vblanks.
 - `webkit://gpu` (open it in a WebKitGTK window, e.g. via python3-gi) shows the buffer
   mode (`Supported buffers: Hardware`) and the vblank source.
+- Every frame of the 4K window costs a local model GPU time: WebKit queues the whole view
+  on each frame (`gtk_widget_queue_draw`, never a region), and GTK 3 swaps without damage
+  on NVIDIA anyway (it looks only for `EGL_EXT_swap_buffers_with_damage`; NVIDIA lists the
+  KHR name), so GTK and KWin recomposite the whole window. Before 2026-12-06 a streaming
+  reply (25 text updates/s, spinners at 120 fps) took Qwen4 from 33.7 to 29.6 tok/s; nice 19
+  changed nothing, a minimized or small window did. So while a local model answers
+  (`client::local_model_busy`: llama-server or Strata requests in flight), `frameclock`
+  paints at most 6 fps (`BUSY_FPS`, `LLAMA_CODE_BUSY_FPS`, 0 = off) unless the user gave
+  input in the last second (`watch_input`, GDK's event handler), and streamed text is pushed
+  every 160 ms (`actions::stream_flush`, `LLAMA_CODE_STREAM_FLUSH_MS`): 33.7 tok/s while
+  streaming. Measure it by timing llama-server directly (fixed prompt, temperature 0) while
+  the app, visible on the real desktop, streams from a stand-in server
+  (`LLAMA_CODE_SERVER_URL`); a window behind another one draws nothing and proves nothing.
 
 ## Design
 
