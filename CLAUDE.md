@@ -131,7 +131,9 @@ with an NVIDIA GPU.
   stands in: `none`, `vulkan`, `amd:<gfx>[:rocm]`, `nvidia:<cuda>:<cc>`), `server.rs` (spawn llama-server; `tuning_args`:
   `-c` or automatic context via `--fit` (ctx 0), `-np 1` (one slot: hybrid models keep a recurrent
   state per slot), KV cache type, `--spec-type draft-mtp` plus `--spec-draft-n-ubatch 64` for GGUFs
-  with an MTP head, detected in `models/gguf.rs`; `--slot-save-path <data>/slots`;
+  with an MTP head, detected in `models/gguf.rs`; `--slot-save-path <data>/slots`; leading
+  `NAME=value` words of the extra arguments are llama-server's environment (`split_command`), e.g.
+  `GGML_OP_OFFLOAD_MIN_BATCH` (no flag for it);
   `ServerHandle::suspend` saves slot 0 and stops the server to free the GPU, and the next
   `ensure`/`resume` for the same spec starts it on the same port (the run keeps its URL) and
   restores the slot), `client.rs`
@@ -242,6 +244,21 @@ with an NVIDIA GPU.
   counts it as `Variant::on_disk`, left out of the fit; `mtp-*.gguf` (an MTP head alone; the
   quants carry it) is no model; its projector is taken in BF16 (`download::prefers_bf16_projector`);
   shard numbers are dropped from displayed names (`composer::split_quant`).
+  Qwen4 UD-Q8_K_XL speed on the user's PC (measured 2026-12-06; 16 GB card, PCIe 3.0 host, Ryzen
+  5700X3D, DDR4): `--fit` keeps ~6 of 40 layers' experts on the GPU, generation is ~30 tok/s
+  (14 ms CPU experts + 19 ms GPU and handoffs per token; threads, `--poll`, pinning and
+  `--load-mode none` change nothing, Q8_0 has no x86 repack). Prompt chunks of ≥ 32 tokens
+  (llama.cpp's default) copy the RAM experts to the GPU (~11 GB/s): a fixed ~1–2.5 s per chunk, so
+  the CPU is faster below ~384 tokens (48 tokens: 47 → 111 tok/s), hence
+  `GGML_OP_OFFLOAD_MIN_BATCH=384` in its extra arguments (86% of its agent steps read < 384 new
+  tokens). f16 KV beats q8_0 past ~40k tokens (100k: 26.4 → 28.3 tok/s; −2.5% when short). MTP: 3
+  drafts (llama.cpp's default) is slower than none, 2 is +10% on real agent runs (`llama_code run`,
+  thinking included: 29.5 → 32.5 tok/s, 64% of drafts accepted); a step costs ~71 ms vs 33 ms a
+  token, so it pays only above ~2.1 tokens a step. The MTP head's BF16 experts sit in RAM, so the
+  app's `--spec-draft-n-ubatch 64` makes the head re-read prompts in 64-token chunks (8k prompt
+  ~850 tok/s); 4096 slows generation. Its settings now: `GGML_OP_OFFLOAD_MIN_BATCH=384 -b 4096 -ub
+  4096 --spec-draft-n-max 2 --spec-draft-n-ubatch 2048`, MTP on, f16 KV (long prompts ~1110 tok/s;
+  `-ub 8192` costs −7% generation).
 - `src/ui/`: `mod.rs` (launch, root `App`), `state.rs` (signals), `actions.rs` (sending, runs,
   wake-ups, rewind/edit; one run at a time in the whole app (`AppState::live`, the server has one
   slot), but any session can be opened meanwhile: the running session's state is parked

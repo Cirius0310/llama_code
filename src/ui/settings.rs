@@ -792,7 +792,7 @@ fn LocalModelSection(q: String) -> Element {
             input { class: "input set-input", id: "gpu-layers", r#type: "number", initial_value: "{fmt(ms.n_gpu_layers)}", placeholder: "{cfg.n_gpu_layers}",
                 onchange: move |e| { let v = opt(&e.value()); upd2(Box::new(move |m| m.n_gpu_layers = v)); } }
         }
-        Row { title: "Extra llama-server arguments", desc: "Appended to the command line, e.g. -ub 128 or --n-cpu-moe 20.", q: q.clone(),
+        Row { title: "Extra llama-server arguments", desc: "Appended to the command line, e.g. -ub 128 or --n-cpu-moe 20. Leading NAME=value words set environment variables, e.g. GGML_OP_OFFLOAD_MIN_BATCH=384.", q: q.clone(),
             input { class: "input set-input wide mono", id: "extra-args", initial_value: "{ms.extra_args.clone().unwrap_or_else(|| cfg.extra_args.clone())}",
                 onchange: move |e| { let v = e.value(); upd3(Box::new(move |m| m.extra_args = Some(v))); } }
         }

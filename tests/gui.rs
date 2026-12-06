@@ -5790,6 +5790,10 @@ fn mtp_model_settings_and_server_flags() {
     assert_eq!(h.model_cfg().unwrap()["kv_cache"].as_str(), Some("q8_0"));
     h.set_field("ctx-size", "0");
     assert_eq!(h.model_cfg().unwrap()["ctx_size"].as_integer(), Some(0));
+    // Leading NAME=value words of the extra arguments are llama-server's environment.
+    let extra = "GGML_OP_OFFLOAD_MIN_BATCH=384 --spec-draft-n-max 2";
+    h.set_field("extra-args", extra);
+    assert_eq!(h.model_cfg().unwrap()["extra_args"].as_str(), Some(extra));
     h.screenshot("model-settings");
     h.key("Escape");
     h.wait_js("dialog closed", "!document.querySelector('.settings-modal')", 5);
@@ -5838,6 +5842,12 @@ fn mtp_model_settings_and_server_flags() {
         assert!(cmd.contains(flag), "{flag} missing from: {cmd}");
     }
     assert!(!cmd.contains(" -c "), "automatic context passes no -c: {cmd}");
+    assert!(cmd.contains("--spec-draft-n-max 2") && !cmd.contains("GGML_"), "extra arguments: {cmd}");
+    let environ = std::fs::read(format!("/proc/{}/environ", servers[0])).unwrap();
+    assert!(
+        environ.split(|b| *b == 0).any(|v| v == b"GGML_OP_OFFLOAD_MIN_BATCH=384"),
+        "the variable from the extra arguments is in llama-server's environment"
+    );
     // The real llama-server accepts these arguments: it parses them all before
     // `--version`, which then exits without loading anything.
     let args: Vec<String> = std::fs::read(format!("/proc/{}/cmdline", servers[0]))

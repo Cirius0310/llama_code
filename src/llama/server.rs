@@ -178,9 +178,30 @@ pub async fn for_each_line(mut r: impl AsyncBufRead + Unpin, mut f: impl FnMut(S
     }
 }
 
-/// Split user-supplied extra arguments like a shell would (quotes group words).
-pub fn split_args(extra: &str) -> Result<Vec<String>> {
-    shlex::split(extra).with_context(|| format!("invalid quoting in extra arguments: {extra}"))
+/// Environment variables for llama-server, `(name, value)`.
+pub type EnvVars = Vec<(String, String)>;
+
+/// Split user-supplied extra arguments like a shell would (quotes group words),
+/// into environment variables and arguments.
+/// Leading `NAME=value` words set llama-server's environment, as on a shell's
+/// command line: `GGML_OP_OFFLOAD_MIN_BATCH=384 -ub 2048` (that variable is the
+/// batch size from which llama.cpp copies weights kept in RAM to the GPU for a
+/// batch; below it the CPU computes with them in place).
+pub fn split_command(extra: &str) -> Result<(EnvVars, Vec<String>)> {
+    let words = shlex::split(extra).with_context(|| format!("invalid quoting in extra arguments: {extra}"))?;
+    let n = words.iter().take_while(|w| env_assignment(w).is_some()).count();
+    let env = words[..n].iter().filter_map(|w| env_assignment(w)).collect();
+    Ok((env, words[n..].to_vec()))
+}
+
+/// `NAME=value` with a shell variable name: letters, digits and `_`, not starting
+/// with a digit.
+fn env_assignment(word: &str) -> Option<(String, String)> {
+    let (name, value) = word.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    ((first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then(|| (name.to_string(), value.to_string()))
 }
 
 /// The llama-server command line for `spec`, listening on `port` (also used by
@@ -219,7 +240,8 @@ pub fn command(spec: &ServerSpec, port: u16) -> Result<std::process::Command> {
             cmd.args(["--image-max-tokens", &n.to_string()]);
         }
     }
-    let extra = split_args(&spec.extra_args)?;
+    let (env, extra) = split_command(&spec.extra_args)?;
+    cmd.envs(env);
     cmd.args(tuning_args(spec, &extra));
     // Reuse cached chunks after an edit in the middle of the prompt (e.g. old tool
     // outputs cleared) instead of reprocessing everything after it. llama-server
@@ -743,6 +765,10 @@ pub fn model_alias(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn split_args(extra: &str) -> Result<Vec<String>> {
+        split_command(extra).map(|(_, args)| args)
+    }
+
     use super::*;
 
     /// A llama-server stand-in that logs forever and never becomes healthy.
@@ -940,6 +966,32 @@ http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
         );
         assert_eq!(split_args("  ").unwrap(), Vec::<String>::new());
         assert!(split_args("--foo 'unterminated").is_err());
+    }
+
+    #[test]
+    fn extra_args_start_with_environment_variables() {
+        let (env, args) = split_command("GGML_OP_OFFLOAD_MIN_BATCH=384 _X1='a b' -ub 2048 --foo=bar NOT=env").unwrap();
+        assert_eq!(
+            env,
+            vec![("GGML_OP_OFFLOAD_MIN_BATCH".into(), "384".into()), ("_X1".into(), "a b".into())]
+        );
+        assert_eq!(args, vec!["-ub", "2048", "--foo=bar", "NOT=env"], "only leading words are variables");
+        assert_eq!(split_args("A=1 -ub 64").unwrap(), vec!["-ub", "64"]);
+        // Not variable names: a flag, a leading digit, an empty name.
+        for word in ["--fit=on", "1X=2", "=3"] {
+            assert_eq!(split_command(word).unwrap().0, vec![], "{word}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = stuck_server(dir.path());
+        // (A slot folder given, so the app's own isn't touched.)
+        spec.extra_args = format!("GGML_OP_OFFLOAD_MIN_BATCH=384 --slot-save-path {} -ub 2048", dir.path().display());
+        let cmd = command(&spec, 8080).unwrap();
+        let envs: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
+        assert!(envs.contains(&("GGML_OP_OFFLOAD_MIN_BATCH".into(), Some("384".into()))));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(!args.iter().any(|a| a.contains("GGML")), "{args:?}");
+        assert!(args.ends_with(&["-ub".into(), "2048".into()]), "{args:?}");
     }
 
     #[tokio::test]
