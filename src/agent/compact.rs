@@ -11,10 +11,14 @@
 //!    the window. Of their thinking only the newest steps' is kept, as much as fits
 //!    in half the share kept verbatim ([`thinking_kept_from`]).
 //!
-//! Other thinking from before a compaction or a clearing point is never sent again
-//! (Qwen3.8's and Qwen4's templates resend all of it, and it is half of a long run).
-//! It isn't lost: the summarizer's transcript has the thinking too (newest first,
-//! each thought's end, where it reached its conclusion), and History shows it.
+//! Other thinking from before a compaction or a clearing point is not sent again
+//! (Qwen3.8's and Qwen4's templates resend all of it, and it is half of a long run),
+//! except the task's plan: the thoughts that stand out in the task in progress
+//! (Qwen4 often starts the work with one many times longer than the rest), within a
+//! tenth of the window ([`plan_thoughts`]; at a compaction they go along after the
+//! summary, `Compaction::plan`). The rest isn't lost either: the summarizer's
+//! transcript has the thinking too (newest first, each thought's end, where it
+//! reached its conclusion), and History shows it.
 //! 3. If the request is still above [`compact_at`] after that (the latest step
 //!    alone is that big, or summarizing failed), old tool outputs are shortened
 //!    per tool as a last resort (a Bash run keeps its command, error lines and
@@ -97,9 +101,13 @@ pub struct Compaction {
     pub focus: Option<String>,
     /// The thinking of messages before this index is not sent: of the messages kept
     /// verbatim only the newest steps keep theirs ([`thinking_kept_from`]; `0` in
-    /// sessions from before this).
+    /// sessions from before this), besides the task's plan thoughts ([`plan_thoughts`]).
     #[serde(default)]
     pub thinking_before: usize,
+    /// The task's plan thoughts from before `at` (the summarized part), word for
+    /// word or their end, sent after the summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     /// What writing the summary cost on OpenRouter (US dollars; 0 locally).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cost: f64,
@@ -125,6 +133,9 @@ pub struct View<'a> {
     /// and their thinking is not sent.
     pub clear_before: usize,
     pub trim: bool,
+    /// Characters of the task's plan thoughts that are still sent from before the
+    /// point where thinking stops ([`plan_thoughts`], [`plan_budget`]; 0: none).
+    pub plan_chars: usize,
 }
 
 impl View<'_> {
@@ -246,6 +257,12 @@ differ from its current state or next steps, follow the messages.\n\n<summary>\n
         s.push_str(&format!(
             "\n\n<recorded-state>\nRecorded by the app (exact, not a summary):\n\n{}\n</recorded-state>",
             c.ledger.trim()
+        ));
+    }
+    if let Some(plan) = c.plan.as_deref().filter(|p| !p.trim().is_empty()) {
+        s.push_str(&format!(
+            "\n\n<your-thinking>\nYour thinking from the task in progress that stood out (far longer than the rest), most likely where you worked out how to do it. The conversation no longer has it, so it is kept here word for word:\n\n{}\n</your-thinking>",
+            plan.trim()
         ));
     }
     if !c.restored.is_empty() {
@@ -518,12 +535,25 @@ pub fn build_context(messages: &[ChatMessage], view: &View) -> Vec<ChatMessage> 
     // was done. It goes where the prompt changes anyway, so the cache isn't
     // invalidated any earlier: at a compaction (the messages kept verbatim) and
     // where old tool outputs are cleared.
+    // The task's plan thoughts stay, though (see `plan_thoughts`).
     let thinking_before = view
         .clear_before
         .max(view.compaction.map_or(0, |c| c.thinking_before));
+    let plan: std::collections::HashMap<usize, usize> = if thinking_before > start && view.plan_chars > 0 {
+        plan_thoughts(messages, thinking_before, view.plan_chars).into_iter().collect()
+    } else {
+        Default::default()
+    };
     for (i, m) in out.iter_mut().enumerate() {
-        if start + i < thinking_before {
-            m.drop_thinking();
+        if start + i >= thinking_before {
+            continue;
+        }
+        match plan.get(&(start + i)) {
+            Some(&keep) if keep >= m.thinking_chars() => {}
+            Some(&keep) => {
+                m.reasoning_content = m.reasoning_content.as_deref().map(|r| thought_end(r, keep));
+            }
+            None => m.drop_thinking(),
         }
     }
     // A reply cut off at the end of the window is shown in the transcript but
@@ -660,6 +690,84 @@ pub fn thinking_kept_from(messages: &[ChatMessage], at: usize, budget_chars: usi
         from = i;
     }
     from
+}
+
+/// Share of the window that the plan thoughts kept from before a clearing point or
+/// a compaction may take ([`plan_thoughts`]): 26k tokens of a 256k window.
+const PLAN_SHARE: f64 = 0.10;
+/// A plan thought is at least this long...
+const PLAN_MIN_CHARS: usize = 4000;
+/// ...and this many times the task's median thought.
+const PLAN_OUTLIER: usize = 4;
+/// At most this many plan thoughts are kept per task.
+const PLAN_THOUGHTS: usize = 2;
+
+/// Characters of plan thoughts kept in a window of `n_ctx` tokens. At a fixed
+/// rate, not the calibrated one: a budget that moved with every request could
+/// change which thoughts are sent, far back in the prompt.
+pub fn plan_budget(n_ctx: u64) -> usize {
+    (n_ctx as f64 * PLAN_SHARE * CHARS_PER_TOKEN) as usize
+}
+
+/// The thoughts sent from before `before`, where thinking otherwise stops being sent
+/// (a clearing point or a compaction's `thinking_before`). Qwen4 often starts the
+/// work on a task with one thought many times longer than the rest, where it works
+/// out what to build; the steps after it are short and follow it. So the task in
+/// progress at `before` (from the last user message before it; notes from the app
+/// don't start one) keeps its thoughts that stand out like that, largest first,
+/// within `budget` characters; the largest keeps its end when it doesn't fit whole
+/// (where it reached its plan). Only the messages before `before` decide it, so it
+/// doesn't change as the conversation grows (the prompt prefix stays cached).
+/// Message index → characters kept, in order.
+pub fn plan_thoughts(messages: &[ChatMessage], before: usize, budget: usize) -> Vec<(usize, usize)> {
+    let before = before.min(messages.len());
+    let task = messages[..before]
+        .iter()
+        .rposition(|m| m.role == "user" && m.kind.is_none())
+        .map_or(0, |u| u + 1);
+    let mut steps: Vec<(usize, usize)> = (task..before)
+        .filter(|&i| messages[i].role == "assistant" && !messages[i].is_cut_off())
+        .map(|i| (i, messages[i].thinking_chars()))
+        .collect();
+    if steps.len() < 2 {
+        return Vec::new();
+    }
+    let mut sizes: Vec<usize> = steps.iter().map(|s| s.1).collect();
+    sizes.sort_unstable();
+    let least = PLAN_MIN_CHARS.max(sizes[(sizes.len() - 1) / 2] * PLAN_OUTLIER);
+    steps.retain(|s| s.1 >= least);
+    // Largest first; of equal ones the earlier.
+    steps.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut left = budget;
+    let mut kept = Vec::new();
+    for (i, size) in steps.into_iter().take(PLAN_THOUGHTS) {
+        let take = if size <= left {
+            size
+        } else if kept.is_empty() && left >= PLAN_MIN_CHARS && messages[i].reasoning_details.is_none() {
+            // Its end. (OpenRouter's reasoning details go back whole or not at all.)
+            left
+        } else {
+            break;
+        };
+        kept.push((i, take));
+        left -= take;
+    }
+    kept.sort_unstable();
+    kept
+}
+
+/// The last `keep` characters of a thought, saying that its start is left out.
+pub fn thought_end(thought: &str, keep: usize) -> String {
+    let t = thought.trim();
+    let total = t.chars().count();
+    if total <= keep {
+        return t.to_string();
+    }
+    format!(
+        "[... the first {} characters of this thought are left out to save space]\n{}",
+        total - keep,
+        tail_chars(t, keep)
+    )
 }
 
 /// Placeholder summary of the reserved size, for planning a compaction.
@@ -993,6 +1101,7 @@ mod tests {
             restored: Vec::new(),
             focus: None,
             thinking_before: 0,
+            plan: None,
             cost: 0.0,
         }
     }
@@ -1012,14 +1121,14 @@ mod tests {
         };
         let mut c = compaction(2, "S");
         c.thinking_before = 5;
-        let view = View { compaction: Some(&c), clear_before: 0, trim: false };
+        let view = View { compaction: Some(&c), ..Default::default() };
         assert_eq!(thinking(&build_context(&m, &view)), ["THINK5", "THINK6", "THINK7"]);
         // A later clearing point moves it on.
-        let view = View { compaction: Some(&c), clear_before: 7, trim: false };
+        let view = View { compaction: Some(&c), clear_before: 7, ..Default::default() };
         assert_eq!(thinking(&build_context(&m, &view)), ["THINK7"]);
         // Sessions from before the field: nothing dropped.
         let old = compaction(2, "S");
-        let view = View { compaction: Some(&old), clear_before: 0, trim: false };
+        let view = View { compaction: Some(&old), ..Default::default() };
         assert_eq!(thinking(&build_context(&m, &view)).len(), 6);
     }
 
@@ -1055,6 +1164,77 @@ mod tests {
         let mut cut = m.clone();
         cut[5].kind = Some(client::CUT_OFF.into());
         assert_eq!(thinking_kept_from(&cut, 1, 600), 2);
+    }
+
+    fn tagged(tag: &str, t: usize) -> ChatMessage {
+        ChatMessage {
+            reasoning_content: Some(format!("{tag}{}END-{tag}", "r".repeat(t))),
+            ..thought(0)
+        }
+    }
+
+    /// A task that starts with a short look around, then one long thought (the
+    /// plan), then short steps; before it, an earlier task with a long thought.
+    fn task_with_plan() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::user("old task"),                     // 0
+            tagged("OLD", 50_000),                             // 1
+            tagged("o", 300),                                  // 2
+            ChatMessage::user("build it"),                     // 3
+            tagged("a", 500),                                  // 4
+            ChatMessage::tool("x", "out"),                     // 5
+            tagged("PLAN", 20_000),                            // 6: 20,012 characters
+            ChatMessage::tool("y", "out"),                     // 7
+            ChatMessage::note("a note", "not a new task"),     // 8
+            tagged("b", 400),                                  // 9
+            ChatMessage::tool("z", "out"),                     // 10
+            tagged("c", 600),                                  // 11
+            ChatMessage::tool("w", "out"),                     // 12
+        ]
+    }
+
+    #[test]
+    fn the_tasks_plan_thought_is_the_one_that_stands_out() {
+        let m = task_with_plan();
+        assert_eq!(plan_thoughts(&m, 13, 100_000), [(6, 20_012)], "not the earlier task's");
+        assert_eq!(plan_thoughts(&m, 13, 8000), [(6, 8000)], "its end, when it doesn't fit");
+        assert_eq!(plan_thoughts(&m, 13, 3000), [], "too little room for a useful part");
+        assert_eq!(plan_thoughts(&m, 7, 100_000), [(6, 20_012)]);
+        assert_eq!(plan_thoughts(&m, 3, 100_000), [(1, 50_010)], "the task in progress at that point");
+        assert_eq!(plan_thoughts(&m, 0, 100_000), []);
+        // Thoughts of about the same size: none stands out.
+        let even: Vec<ChatMessage> = std::iter::once(ChatMessage::user("t"))
+            .chain((0..4).map(|_| thought(9000)))
+            .collect();
+        assert_eq!(plan_thoughts(&even, 5, 100_000), []);
+        // A second one that stands out comes along only whole.
+        let mut two = m.clone();
+        two[11] = tagged("PLAN2", 10_000);
+        assert_eq!(plan_thoughts(&two, 13, 100_000), [(6, 20_012), (11, 10_014)]);
+        assert_eq!(plan_thoughts(&two, 13, 25_000), [(6, 20_012)]);
+        assert_eq!(plan_thoughts(&two, 13, 15_000), [(6, 15_000)]);
+    }
+
+    #[test]
+    fn the_plan_thought_is_still_sent_past_the_clearing_point() {
+        let m = task_with_plan();
+        let view = View { clear_before: 11, plan_chars: 8000, ..Default::default() };
+        let ctx = build_context(&m, &view);
+        let r = |i: usize| ctx[i].reasoning_content.clone().unwrap_or_default();
+        assert!(r(6).starts_with("[... the first 12012 characters of this thought are left out to save space]\nrrr"), "{}", &r(6)[..120]);
+        assert!(r(6).ends_with("END-PLAN"));
+        assert_eq!(r(6).chars().count() - r(6).lines().next().unwrap().chars().count() - 1, 8000);
+        assert!(r(1).is_empty() && r(4).is_empty() && r(9).is_empty(), "other old thinking dropped");
+        assert_eq!(r(11), m[11].reasoning_content.clone().unwrap(), "after the point: all of it");
+        // Without a budget (or before any point) nothing changes.
+        let none = build_context(&m, &View { clear_before: 11, ..Default::default() });
+        assert!(none[6].reasoning_content.is_none());
+        // A compaction carries its plan text after the summary.
+        let mut c = compaction(3, "SUMMARY");
+        c.plan = Some("PLAN-TEXT".into());
+        let p = summary_preamble(&c);
+        assert!(p.contains("<your-thinking>") && p.contains("PLAN-TEXT"), "{p}");
+        assert!(!summary_preamble(&compaction(3, "SUMMARY")).contains("<your-thinking>"));
     }
 
     #[test]

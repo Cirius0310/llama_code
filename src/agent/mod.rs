@@ -285,11 +285,13 @@ pub async fn compact_messages(
         .map(|t| format!("{}: `{}`", t.id, t.command))
         .collect();
     let user_budget = (n * 0.08 / job.ratio) as usize;
+    let plan_chars = compact::plan_budget(job.n_ctx);
     let size = |c: &Compaction| {
         let view = View {
             compaction: Some(c),
             clear_before: job.clear_before,
             trim: false,
+            plan_chars,
         };
         tokens_at(
             compact::request_chars(
@@ -311,6 +313,15 @@ pub async fn compact_messages(
         if plan.as_ref().is_some_and(|p| p.at == at && p.thinking_before == thinking_before) {
             continue;
         }
+        // The task's plan thoughts from the summarized part go along word for word
+        // (those in the kept part stay where they are).
+        let plan_text: Vec<String> = compact::plan_thoughts(job.messages, thinking_before, plan_chars)
+            .into_iter()
+            .filter(|&(i, _)| i < at)
+            .filter_map(|(i, keep)| {
+                job.messages[i].reasoning_content.as_deref().map(|r| compact::thought_end(r, keep))
+            })
+            .collect();
         let c = Compaction {
             at,
             summary: compact::reserve_summary(),
@@ -331,6 +342,7 @@ pub async fn compact_messages(
             restored: Vec::new(),
             focus: job.focus.map(str::to_string),
             thinking_before,
+            plan: (!plan_text.is_empty()).then(|| plan_text.join("\n\n[...]\n\n")),
             cost: 0.0,
         };
         let fits = size(&c) as f64 <= compact::after_target() * n;
@@ -354,6 +366,7 @@ pub async fn compact_messages(
                         compaction: job.previous,
                         clear_before: job.clear_before,
                         trim: false,
+                        plan_chars,
                     },
                 ),
                 overhead,
@@ -490,6 +503,7 @@ fn untrimmed_estimate(run: &AgentRun, overhead: usize, ratio: f64) -> u64 {
         compaction: run.compactions.last(),
         clear_before: run.clear_before,
         trim: false,
+        plan_chars: compact::plan_budget(run.n_ctx),
     };
     tokens_at(
         compact::request_chars(
@@ -507,6 +521,7 @@ fn try_clear(run: &mut AgentRun, overhead: usize, ratio: f64, n_ctx: f64, must_f
         compaction: run.compactions.last(),
         clear_before: run.clear_before,
         trim: false,
+        plan_chars: compact::plan_budget(run.n_ctx),
     };
     let Some(at) = compact::next_clear_point(&run.messages, &view) else {
         return false;
@@ -659,6 +674,7 @@ pub async fn run(mut run: AgentRun, events: UnboundedSender<AgentEvent>) {
             compaction: run.compactions.last(),
             clear_before: run.clear_before,
             trim: est as f64 > compact_at() * n_ctx,
+            plan_chars: compact::plan_budget(run.n_ctx),
         };
         let all = compact::request_messages(&run.system_prompt, &run.messages, &view);
         let sent_chars = compact::request_chars(&all, overhead);
@@ -2034,6 +2050,7 @@ mod tests {
             restored: Vec::new(),
             focus: None,
             thinking_before: 0,
+            plan: None,
             cost: 0.0,
         });
         assert_eq!(kind(plan_note(&run, true)).as_deref(), Some(client::PLAN_ON));
@@ -2214,6 +2231,58 @@ mod tests {
         assert!(!sent.contains("THINK0 ") && !sent.contains("THINK6 "), "old thinking dropped");
         assert!(sent.contains("THINK8 ") && sent.contains("THINK9 "), "the newest steps keep theirs");
         assert!(res.compactions.is_empty());
+    }
+
+    /// `thinking_history` whose second step thinks at length first (the plan).
+    fn history_with_plan(n: usize, thinking: usize, output: usize, plan: usize) -> Vec<ChatMessage> {
+        let mut history = thinking_history(n, thinking, output);
+        history[3].reasoning_content = Some(format!("PLAN-START {} PLAN-END", "p".repeat(plan)));
+        history
+    }
+
+    #[tokio::test]
+    async fn clearing_keeps_the_tasks_plan_thought() {
+        let (url, seen) = mock_server(|_, _| Reply::Text("ok", 100)).await;
+        let history = history_with_plan(10, 600, 1500, 20_000);
+        let n_ctx = (estimate_of(&history) as f64 / 0.85) as u64;
+        let (run, _d) = agent(url, history, n_ctx);
+        let (_, notes) = run_collect(run).await;
+        assert_eq!(notes, vec!["cleared"], "clearing is still enough");
+        let sent = sent_text(&seen.lock().unwrap()[0]);
+        assert!(sent.contains("PLAN-END"), "the plan thought is still sent");
+        assert!(!sent.contains("PLAN-START"), "its end, in a tenth of the window");
+        assert!(sent.contains("characters of this thought are left out to save space"));
+        assert!(!sent.contains("THINK0 ") && !sent.contains("THINK5 "), "other old thinking dropped");
+        assert!(sent.contains("THINK9 "));
+    }
+
+    #[tokio::test]
+    async fn compaction_carries_the_tasks_plan_thought() {
+        let (url, seen) = mock_server(|req, _| {
+            if is_summary_request(req) {
+                Reply::Text("## Goal\nBuild everything.\n## Key facts\nNone.\n## Current state\nSteps done.\n## Next steps\nContinue.", 900)
+            } else {
+                Reply::Text("Built.", 500)
+            }
+        })
+        .await;
+        // Small outputs (nothing worth clearing): only a summary can help.
+        let history = history_with_plan(12, 400, 400, 12_000);
+        let n_ctx = (estimate_of(&history) as f64 / 0.85) as u64;
+        let (run, _d) = agent(url, history, n_ctx);
+        let (res, notes) = run_collect(run).await;
+        assert_eq!(notes, vec!["compacting", "compacted"]);
+        let c = &res.compactions[0];
+        assert!(c.at > 3, "the plan thought was summarized (at {})", c.at);
+        assert!(c.plan.as_deref().is_some_and(|p| p.ends_with("PLAN-END")), "{:?}", c.plan.as_deref().map(|p| p.len()));
+        let reqs = seen.lock().unwrap().clone();
+        let next = sent_text(reqs.iter().rfind(|r| !is_summary_request(r)).unwrap());
+        assert!(next.contains("<your-thinking>") && next.contains("PLAN-END"), "sent after the summary");
+        // Within its tenth of the window (this window is too small for the target:
+        // the tool definitions and the reserved summary are a third of it).
+        let plan = c.plan.as_deref().unwrap();
+        assert!(plan.lines().skip(1).map(|l| l.len()).sum::<usize>() <= compact::plan_budget(n_ctx), "{}", plan.len());
+        assert!(plan.starts_with("[... the first "), "cut to its end");
     }
 
     #[tokio::test]

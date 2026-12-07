@@ -13,7 +13,12 @@ with an NVIDIA GPU.
   or a compaction is not sent again, since Qwen3.8's and Qwen4's templates resend all of it
   (`preserve_thinking` on by default; about half of a long run), except the newest kept steps'
   after a compaction, within a sixteenth of the window (`compact::thinking_kept_from` →
-  `Compaction::thinking_before`); what it worked out isn't lost: the summarizer's transcript
+  `Compaction::thinking_before`), and the task's plan: Qwen4 often starts implementing with one
+  thought 30–100× its others (19 of 26 long tasks in the user's sessions), so the thoughts of the
+  task in progress that stand out (≥ 4× its median, ≥ 4,000 characters; at most two, a tenth of
+  the window, the largest cut to its end) are still sent (`compact::plan_thoughts`, decided by the
+  messages before the point only, so the cache holds), and at a compaction ride along after the
+  summary (`Compaction::plan`); what it worked out isn't lost: the summarizer's transcript
   carries the thinking (newest first, each thought's end, at most a quarter of the transcript,
   a thought at most a 20th: both grow with the window)
   and History shows it; tool-aware trimming only as a last resort; thresholds come from untrimmed estimates so the prompt prefix stays stable
