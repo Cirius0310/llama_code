@@ -327,7 +327,7 @@ pub fn definitions(images: bool) -> Vec<Value> {
         ),
         tool(
             "History",
-            "Search or read this session's full conversation, including earlier messages that were summarized and tool outputs that were shortened or cleared to save context. Use `query` to find text (an error message, file name, value or anything the user said); use `message` (a number from the search results or from a note like History(message=42)) to read one message in full.",
+            "Search or read this session's full conversation, including earlier messages that were summarized, tool outputs that were shortened or cleared to save context, and your thinking from earlier steps (it leaves the context when old outputs are cleared or the conversation is summarized). Use `query` to find text (an error message, file name, value or anything the user said); use `message` (a number from the search results or from a note like History(message=42)) to read one message in full.",
             json!({"type":"object","properties":{
                 "query":{"type":"string","description":"Text to search for (case-insensitive; a regex also works)"},
                 "message":{"type":"integer","description":"Message number to read in full"},

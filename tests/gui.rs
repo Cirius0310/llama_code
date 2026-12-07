@@ -3360,9 +3360,10 @@ fn auto_compaction_mid_task() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(saved["compactions"][0]["at"], 8, "summarized up to the new task\n{diag}");
-    // Compacted before the new task's first request (9 messages): none of them
-    // sends its thinking again.
-    assert_eq!(saved["compactions"][0]["thinking_before"], 9, "{diag}");
+    // Compacted before the new task's first request: the part kept verbatim is just
+    // that request, which has no thinking to drop, so the new steps' thinking is
+    // sent from there on.
+    assert_eq!(saved["compactions"][0]["thinking_before"], 8, "{diag}");
     assert!(
         report.trim_start().starts_with("# owner: team-heron"),
         "the session rule from the first message survives compaction:\n{report}\n{diag}"

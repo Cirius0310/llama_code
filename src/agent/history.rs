@@ -1,6 +1,8 @@
 //! The History tool: search and read the session's full conversation, including
-//! messages that were summarized and tool outputs that were shortened or cleared
-//! to save context. It runs inside the agent loop, which owns the messages.
+//! messages that were summarized, tool outputs that were shortened or cleared to
+//! save context, and the model's thinking, which isn't sent again after a
+//! compaction or a clearing point. It runs inside the agent loop, which owns the
+//! messages.
 
 use serde_json::Value;
 
@@ -11,11 +13,25 @@ const MAX_HITS: usize = 15;
 const PAGE_CHARS: usize = 8000;
 const SNIPPET_CHARS: usize = 200;
 
-/// Searchable text of a message, and a label like `tool result (Bash)`.
+const THINKING_START: &str = "[your thinking]\n";
+const THINKING_END: &str = "\n[end of your thinking]";
+
+/// Searchable text of a message, and a label like `tool result (Bash)`. An
+/// assistant message's thinking comes first, between [`THINKING_START`] and
+/// [`THINKING_END`].
 fn text_of(messages: &[ChatMessage], m: &ChatMessage) -> (String, String) {
     match m.role.as_str() {
         "assistant" => {
-            let mut t = m.content.clone().unwrap_or_default();
+            let mut t = String::new();
+            if let Some(r) = m.reasoning_content.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                t = format!("{THINKING_START}{r}{THINKING_END}");
+            }
+            if let Some(c) = m.content.as_deref().filter(|c| !c.trim().is_empty()) {
+                if !t.is_empty() {
+                    t.push('\n');
+                }
+                t.push_str(c);
+            }
             for c in m.tool_calls.iter().flatten() {
                 if !t.is_empty() {
                     t.push('\n');
@@ -84,6 +100,9 @@ fn search(messages: &[ChatMessage], query: &str) -> ToolOutput {
             .find_map(|r| r.find(&text))
             .map(|f| (f.start(), f.len()));
         if let Some((at, len)) = found {
+            let in_thinking = text.starts_with(THINKING_START)
+                && text.find(THINKING_END).is_some_and(|end| at < end);
+            let label = if in_thinking { format!("{label}, thinking") } else { label };
             hits.push(format!(
                 "message {i} ({label}): {}",
                 snippet(&text, at, len)
@@ -217,6 +236,22 @@ mod tests {
         let out = run(&m, &json!({"query": "needle"}));
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("ẞẞNeedle here"), "{}", out.content);
+    }
+
+    #[test]
+    fn shows_and_finds_old_thinking() {
+        let mut m = convo();
+        m[1].reasoning_content = Some("The FALCON layout keeps the parser apart.".into());
+        let out = run(&m, &json!({"query": "falcon"}));
+        assert!(out.content.contains("message 1 (assistant, thinking)"), "{}", out.content);
+        let out = run(&m, &json!({"query": "cargo build"}));
+        assert!(out.content.contains("message 1 (assistant):"), "{}", out.content);
+        let out = run(&m, &json!({"message": 1}));
+        assert!(
+            out.content.contains("[your thinking]\nThe FALCON layout keeps the parser apart.\n[end of your thinking]\n[called Bash"),
+            "{}",
+            out.content
+        );
     }
 
     #[test]

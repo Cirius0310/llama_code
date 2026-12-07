@@ -7,10 +7,14 @@
 //!    [`clear_target`], that's done (no model call).
 //! 2. Otherwise older turns are replaced by a model-written summary plus a
 //!    ledger the app builds itself (user messages, files changed, commands run),
-//!    and the latest turns are kept verbatim, without their thinking, aiming to
-//!    leave [`after_target`] of the window.
+//!    and the latest turns are kept verbatim, aiming to leave [`after_target`] of
+//!    the window. Of their thinking only the newest steps' is kept, as much as fits
+//!    in half the share kept verbatim ([`thinking_kept_from`]).
 //!
-//! Thinking from before a compaction or a clearing point is never sent again.
+//! Other thinking from before a compaction or a clearing point is never sent again
+//! (Qwen3.8's and Qwen4's templates resend all of it, and it is half of a long run).
+//! It isn't lost: the summarizer's transcript has the thinking too (newest first,
+//! each thought's end, where it reached its conclusion), and History shows it.
 //! 3. If the request is still above [`compact_at`] after that (the latest step
 //!    alone is that big, or summarizing failed), old tool outputs are shortened
 //!    per tool as a last resort (a Bash run keeps its command, error lines and
@@ -91,8 +95,9 @@ pub struct Compaction {
     /// What the user asked the summary to focus on (`/compact <focus>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
-    /// The thinking of messages before this index is not sent: the messages kept
-    /// verbatim lose theirs when compacting (`0` in sessions from before this).
+    /// The thinking of messages before this index is not sent: of the messages kept
+    /// verbatim only the newest steps keep theirs ([`thinking_kept_from`]; `0` in
+    /// sessions from before this).
     #[serde(default)]
     pub thinking_before: usize,
     /// What writing the summary cost on OpenRouter (US dollars; 0 locally).
@@ -221,7 +226,7 @@ pub fn messages_chars(ms: &[ChatMessage]) -> usize {
 pub fn system_with_summary(system: &str, compaction: Option<&Compaction>) -> String {
     match compaction {
         Some(_) => format!(
-            "{system}\n\n# Earlier conversation\nThe conversation grew too long for the context window, so its earlier part was replaced by a summary at the start of the conversation. That summary is your memory of it: rely on it, and continue the work from where it left off without repeating finished steps. Exact earlier details (old messages, full tool outputs) can be looked up with the History tool.\n"
+            "{system}\n\n# Earlier conversation\nThe conversation grew too long for the context window, so its earlier part was replaced by a summary at the start of the conversation. That summary is your memory of it: rely on it, and continue the work from where it left off without repeating finished steps. Exact earlier details (old messages, your earlier thinking, full tool outputs) can be looked up with the History tool.\n"
         ),
         None => system.to_string(),
     }
@@ -254,7 +259,7 @@ differ from its current state or next steps, follow the messages.\n\n<summary>\n
         }
     }
     s.push_str(
-        "\n\nThe full earlier conversation, with complete tool outputs, can be searched and read with the History tool.",
+        "\n\nThe full earlier conversation, with complete tool outputs and your thinking, can be searched and read with the History tool.",
     );
     s
 }
@@ -609,7 +614,8 @@ pub fn next_clear_point(messages: &[ChatMessage], view: &View) -> Option<usize> 
 /// turn. Returns `None` if nothing older than the latest step can be dropped.
 pub fn split_point(messages: &[ChatMessage], start: usize, keep_chars: usize) -> Option<usize> {
     let n = messages.len();
-    // The kept messages lose their thinking (see `Compaction::thinking_before`).
+    // Measured without thinking: the kept messages lose theirs, except the newest
+    // steps', which have a budget of their own (`thinking_kept_from`).
     let suffix = |i: usize| {
         messages[i..]
             .iter()
@@ -636,14 +642,69 @@ pub fn split_point(messages: &[ChatMessage], start: usize, keep_chars: usize) ->
         .filter(|&i| i > start)
 }
 
+/// The [`Compaction::thinking_before`] of a compaction at `at`: the newest steps of
+/// the kept part keep their thinking, as many whole ones as fit in `budget_chars`,
+/// so the next step still has the reasoning it was in the middle of. An older one
+/// doesn't take the place of a newer one that didn't fit.
+pub fn thinking_kept_from(messages: &[ChatMessage], at: usize, budget_chars: usize) -> usize {
+    let mut used = 0;
+    let mut from = messages.len();
+    for i in (at..messages.len()).rev() {
+        let m = &messages[i];
+        // A cut-off reply is never sent.
+        let t = if m.is_cut_off() { 0 } else { m.thinking_chars() };
+        if used + t > budget_chars {
+            break;
+        }
+        used += t;
+        from = i;
+    }
+    from
+}
+
 /// Placeholder summary of the reserved size, for planning a compaction.
 pub fn reserve_summary() -> String {
     "x".repeat((SUMMARY_RESERVE_TOKENS as f64 * CHARS_PER_TOKEN) as usize)
 }
 
-/// Plain-text transcript for the summarizer, fitted to `max_chars`.
+/// Share of the summarizer's transcript that the assistant's thinking may take.
+const TRANSCRIPT_THINKING_SHARE: usize = 4;
+/// Shorter pieces of a cut thought are left out of the transcript.
+const MIN_THOUGHT_CHARS: usize = 200;
+
+/// Characters of each message's thinking for the summarizer's transcript: at most
+/// `cap` each, newest first, until `total` is spent.
+fn thinking_allowances(messages: &[ChatMessage], cap: usize, total: usize) -> Vec<usize> {
+    let mut left = total;
+    let mut out = vec![0; messages.len()];
+    for (i, m) in messages.iter().enumerate().rev() {
+        if m.role != "assistant" || m.is_cut_off() {
+            continue;
+        }
+        let len = m.reasoning_content.as_deref().map_or(0, |r| r.trim().chars().count());
+        let take = len.min(cap).min(left);
+        if take < len && take < MIN_THOUGHT_CHARS {
+            continue;
+        }
+        out[i] = take;
+        left -= take;
+    }
+    out
+}
+
+/// Plain-text transcript for the summarizer, fitted to `max_chars`. The thinking of
+/// assistant steps is in it (the agent doesn't see its old thinking again, so what
+/// it worked out there has to reach the summary): newest first, at most a
+/// [`TRANSCRIPT_THINKING_SHARE`]th of the transcript, each thought's end kept
+/// (where it reached its conclusion and plan). How much of each thought is a share
+/// of the transcript too, so a large window keeps whole thoughts.
 pub fn transcript(messages: &[ChatMessage], previous: Option<&str>, max_chars: usize) -> String {
-    let render = |tool_limit: usize, arg_limit: usize| {
+    let render = |tool_limit: usize, arg_limit: usize, think_share: usize| {
+        let think = thinking_allowances(
+            messages,
+            (max_chars / think_share).max(MIN_THOUGHT_CHARS),
+            max_chars / TRANSCRIPT_THINKING_SHARE,
+        );
         let mut s = String::new();
         if let Some(p) = previous {
             s.push_str("## Summary of the conversation before this part\n");
@@ -651,10 +712,21 @@ pub fn transcript(messages: &[ChatMessage], previous: Option<&str>, max_chars: u
             s.push_str("\n\n## Conversation since then\n");
         }
         // A cut-off reply was discarded; the note after it says so.
-        for m in messages.iter().filter(|m| !m.is_cut_off()) {
+        for (i, m) in messages.iter().enumerate().filter(|(_, m)| !m.is_cut_off()) {
             match m.role.as_str() {
                 "user" => s.push_str(&format!("\nUSER: {}\n", m.content.as_deref().unwrap_or(""))),
                 "assistant" => {
+                    if let Some(r) = m.reasoning_content.as_deref().map(str::trim).filter(|_| think[i] > 0) {
+                        let left_out = r.chars().count() - think[i];
+                        let kept = tail_chars(r, think[i]);
+                        if left_out > 0 {
+                            s.push_str(&format!(
+                                "\nASSISTANT (thinking): [... {left_out} earlier characters of this thought left out] {kept}\n"
+                            ));
+                        } else {
+                            s.push_str(&format!("\nASSISTANT (thinking): {kept}\n"));
+                        }
+                    }
                     if let Some(c) = m.content.as_deref().filter(|c| !c.trim().is_empty()) {
                         s.push_str(&format!("\nASSISTANT: {c}\n"));
                     }
@@ -681,21 +753,22 @@ pub fn transcript(messages: &[ChatMessage], previous: Option<&str>, max_chars: u
         }
         s
     };
-    for (tool_limit, arg_limit) in [
-        (20_000, 2000),
-        (4000, 1000),
-        (1500, 600),
-        (600, 300),
-        (200, 150),
-        (60, 80),
+    // Each thought: a 20th of the transcript (7k characters in a 64k window), then less.
+    for (tool_limit, arg_limit, think_share) in [
+        (20_000, 2000, 20),
+        (4000, 1000, 40),
+        (1500, 600, 80),
+        (600, 300, 160),
+        (200, 150, 320),
+        (60, 80, 640),
     ] {
-        let s = render(tool_limit, arg_limit);
+        let s = render(tool_limit, arg_limit, think_share);
         if s.len() <= max_chars {
             return s;
         }
     }
     // Still too long: keep the start (the original request) and the most recent part.
-    let s = render(60, 80);
+    let s = render(60, 80, 640);
     let head: String = s.chars().take(max_chars / 4).collect();
     let tail: String = {
         let v: Vec<char> = s.chars().collect();
@@ -729,8 +802,9 @@ const SUMMARY_INSTRUCTIONS: &str = "Write the summary with these sections (markd
 5. **Failed attempts** – approaches that were tried and did not work, and why, so they are not tried again.
 6. **Open questions** – assumptions not yet verified and questions still open. Keep these apart from confirmed facts.
 7. **Current state** – what is done and verified, what is in progress right now.
-8. **Next steps** – the remaining work, in order, starting with what the agent was doing at the end.
+8. **Next steps** – the remaining work, in order, starting with what the agent was doing at the end, following the plan it had worked out.
 Rules:
+- Lines marked ASSISTANT (thinking) are the assistant's own reasoning, which it will not see again once this summary replaces the conversation. Keep what it worked out there: its plan and design for work not done yet, decisions and their reasons, and what it found out about the code. Leave out ideas it dropped.
 - The app separately records the user's messages word for word, the files changed and the commands run, so you don't need to list those; spend the words on what was learned, decided and why.
 - Tool outputs may be shortened in this transcript, but the assistant saw them in full. Treat results the assistant stated (values, findings, conclusions) as established facts; never claim something was not seen just because it is shortened here.
 - Include every concrete value, number, name, path and result found so far — anything left out is lost for good.
@@ -947,6 +1021,71 @@ mod tests {
         let old = compaction(2, "S");
         let view = View { compaction: Some(&old), clear_before: 0, trim: false };
         assert_eq!(thinking(&build_context(&m, &view)).len(), 6);
+    }
+
+    fn thought(t: usize) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            reasoning_content: Some("r".repeat(t)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn newest_steps_keep_their_thinking_as_far_as_it_fits() {
+        let m = vec![
+            ChatMessage::user("task"),     // 0
+            thought(300),                  // 1
+            ChatMessage::tool("a", "out"), // 2
+            thought(500),                  // 3
+            ChatMessage::tool("b", "out"), // 4
+            thought(200),                  // 5
+            ChatMessage::tool("c", "out"), // 6
+        ];
+        assert_eq!(thinking_kept_from(&m, 1, 10_000), 1, "all of it fits");
+        assert_eq!(thinking_kept_from(&m, 2, 10_000), 2, "nothing before the split");
+        assert_eq!(thinking_kept_from(&m, 1, 700), 2, "the newest two");
+        assert_eq!(
+            thinking_kept_from(&m, 1, 600),
+            4,
+            "an older thought doesn't stand in for a newer one that didn't fit"
+        );
+        assert_eq!(thinking_kept_from(&m, 1, 100), 6, "none fits");
+        // A cut-off reply is never sent, so its thinking takes nothing.
+        let mut cut = m.clone();
+        cut[5].kind = Some(client::CUT_OFF.into());
+        assert_eq!(thinking_kept_from(&cut, 1, 600), 2);
+    }
+
+    #[test]
+    fn transcript_has_the_thinking_newest_first_with_each_thoughts_end() {
+        let step = |i: usize| ChatMessage {
+            content: Some(format!("did {i}")),
+            reasoning_content: Some(format!("{}PLAN{i}", "r".repeat(3000))),
+            ..thought(0)
+        };
+        let mut m = vec![ChatMessage::user("task")];
+        m.extend((0..8).map(step));
+        let t = transcript(&m, None, 200_000);
+        assert!(t.contains("ASSISTANT (thinking): rrr"), "{t}");
+        assert!(t.contains("PLAN0") && t.contains("PLAN7") && !t.contains("left out"));
+        // Thinking may take a quarter (16,000 characters), each thought a 20th
+        // (3,200, all of these 3,005): the five newest whole, the end of the one
+        // before, none of the oldest.
+        let t = transcript(&m, None, 64_000);
+        assert!((3..8).all(|i| t.contains(&format!("rrrPLAN{i}"))), "{t}");
+        assert!(t.contains("[... 2030 earlier characters of this thought left out] rrr"), "{t}");
+        assert!(t.contains("rrrPLAN2"), "{t}");
+        assert!(!t.contains("PLAN1") && !t.contains("PLAN0"), "{t}");
+        assert!(t.contains("did 0"), "the steps themselves stay");
+        // A smaller transcript keeps less of each thought: the end.
+        let t = transcript(&m, None, 20_000);
+        assert!(t.contains("[... 2005 earlier characters of this thought left out] rrr"), "{t}");
+        assert!(t.contains("rrrPLAN7"), "{t}");
+        // A cut-off reply's thinking isn't in it.
+        let mut cut = m.clone();
+        cut[8].kind = Some(client::CUT_OFF.into());
+        assert!(!transcript(&cut, None, 200_000).contains("PLAN7"));
     }
 
     #[test]

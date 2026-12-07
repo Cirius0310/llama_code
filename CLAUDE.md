@@ -9,9 +9,14 @@ with an NVIDIA GPU.
 
 - `src/agent/`: agent loop (`run`), system prompt, permissions, context compaction
   (`compact.rs`: at 80% clear old tool outputs or write a model summary that keeps about an
-  eighth of the window verbatim and aims to leave ~36%; thinking from before a compaction
-  (`Compaction::thinking_before`) or a clearing point is never sent again, since Qwen3.8's
-  template would resend all of it; tool-aware trimming only as a last resort; thresholds come from untrimmed estimates so the prompt prefix stays stable
+  eighth of the window verbatim and aims to leave ~36%; thinking from before a clearing point
+  or a compaction is not sent again, since Qwen3.8's and Qwen4's templates resend all of it
+  (`preserve_thinking` on by default; about half of a long run), except the newest kept steps'
+  after a compaction, within a sixteenth of the window (`compact::thinking_kept_from` →
+  `Compaction::thinking_before`); what it worked out isn't lost: the summarizer's transcript
+  carries the thinking (newest first, each thought's end, at most a quarter of the transcript,
+  a thought at most a 20th: both grow with the window)
+  and History shows it; tool-aware trimming only as a last resort; thresholds come from untrimmed estimates so the prompt prefix stays stable
   for llama-server's cache; no cap on agent steps). Every request sends a thinking budget
   (`reasoning_budget`: half the free window, at most 32k tokens, 16k at medium, 8k at low, 4k at
   none/minimal (doubled on the user's request, 2026-12-03) (the

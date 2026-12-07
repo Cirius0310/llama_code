@@ -266,8 +266,9 @@ pub fn tool_overhead(images: bool) -> usize {
 /// Summarize everything before a new split point. `Ok(None)` if nothing can be dropped.
 ///
 /// The split keeps about an eighth of the window verbatim (measured without the
-/// thinking, which the kept messages lose), less when that would leave the
-/// context above [`compact::after_target`]. The summary comes with a
+/// thinking), and the newest of those steps keep their thinking within a further
+/// sixteenth; less of both when that would leave the context above
+/// [`compact::after_target`]. The summary comes with a
 /// ledger the app builds from the full history and with the current contents of
 /// recently edited files, as far as they fit.
 pub async fn compact_messages(
@@ -304,7 +305,10 @@ pub async fn compact_messages(
         let Some(at) = compact::split_point(job.messages, start, keep_chars) else {
             break;
         };
-        if plan.as_ref().is_some_and(|p| p.at == at) {
+        // The newest kept steps keep their thinking, up to half the size of the
+        // rest of the kept part (a share of the window: a large one keeps more).
+        let thinking_before = compact::thinking_kept_from(job.messages, at, keep_chars / 2);
+        if plan.as_ref().is_some_and(|p| p.at == at && p.thinking_before == thinking_before) {
             continue;
         }
         let c = Compaction {
@@ -326,8 +330,7 @@ pub async fn compact_messages(
             ),
             restored: Vec::new(),
             focus: job.focus.map(str::to_string),
-            // The messages kept verbatim go without their thinking.
-            thinking_before: job.messages.len(),
+            thinking_before,
             cost: 0.0,
         };
         let fits = size(&c) as f64 <= compact::after_target() * n;
@@ -1516,7 +1519,9 @@ mod tests {
         })
         .await;
         // ~20k chars of history ≈ 6k tokens > 80% of a 4k window.
-        let (run, _d) = agent(url, long_history(), 4000);
+        let mut history = long_history();
+        history[1].reasoning_content = Some("PARSER-PLAN: move the lexer out first".into());
+        let (run, _d) = agent(url, history, 4000);
         let (res, notes) = run_collect(run).await;
         assert_eq!(notes, vec!["compacting", "compacted"]);
         let reqs = seen.lock().unwrap().clone();
@@ -1525,6 +1530,10 @@ mod tests {
         assert!(
             sent_text(&reqs[0]).contains("task one"),
             "summarizer sees the old turns"
+        );
+        assert!(
+            sent_text(&reqs[0]).contains("ASSISTANT (thinking): PARSER-PLAN: move the lexer out first"),
+            "and the thinking in them"
         );
         let next = sent_text(&reqs[1]);
         assert!(
@@ -2208,7 +2217,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compaction_keeps_recent_steps_without_their_thinking() {
+    async fn compaction_keeps_recent_steps_and_the_newest_ones_thinking() {
         let (url, seen) = mock_server(|req, _| {
             if is_summary_request(req) {
                 Reply::Text(
@@ -2228,7 +2237,6 @@ mod tests {
         let (res, notes) = run_collect(run).await;
         assert_eq!(notes, vec!["compacting", "compacted"]);
         let c = &res.compactions[0];
-        assert_eq!(c.thinking_before, len);
         assert!(
             (c.tokens_after as f64) <= compact::after_target() * n_ctx as f64,
             "{} of {n_ctx} left",
@@ -2236,11 +2244,15 @@ mod tests {
         );
         // Several recent steps are kept verbatim, measured without their thinking.
         assert!(len - c.at >= 6, "kept {} messages", len - c.at);
+        // The newest step keeps its thinking (room for one 5,000-character thought):
+        // sent from the step before's tool result on.
+        assert_eq!(c.thinking_before, len - 3, "at {}", c.at);
         let reqs = seen.lock().unwrap().clone();
         let next = sent_text(reqs.iter().rfind(|r| !is_summary_request(r)).unwrap());
         assert!(next.contains("SUMMARY-MARKER"));
         assert!(next.contains("make step11"), "latest step kept");
-        assert!(!next.contains("THINK"), "kept steps go without their thinking");
+        assert!(next.contains("THINK11 "), "the newest step keeps its thinking");
+        assert!(!next.contains("THINK10 "), "older kept steps go without theirs");
     }
 
     #[tokio::test]
