@@ -82,7 +82,12 @@ with an NVIDIA GPU.
   own parsers (SearXNG is AGPL; its "google cse" engine borrows another site's CX id, not used);
   `LLAMA_CODE_SEARCH_URL` points Google at a test page, `LLAMA_CODE_SEARCH_ENGINES_URL` the engines
   (`<base>/yahoo|bing|duckduckgo`; the GUI harness sets a closed port by default); `llama_code
-  web-search [--engines] <query>` to try it), `extension.rs` ("Your Chrome":
+  web-search [--engines] <query>` to try it), `mcp.rs` (`llama_code mcp`: WebFetch and WebSearch
+  for other agents as an MCP server on stdin/stdout, through `tools::execute` with Settings → Web;
+  fd 1 is pointed at stderr so only protocol lines reach stdout; cancelled calls get no answer;
+  exits when stdin closes; GUI test `mcp_serves_web_fetch_and_search`. The user's Qwen Code
+  (`~/.qwen/settings.json`, launched by `~/.local/bin/qwen`, which starts `llama-code serve` for
+  Qwen4) uses it), `extension.rs` ("Your Chrome":
   the user's running Chrome through the extension in `assets/chrome-extension`, whose manifest
   key fixes its id; one minimized normal window per page (an active tab would un-minimize a
   shared one; no tab groups: Chrome saves them to the bookmarks bar; visits stay in the

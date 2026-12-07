@@ -8,6 +8,7 @@ pub mod extension;
 pub mod fs;
 pub mod image;
 pub mod kwin;
+pub mod mcp;
 pub mod metasearch;
 pub mod plan;
 pub mod search;

@@ -475,18 +475,22 @@ impl Harness {
     }
 
     fn cli_with(&self, args: &[&str], env: &[(&str, &str)]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_llama_code"))
-            .args(args)
+        let out = self.cli_command(args, env).output().expect("running llama_code");
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+    }
+
+    /// The CLI's command line, with this test's config, browser folders and display.
+    fn cli_command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_llama_code"));
+        c.args(args)
             .envs(self.web_env())
             .env("LLAMA_CODE_STRATA_DIR", self.strata_dir())
             .envs(env.iter().copied())
             .env_remove("WAYLAND_DISPLAY")
             .env("DISPLAY", &self.display)
             .env("LLAMA_CODE_CONFIG_DIR", self.cfg_file.parent().unwrap())
-            .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions)
-            .output()
-            .expect("running llama_code");
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+            .env("LLAMA_CODE_SESSIONS_DIR", &self.sessions);
+        c
     }
 
     /// The app's command line, with this harness's display, config and sessions.
@@ -2808,6 +2812,104 @@ fn web_search_without_chrome_asks_other_engines() {
     assert!(requests.iter().any(|r| r.starts_with("GET /yahoo?p=heron+census+2026")), "{requests:?}");
     assert!(requests.iter().any(|r| r.starts_with("GET /bing?q=heron+census+2026")), "{requests:?}");
     assert!(requests.iter().any(|r| r.starts_with("POST /duckduckgo")), "{requests:?}");
+}
+
+/// `llama_code mcp` gives other agents (Qwen Code, Claude Code) the app's WebFetch
+/// and WebSearch over MCP: the handshake, the tool list, a page, a search that falls
+/// back to the other engines, a cancelled call that gets no answer, and a prompt exit
+/// when the client closes stdin.
+#[test]
+#[ignore]
+fn mcp_serves_web_fetch_and_search() {
+    use serde_json::json;
+    use std::io::BufRead;
+    let article = "<html><head><title>Heron census</title></head><body><article><h1>Heron census</h1><p>Volunteers counted 4182 grey herons along the northern shore of the lake this year, more than in any year before, and 1907 nests in the reeds.</p><p>The count is done each spring from boats and from the shore, by teams that walk the same paths every year so the numbers can be compared.</p></article></body></html>";
+    let yahoo = r#"<html><body><div class="dd algo algo-sr"><div class="compTitle"><a href="https://r.search.yahoo.com/_ylt=A/RU=https%3a%2f%2fcensus.example%2fheron-2026/RK=2/RS=y-"><h3 class="title"><span>Heron census 2026</span></h3></a></div><div class="compText"><p>Volunteers counted 4182 grey herons.</p></div></div></body></html>"#;
+    let (site, log) = serve_http(move |path, _| {
+        let html = ("Content-Type", "text/html; charset=utf-8".to_string());
+        if path == "/census" {
+            ("200 OK", vec![html], article.to_string())
+        } else if path.starts_with("/yahoo?") {
+            ("200 OK", vec![html], yahoo.to_string())
+        } else {
+            ("404 Not Found", vec![], "not found".into())
+        }
+    });
+    // A page that never comes, on a server of its own.
+    let (slow, _) = serve_http(|_, _| {
+        sleep(Duration::from_secs(60));
+        ("200 OK", vec![], String::new())
+    });
+    let Some(h) = Harness::start("mcp", Opts::default()) else {
+        return;
+    };
+    let engines = format!("http://127.0.0.1:{site}");
+    let mut child = h
+        .cli_command(&["mcp"], &[("LLAMA_CODE_SEARCH_ENGINES_URL", &engines)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("starting llama_code mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            // Every line on stdout is a protocol message.
+            let msg: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
+            if tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    let mut send = move |m: Value| writeln!(stdin, "{m}").and_then(|_| stdin.flush()).unwrap();
+    let recv = |secs: u64| rx.recv_timeout(Duration::from_secs(secs)).expect("an answer from llama_code mcp");
+
+    send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}));
+    let r = recv(30);
+    assert_eq!(r["result"]["protocolVersion"], "2025-06-18", "{r}");
+    send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    let r = recv(10);
+    let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["WebFetch", "WebSearch"], "{r}");
+
+    send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"WebFetch","arguments":{"urls":[format!("http://127.0.0.1:{site}/census")]}}}));
+    let r = recv(60);
+    assert_eq!(r["id"], 3);
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Title: Heron census") && text.contains("4182 grey herons"), "{text}");
+
+    // Google in the user's Chrome isn't used in tests: the other engines answer.
+    send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"WebSearch","arguments":{"query":"heron census 2026"}}}));
+    let r = recv(60);
+    assert_eq!(r["id"], 4);
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("census.example/heron-2026") && text.contains("From: Yahoo"), "{text}");
+    assert!(log.lock().unwrap().iter().any(|l| l.starts_with("GET /yahoo?p=heron+census+2026")));
+
+    // Only the app's web tools are served.
+    send(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"Bash","arguments":{"command":"true"}}}));
+    assert_eq!(recv(10)["error"]["code"], -32602);
+
+    // A cancelled call is stopped and never answered; the server goes on.
+    send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"WebFetch","arguments":{"urls":[format!("http://127.0.0.1:{slow}/never")]}}}));
+    sleep(Duration::from_millis(500));
+    send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6,"reason":"user stopped"}}));
+    send(json!({"jsonrpc":"2.0","id":7,"method":"ping"}));
+    let r = recv(10);
+    assert_eq!(r["id"], 7, "{r}");
+    assert!(rx.recv_timeout(Duration::from_secs(2)).is_err(), "the cancelled call was answered");
+
+    // The client closing stdin ends the server at once.
+    drop(send);
+    let t0 = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "llama_code mcp still running after stdin closed");
+        sleep(Duration::from_millis(50));
+    }
 }
 
 /// Desktops the app can't fully serve: on Wayland without KWin (played by

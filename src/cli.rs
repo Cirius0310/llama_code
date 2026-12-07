@@ -138,6 +138,9 @@ pub enum Command {
         #[arg(long)]
         engines: bool,
     },
+    /// Serve WebFetch and WebSearch to other agents (Qwen Code, Claude Code, …) as
+    /// an MCP server on stdin and stdout, with this app's Settings → Web.
+    Mcp,
     /// Set up the Llama Code extension, which lets WebFetch load pages in your own
     /// Chrome, and say whether it is connected.
     SetupChrome,
@@ -383,6 +386,7 @@ pub async fn main(cmd: Command) -> Result<()> {
             Ok(())
         }
         Command::NativeHost { .. } => tools::extension::run_host().await,
+        Command::Mcp => tools::mcp::serve().await,
         Command::SetupChrome => {
             let dir = tools::extension::set_up(&std::env::current_exe()?)?;
             match tools::extension::status().await {
