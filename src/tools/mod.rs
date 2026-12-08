@@ -6,6 +6,7 @@ pub mod bash;
 pub mod chrome;
 pub mod extension;
 pub mod fs;
+pub mod github;
 pub mod image;
 pub mod kwin;
 pub mod mcp;
@@ -305,14 +306,14 @@ pub fn definitions(images: bool) -> Vec<Value> {
             json!({"type":"object","properties":{
                 "urls":{"type":"array","items":{"type":"string"},"description":"One or more URLs (at most 10), fetched in parallel"},
                 "offset":{"type":"integer","description":"Character offset to continue a long page from (the number the previous call gave)"},
-                "browser":{"type":"boolean","description":"Load the pages in the browser right away, e.g. pages that need the user's login (default false: plain request first)"}
+                "browser":{"type":"boolean","description":"Load the pages in the browser right away: pages that need the user's login, or a page that came back incomplete (a table, list or text you expected is missing, often filled in by a script) (default false: plain request first)"}
             },"required":["urls"]}),
         ),
         tool(
             "WebSearch",
             "Search the web with Google (run in the user's own Chrome). Returns the results, each with its title, link and snippet, plus Google's AI Overview when there is one. Read the pages that matter with WebFetch. Results are cached for 15 minutes.",
             json!({"type":"object","properties":{
-                "query":{"type":"string","description":"What to search for, as you would type it into Google"},
+                "query":{"type":"string","description":"What to search for, as you would type it into Google: a few keywords. Put quotes only around an exact error message or name; several quoted phrases in one query often match nothing"},
                 "page":{"type":"integer","description":"Results page: 1 for the first ten results (default), 2 for the next ten"}
             },"required":["query"]}),
         ),

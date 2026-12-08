@@ -427,7 +427,7 @@ pub async fn main(cmd: Command) -> Result<()> {
         Command::WebSearch { query, page, engines: true } => {
             let q = query.join(" ");
             match tools::web_search::without_chrome(&q, page).await {
-                Ok(p) => println!("{}", tools::web_search::render_engines(&q, page, &p, None)),
+                Ok(p) => println!("{}", tools::web_search::render_engines(&q, page, &p, None, None)),
                 Err(e) => {
                     println!("Web search: {q}\nError: {e}");
                     std::process::exit(1);

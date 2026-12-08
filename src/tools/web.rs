@@ -29,7 +29,7 @@ use wreq::header::HeaderMap;
 use wreq_util::{Emulation, Platform, Profile};
 
 use super::chrome::Rendered;
-use super::{ToolContext, ToolOutput, chrome, extension};
+use super::{ToolContext, ToolOutput, chrome, extension, github};
 use crate::config::BrowserMode;
 
 pub const MAX_URLS: usize = 10;
@@ -131,7 +131,7 @@ pub fn host_of(raw: &str) -> String {
         .unwrap_or_else(|| raw.trim().to_string())
 }
 
-static CLIENT: LazyLock<Result<wreq::Client, String>> = LazyLock::new(|| {
+pub(super) static CLIENT: LazyLock<Result<wreq::Client, String>> = LazyLock::new(|| {
     // The platform the user agent names matches the real one, so it agrees with
     // what the network stack itself gives away.
     let platform = if cfg!(target_os = "macos") {
@@ -212,8 +212,29 @@ pub(super) fn remember(key: String, page: Arc<Page>) {
 
 /// Fetch one URL (or reuse it from the cache): over HTTP first, then in Chrome
 /// when that is blocked, refused, or the page needs JavaScript. `browser`: go to
-/// Chrome straight away (pages that need the user's login).
+/// Chrome straight away (pages that need the user's login). A GitHub file that
+/// isn't there is answered with where it is (`github::not_found`).
 pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
+    match fetch_page(url.clone(), browser).await {
+        Ok(p) => Ok(match login_wall(&url, &p) {
+            Some(note) => Arc::new(Page {
+                note: Some(match &p.note {
+                    Some(n) => format!("{n} {note}"),
+                    None => note,
+                }),
+                ..(*p).clone()
+            }),
+            None => p,
+        }),
+        Err(Failure::Other(e)) if e.starts_with("HTTP 404") => Err(Failure::Other(match github::not_found(&url).await {
+            Some(hint) => format!("{e}. {hint}"),
+            None => e,
+        })),
+        Err(f) => Err(f),
+    }
+}
+
+async fn fetch_page(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
     let key = url.to_string();
     if let Some(p) = cached(&key).filter(|p| !browser || !p.via.is_empty()) {
         return Ok(p);
@@ -264,10 +285,27 @@ pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
 static BLOCKED_HOSTS: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
 
 /// Is a plain request worth trying first? Not for Google Search (it needs
-/// JavaScript, and each plain request counts as bot traffic), nor for sites that
-/// blocked one already.
+/// JavaScript, and each plain request counts as bot traffic), nor for pages
+/// that need a login, nor for sites that blocked one already.
 fn plain_first(url: &Url) -> bool {
-    !is_google_search(url) && !BLOCKED_HOSTS.lock().unwrap().contains(url.host_str().unwrap_or(""))
+    !is_google_search(url) && !needs_login(url) && !BLOCKED_HOSTS.lock().unwrap().contains(url.host_str().unwrap_or(""))
+}
+
+/// Pages that show their content only to a logged-in visitor: GitHub's code
+/// search (a plain request gets "Sign in to search code"; the user's own Chrome
+/// is logged in).
+fn needs_login(url: &Url) -> bool {
+    url.host_str() == Some("github.com")
+        && url.path() == "/search"
+        && url.query_pairs().any(|(k, v)| k == "type" && v.eq_ignore_ascii_case("code"))
+}
+
+/// What to tell the model when a page that needs a login showed its sign-in
+/// prompt instead (the browser used isn't logged in, or none was).
+fn login_wall(url: &Url, page: &Page) -> Option<String> {
+    (needs_login(url) && page.text.contains("Sign in to search code")).then(|| {
+        "GitHub's code search needs a GitHub login, and this page was loaded without one. Search code with `gh search code` in Bash if the GitHub CLI is logged in, or with grep.app's API (https://grep.app/api/search?q=…).".to_string()
+    })
 }
 
 fn is_google_search(url: &Url) -> bool {
@@ -898,15 +936,24 @@ fn visible_len(md: &str) -> usize {
         .count()
 }
 
+/// Markdown without its links, text and address alike.
+fn without_links(md: &str) -> std::borrow::Cow<'_, str> {
+    static LINK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"!?\[[^\]\n]*\]\([^)\s]*\)").unwrap());
+    LINK.replace_all(md, "")
+}
+
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Is this page one that is rendered by JavaScript: almost no text, and the
-/// marks of a script-built page (a big document, an empty mount point, a
-/// "please enable JavaScript" note)? Small plain pages are just small.
+/// Is this page one that is rendered by JavaScript: almost no text outside its
+/// links, and the marks of a script-built page (a big document, an empty mount
+/// point, a "please enable JavaScript" note)? Small plain pages are just small.
+/// Links don't count: script-built pages often come with their menus already
+/// there (Flathub's app pages gave 30 characters besides them; the user's Chrome,
+/// the app's description).
 pub fn needs_js(html: &str, md: &str) -> bool {
-    if visible_len(md) >= 200 {
+    if visible_len(&without_links(md)) >= 200 {
         return false;
     }
     let lower = html.to_ascii_lowercase();
@@ -1417,6 +1464,14 @@ mod tests {
         let small = r#"<html><head><title>Example Domain</title><script>analytics()</script></head><body><h1>Example Domain</h1><p>This domain is for use in documentation examples.</p></body></html>"#;
         let (_, md) = html_to_markdown(small, "https://example.com/");
         assert!(!needs_js(small, &md), "{md}");
+        // Menus already there, the content to come from a script (Flathub): links
+        // don't count as text.
+        let menus = "<li><a href=\"/apps/collection/trending\">Trending applications this week</a></li>".repeat(12);
+        let app = format!(
+            r#"<html><head><title>Install Wine on Linux</title></head><body><div><h3>Apps</h3><ul>{menus}</ul></div><div id="__next"></div><script src="/_next/main.js"></script></body></html>"#
+        );
+        let (_, md) = html_to_markdown(&app, "https://flathub.org/apps/org.winehq.Wine");
+        assert!(visible_len(&md) >= 200 && needs_js(&app, &md), "{md}");
     }
 
     #[test]
@@ -1611,6 +1666,29 @@ mod tests {
         assert!(plain_first(&url("https://www.google.com/maps")));
         BLOCKED_HOSTS.lock().unwrap().insert("blocks.example".into());
         assert!(!plain_first(&url("https://blocks.example/a")));
+        // GitHub's code search shows its results only when logged in: the browser first.
+        assert!(!plain_first(&url("https://github.com/search?q=%22x%22&type=code")));
+        assert!(!plain_first(&url("https://github.com/search?type=Code&q=x")));
+        assert!(plain_first(&url("https://github.com/search?q=x&type=repositories")));
+        assert!(plain_first(&url("https://github.com/o/r/search?q=x&type=code")));
+    }
+
+    #[test]
+    fn sign_in_pages_say_how_else_to_search() {
+        let wall = Page {
+            url: "https://github.com/search?q=x&type=code".into(),
+            title: "Build software better, together".into(),
+            text: "Sign in to search code on GitHubBefore you can access our code search functionality please sign in.".into(),
+            needs_js: false,
+            image: None,
+            via: "a separate Chrome without the user's logins".into(),
+            note: None,
+        };
+        let note = login_wall(&url("https://github.com/search?q=x&type=code"), &wall).unwrap();
+        assert!(note.contains("gh search code") && note.contains("grep.app"), "{note}");
+        let results = Page { text: "Files with identical content are grouped together.".into(), ..wall.clone() };
+        assert_eq!(login_wall(&url("https://github.com/search?q=x&type=code"), &results), None);
+        assert_eq!(login_wall(&url("https://example.com/search?q=x&type=code"), &wall), None);
     }
 
     #[test]

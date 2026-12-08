@@ -461,6 +461,8 @@ impl Harness {
             ("LLAMA_CODE_NO_KWIN", PathBuf::from("1")),
             // WebSearch's fallback engines: nothing listens there unless a test serves them.
             ("LLAMA_CODE_SEARCH_ENGINES_URL", PathBuf::from("http://127.0.0.1:9")),
+            // GitHub's API, asked where a missing GitHub file is: the same.
+            ("LLAMA_CODE_GITHUB_API_URL", PathBuf::from("http://127.0.0.1:9")),
         ]
     }
 
@@ -2570,8 +2572,12 @@ fn web_search_in_your_chrome() {
             ("https://lake.example/herons", "Herons of the lake", "Where the herons feed and nest."),
         ],
     );
+    // Quoted phrases match nothing: Google's page then says "About 0 results".
+    let nothing = r#"<html><head><title>"heron census" - Google Search</title></head><body><div id="center_col"><div id="result-stats">About 0 results (0.18s)</div><div id="search"><div id="rso"></div></div></div><p>Any time</p><p>Verbatim</p></body></html>"#;
     let (port, log) = serve_http(move |path, _| {
-        if path.starts_with("/search?") {
+        if path.starts_with("/search?") && path.contains("%22") {
+            ("200 OK", vec![("Content-Type", "text/html; charset=utf-8".to_string())], nothing.to_string())
+        } else if path.starts_with("/search?") {
             ("200 OK", vec![("Content-Type", "text/html; charset=utf-8".to_string())], results.clone())
         } else {
             ("404 Not Found", vec![], "not found".into())
@@ -2664,6 +2670,15 @@ fn web_search_in_your_chrome() {
     let overview = out.split("## Google's AI Overview").nth(1).unwrap_or_else(|| panic!("{out}"));
     assert!(overview.contains("Volunteers counted 4182 grey herons in 2026.") && overview.contains("1907 nests"), "{out}");
     assert!(!out.contains("base64") && !out.contains("Highlight") && !out.contains("AI Mode"), "{out}");
+    // Nothing matches the quoted phrase: the same words are searched again without
+    // the quotes, and the answer says so.
+    let out = h.cli_with(&["web-search", "\"heron census\" 2026"], env);
+    assert!(
+        out.contains("Nothing matched this query, so it was searched again without the quotes: heron census 2026") && out.contains("4182"),
+        "{out}"
+    );
+    let asked: Vec<String> = log.lock().unwrap().iter().filter_map(|r| r.lines().next().filter(|l| l.starts_with("GET /search?")).map(str::to_string)).collect();
+    assert!(asked.iter().any(|l| l.contains("q=%22heron+census%22+2026")), "{asked:?}");
     drop(chrome);
 }
 
@@ -2812,6 +2827,123 @@ fn web_search_without_chrome_asks_other_engines() {
     assert!(requests.iter().any(|r| r.starts_with("GET /yahoo?p=heron+census+2026")), "{requests:?}");
     assert!(requests.iter().any(|r| r.starts_with("GET /bing?q=heron+census+2026")), "{requests:?}");
     assert!(requests.iter().any(|r| r.starts_with("POST /duckduckgo")), "{requests:?}");
+}
+
+/// The web tools' second tries: a search with quotes that nothing matches is asked
+/// again without them (the other engines stand in for Google here); a page that is
+/// only menus until a script fills it goes to Chrome; a GitHub file that isn't there
+/// is answered with where a file of its name is (GitHub's API played by a stand-in).
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and Chrome; run with --ignored"]
+fn web_tools_try_again_where_the_first_answer_misled() {
+    use serde_json::json;
+    if !has_chrome() {
+        eprintln!("skipping: no Chrome or Chromium installed");
+        return;
+    }
+    let yahoo = r#"<html><body><div class="dd algo algo-sr"><div class="compTitle"><a href="https://r.search.yahoo.com/_ylt=B/RU=https%3a%2f%2fcensus.example%2fheron-2026/RK=2/RS=y-"><h3 class="title"><span>Heron census 2026</span></h3></a></div><div class="compText"><p>Volunteers counted 4182 grey herons along the northern shore.</p></div></div></body></html>"#;
+    let nothing = "<html><body><p>We did not find results for this search.</p></body></html>";
+    let menus = r#"<li><a href="/apps/collection/trending">Trending applications this week</a></li>"#.repeat(12);
+    let thin = format!(
+        r#"<html><head><title>Heron census</title></head><body><nav><h3>Apps</h3><ul>{menus}</ul></nav><div id="__next"></div><script>
+        document.getElementById('__next').innerHTML = '<article><h1>Heron census</h1><p>This year the volunteers counted ' + (4000 + 182) + ' grey herons along the northern shore, and 1907 nests in the reeds.</p></article>';
+        </script></body></html>"#
+    );
+    let tree = json!({"truncated": false, "tree": [
+        {"path": "README.md", "type": "blob"},
+        {"path": "tools", "type": "tree"},
+        {"path": "tools/count.py", "type": "blob"},
+    ]})
+    .to_string();
+    let (site, log) = serve_http(move |path, _| {
+        let html = ("Content-Type", "text/html; charset=utf-8".to_string());
+        let json = ("Content-Type", "application/json".to_string());
+        match path {
+            p if p.starts_with("/yahoo?") || p.starts_with("/bing?") => {
+                // Nothing for the quoted phrases; results for the same words without them.
+                let body = if p.contains("%22") || !p.starts_with("/yahoo?") { nothing } else { yahoo };
+                ("200 OK", vec![html], body.to_string())
+            }
+            p if p.starts_with("/duckduckgo") => ("200 OK", vec![html], nothing.to_string()),
+            "/census" => ("200 OK", vec![html], thin.clone()),
+            "/api/repos/birds/census" => ("200 OK", vec![json], json!({"full_name": "birds/census", "default_branch": "main"}).to_string()),
+            "/api/repos/birds/census/git/trees/main?recursive=1" => ("200 OK", vec![json], tree.clone()),
+            _ => ("404 Not Found", vec![("Content-Type", "text/plain".to_string())], "404: Not Found".into()),
+        }
+    });
+    let base = format!("http://127.0.0.1:{site}");
+    let search = json!({"query": "\"heron census\" \"northern shore\" 2026"}).to_string();
+    let fetch = json!({"urls": [format!("{base}/census"), format!("{base}/raw/birds/census/main/src/count.py")]}).to_string();
+    let say = |text: &str| {
+        sse(&[
+            json!({"choices":[{"delta":{"content":text}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ])
+    };
+    let call = |id: &str, name: &str, args: &str| {
+        sse(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ])
+    };
+    let (port, _seen) = serve_chat(move |req, idx| {
+        if req.get("tools").is_none() {
+            return say("Herons");
+        }
+        match idx {
+            0 => call("call_1", "WebSearch", &search),
+            1 => call("call_2", "WebFetch", &fetch),
+            _ => say("4182 grey herons; the counting script is tools/count.py."),
+        }
+    });
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let env: &'static [(&'static str, &'static str)] = Box::leak(Box::new([
+        ("LLAMA_CODE_SERVER_URL", leak(format!("http://127.0.0.1:{port}"))),
+        ("LLAMA_CODE_SEARCH_ENGINES_URL", leak(base.clone())),
+        ("LLAMA_CODE_GITHUB_API_URL", leak(format!("{base}/api"))),
+        ("LLAMA_CODE_GITHUB_RAW_URL", leak(format!("{base}/raw"))),
+    ]));
+    let Some(h) = Harness::start("web-retries", Opts { mode: "bypass", with_model: true, env, ..Default::default() }) else {
+        return;
+    };
+    h.send_prompt("How many herons did the census count, and where is its counting script?");
+    h.wait_idle(120);
+    h.wait_js(
+        "both steps listed",
+        "[...document.querySelectorAll('.tg-text')].some(t => /searched the web for/i.test(t.textContent))",
+        10,
+    );
+    h.click(".tool-group > .muted-line");
+    h.wait_js("steps listed", "document.querySelectorAll('.tg-panel .step').length >= 2", 5);
+    h.click_text(".tg-panel .step-head", "Searched the web for");
+    h.click_text(".tg-panel .step-head", "Fetched 2 pages");
+    let outputs = || -> String {
+        serde_json::from_value(h.js("return [...document.querySelectorAll('.tg-panel .step-output')].map(o => o.textContent).join('\\n=====\\n')")).unwrap()
+    };
+    h.wait_js(
+        "both outputs shown",
+        "[...document.querySelectorAll('.tg-panel .step-output')].length >= 2",
+        5,
+    );
+    let out = outputs();
+    // The search: nothing for the quotes, so the words again without them.
+    assert!(
+        out.contains("Nothing matched this query, so it was searched again without the quotes: heron census northern shore 2026"),
+        "{out}"
+    );
+    assert!(out.contains("census.example/heron-2026"), "{out}");
+    let requests = log.lock().unwrap().clone();
+    let yahoo: Vec<&str> = requests.iter().filter(|r| r.starts_with("GET /yahoo?")).map(|r| r.lines().next().unwrap_or("")).collect();
+    assert!(yahoo.len() == 2 && yahoo[0].contains("%22heron+census%22") && yahoo[1].contains("p=heron+census+northern+shore+2026"), "{yahoo:?}");
+    // The page of menus: loaded in Chrome, where its script gave the text.
+    assert!(out.contains("Loaded in: a separate Chrome") && out.contains("4182 grey herons"), "{out}");
+    // The missing GitHub file: where a file of its name is.
+    assert!(
+        out.contains(&format!("Files named count.py at main: tools/count.py ({base}/raw/birds/census/main/tools/count.py)")),
+        "{out}"
+    );
+    assert!(requests.iter().any(|r| r.starts_with("GET /api/repos/birds/census/git/trees/main:src?recursive=1")), "{requests:?}");
+    h.screenshot("steps");
 }
 
 /// `llama_code mcp` gives other agents (Qwen Code, Claude Code) the app's WebFetch

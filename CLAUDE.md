@@ -73,12 +73,21 @@ with an NVIDIA GPU.
   without a browser on 2026-12-03 (its offline JS-challenge runner helped only Reddit, so not ported);
   `detect_block` knows Anubis (`id="anubis_version"`), Akamai's `sec-if-cpt-container` and DuckDuckGo's
   CAPTCHA, which answer 200;
+  `needs_js` doesn't count link text (Flathub's app pages are menus until a script runs); GitHub's
+  code search goes to the browser first (`needs_login`: the user's Chrome is logged in) and its sign-in
+  page gets a note (`login_wall`); a 404 for a raw GitHub file asks GitHub's API (no login) where files
+  of that name or one like it are (`github.rs`: the parent folder's tree `<ref>:<folder>` first, 140 KB
+  in Linux against 21 MB whole; a branch or tag that isn't one gets the refs like it, `wine-10.0` for
+  `10.0`; 5 of the 17 WebFetch errors in the user's sessions were guessed paths);
   `llama_code fetch [--raw|--browser] <url>` to try it), `web_search.rs` (WebSearch: Google
   with `hl=en` in the user's Chrome only, through `extension::load`, read by `web::read_rendered`
   and `google_results`; never the separate Chrome; when that Chrome isn't connected, fails or Google
   turns the search away (`NoGoogle`), `metasearch.rs` asks Yahoo, Bing and DuckDuckGo's HTML pages at
   once as Safari (Bing and DuckDuckGo refuse Chrome's fingerprint), unwraps their redirect links,
   merges by Σ1/rank × engines; the answer starts "Web search: … From: …" and names engines that failed;
+  a search nothing matches (Google's "About 0 results", or the engines') is asked again without its
+  quotes and says so (`unquoted`; `-"excluded phrases"` keep theirs): a third of the user's searches
+  had found nothing, nearly all with quoted phrases;
   own parsers (SearXNG is AGPL; its "google cse" engine borrows another site's CX id, not used);
   `LLAMA_CODE_SEARCH_URL` points Google at a test page, `LLAMA_CODE_SEARCH_ENGINES_URL` the engines
   (`<base>/yahoo|bing|duckduckgo`; the GUI harness sets a closed port by default); `llama_code
@@ -461,6 +470,10 @@ reinstall the release build so the KDE menu launcher runs the new version.
   user's own Strata (in their app, models on the 2 TB SSD) has Inkling-2-Mini SQ-15.
 - Other desktops and browsers: `settings_for_other_desktops_and_browsers` (`LLAMA_CODE_WINDOW_HIDING=no`,
   a stand-in root with a Flatpak Chrome and no Chrome on PATH, compatible drawing).
+- Second tries: `web_tools_try_again_where_the_first_answer_misled` (a quoted search retried without
+  quotes, a menus-only page sent to Chrome, a GitHub 404 answered by a stand-in API at
+  `LLAMA_CODE_GITHUB_API_URL`/`LLAMA_CODE_GITHUB_RAW_URL`; `Harness::web_env` points the API at a closed
+  port so no test asks GitHub); `web_search_in_your_chrome` checks Google's "About 0 results" page.
 - Web fallbacks: `web_search_without_chrome_asks_other_engines` (stand-in Yahoo/Bing/DuckDuckGo pages)
   and `web_fetch_without_a_browser_poses_as_a_link_preview` (a site that only serves Slackbot). Real
   engines and bot-protected sites judge this IP: DuckDuckGo answered every query with a CAPTCHA after
