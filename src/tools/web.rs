@@ -226,12 +226,39 @@ pub async fn fetch(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
             }),
             None => p,
         }),
-        Err(Failure::Other(e)) if e.starts_with("HTTP 404") => Err(Failure::Other(match github::not_found(&url).await {
+        Err(Failure::Other(e)) if gone(&e) => Err(Failure::Other(match missing(&url).await {
             Some(hint) => format!("{e}. {hint}"),
             None => e,
         })),
         Err(f) => Err(f),
     }
+}
+
+/// The site says there is no such page (404, 410).
+fn gone(e: &str) -> bool {
+    e.starts_with("HTTP 404") || e.starts_with("HTTP 410")
+}
+
+/// Where to look for a page that isn't there: a GitHub file's real place, a
+/// Wikipedia article's search.
+async fn missing(url: &Url) -> Option<String> {
+    match github::not_found(url).await {
+        Some(hint) => Some(hint),
+        None => wikipedia_search(url),
+    }
+}
+
+/// For a Wikipedia article that doesn't exist: Wikipedia's search for its title.
+fn wikipedia_search(url: &Url) -> Option<String> {
+    let host = url.host_str().filter(|h| h.ends_with(".wikipedia.org"))?;
+    let title = github::decode(url.path().strip_prefix("/wiki/")?).replace('_', " ");
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let mut search = Url::parse(&format!("https://{host}/w/index.php")).ok()?;
+    search.query_pairs_mut().append_pair("search", title).append_pair("fulltext", "1");
+    Some(format!("Wikipedia has no article named \"{title}\"; its search for it: {search}"))
 }
 
 async fn fetch_page(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
@@ -263,8 +290,10 @@ async fn fetch_page(url: Url, browser: bool) -> Result<Arc<Page>, Failure> {
     } else {
         from_chrome(&url, mode, cfg.show_page_windows).await
     };
-    // No browser got it: the ways past bot checks that need none.
+    // No browser got it: the ways past bot checks that need none. Not when the
+    // site told Chrome there is no such page.
     let second = match second {
+        Err(Failure::Other(e)) if gone(&e) => Err(Failure::Other(e)),
         Err(e) => {
             let have = match &first {
                 Some(Ok(p)) => p.text.len(),
@@ -354,6 +383,12 @@ fn settle(first: Option<Result<Page, Failure>>, chrome: Result<Page, Failure>) -
     };
     match (first, chrome) {
         (_, Ok(p)) => Ok(Arc::new(p)),
+        // The site itself, in Chrome, says there is no such page: that is the
+        // answer, whatever turned the plain request away (Wikipedia refuses plain
+        // requests: a missing article read as "403 Forbidden … refused").
+        (Some(Err(_)), Err(Failure::Other(e))) if gone(&e) => {
+            Err(Failure::Other(format!("{e} (in Chrome; the site had turned away a plain request)")))
+        }
         (None, Err(e)) => Err(e),
         (Some(Ok(p)), Err(e)) => Ok(Arc::new(Page {
             note: Some(format!(
@@ -411,7 +446,7 @@ pub(super) async fn read_rendered(url: &Url, r: Rendered, via: String) -> Result
         return Err(Failure::Blocked("the site is rate limiting requests (HTTP 429)".into()));
     }
     if r.status >= 400 {
-        let e = format!("HTTP {}", r.status);
+        let e = status_line(r.status);
         return Err(if matches!(r.status, 401 | 403) { Failure::Denied(e) } else { Failure::Other(e) });
     }
     let page = |title: String, text: String| Page {
@@ -491,11 +526,7 @@ async fn fetch_http_with(client: &wreq::Client, url: &Url) -> Result<Page, Failu
         return Err(Failure::Blocked(why));
     }
     if status >= 400 {
-        let reason = wreq::StatusCode::from_u16(status)
-            .ok()
-            .and_then(|s| s.canonical_reason())
-            .unwrap_or("");
-        let e = format!("HTTP {status} {reason}").trim_end().to_string();
+        let e = status_line(status);
         if matches!(status, 401 | 403) {
             return Err(Failure::Denied(format!(
                 "{e} (the site refused the request: it may need a login, or turn away automated visitors)"
@@ -504,6 +535,12 @@ async fn fetch_http_with(client: &wreq::Client, url: &Url) -> Result<Page, Failu
         return Err(Failure::Other(e));
     }
     to_page(final_url, &mime, body, text).await
+}
+
+/// "HTTP 404 Not Found".
+fn status_line(status: u16) -> String {
+    let reason = wreq::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or("");
+    format!("HTTP {status} {reason}").trim_end().to_string()
 }
 
 /// A response as it came, after redirects.
@@ -775,10 +812,10 @@ pub fn html_to_markdown(html: &str, url: &str) -> (String, String) {
         text_mode: TextMode::Markdown,
         ..Default::default()
     };
-    let article = Readability::new(html, Some(url), Some(cfg))
+    let article = Readability::with_document(parse_html(html), Some(url), Some(cfg))
         .and_then(|mut r| r.parse())
         .ok();
-    let doc = Document::from(html);
+    let doc = parse_html(html);
     let title = article
         .as_ref()
         .map(|a| a.title.trim().to_string())
@@ -797,6 +834,16 @@ pub fn html_to_markdown(html: &str, url: &str) -> (String, String) {
         whole_page_markdown(&doc)
     };
     (title, tidy(&md, Url::parse(url).ok().as_ref()))
+}
+
+/// A page's HTML, without what only adds noise: MediaWiki's "[edit]" links beside
+/// each heading. Readability drops a block under 25 characters with a link in it,
+/// so Wikipedia's shorter headings ("Description [edit]") went with them, 9 of the
+/// Grey heron article's 12.
+fn parse_html(html: &str) -> Document {
+    let doc = Document::from(html);
+    doc.select(".mw-editsection").remove();
+    doc
 }
 
 /// A Google results page as a list: each result's title, link and snippet,
@@ -1002,7 +1049,7 @@ fn squeeze(text: &str) -> String {
 
 /// Rewrite Markdown links and images to spend less of the model's context: an
 /// image becomes its alt text, a link to a place on the same page becomes plain
-/// text, link titles and tracking parameters go, empty links go, and links within
+/// text (none for a heading's permalink mark), link titles and tracking parameters go, empty links go, and links within
 /// the page's own site become paths (`/docs/x`). Link URLs can hold parentheses
 /// (`/wiki/Rust_(language)`), so they are parsed, not matched with a regex.
 fn rewrite_links(md: &str, base: Option<&Url>) -> String {
@@ -1029,6 +1076,8 @@ fn rewrite_links(md: &str, base: Option<&Url>) -> String {
                 } else {
                     let inner = rewrite_links(text, base);
                     match link_target(dest, base) {
+                        // A heading's permalink (Sphinx's "¶", MkDocs' "#"): nothing to read.
+                        None if matches!(inner.trim(), "¶" | "§" | "#" | "🔗") => {}
                         None => out.push_str(&inner),
                         Some(_) if inner.trim().is_empty() => {}
                         Some(t) => out.push_str(&format!("[{inner}]({t})")),
@@ -1269,11 +1318,16 @@ pub fn render(page: &Page, offset: usize, budget: usize, saved: Option<&Path>) -
     }
     if end < total {
         let saved = saved
-            .map(|p| format!(", or Read/Grep the full text in {}", p.display()))
+            .map(|p| format!("; or Read/Grep the full text in {}", p.display()))
             .unwrap_or_default();
+        let sections = outline(&page.text, end);
+        let or_section = if sections.is_some() { ", or with a section's offset from the list below" } else { "" };
         s.push_str(&format!(
-            "\n\n[Showing characters {start}-{end} of {total}. For more, call WebFetch again with offset={end}{saved}.]"
+            "\n\n[Showing characters {start}-{end} of {total}. For more, call WebFetch again with offset={end}{or_section}{saved}.]"
         ));
+        if let Some(sections) = sections {
+            s.push_str(&format!("\n[Sections further on:\n{sections}]"));
+        }
     } else if start >= total && total > 0 {
         s.push_str(&format!("\n\n[offset {offset} is past the end of the page ({total} characters).]"));
     }
@@ -1282,6 +1336,55 @@ pub fn render(page: &Page, offset: usize, budget: usize, saved: Option<&Path>) -
     }
     s
 }
+
+/// Headings in the shown page.
+const OUTLINE: usize = 30;
+
+/// The headings after character `from`, one a line with the offset that starts
+/// there: a page cut short says what is further on, so the model can go to the
+/// part it needs (in the user's sessions 11 of 56 pages were cut, and none was
+/// read further). Deeper levels are left out first when there are too many.
+fn outline(text: &str, from: usize) -> Option<String> {
+    let mut heads: Vec<(usize, usize, String)> = Vec::new();
+    let (mut pos, mut code) = (0, false);
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_end();
+        if t.trim_start().starts_with("```") || t.trim_start().starts_with("~~~") {
+            code = !code;
+        } else if !code && pos >= from {
+            let level = t.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&level) && t[level..].starts_with(' ') {
+                let title = collapse_ws(&LINK_TEXT.replace_all(&t[level..], "$1"));
+                let title = match title.char_indices().nth(80) {
+                    Some((i, _)) => format!("{}…", &title[..i]),
+                    None => title,
+                };
+                if !title.is_empty() {
+                    heads.push((pos, level, title));
+                }
+            }
+        }
+        pos += line.chars().count();
+    }
+    let top = heads.iter().map(|h| h.1).min()?;
+    let mut deepest = 6;
+    while deepest > top && heads.iter().filter(|h| h.1 <= deepest).count() > OUTLINE {
+        deepest -= 1;
+    }
+    let kept: Vec<_> = heads.iter().filter(|h| h.1 <= deepest).collect();
+    let mut lines: Vec<String> = kept
+        .iter()
+        .take(OUTLINE)
+        .map(|(at, level, title)| format!("offset={at}  {} {title}", "#".repeat(*level)))
+        .collect();
+    if kept.len() > OUTLINE {
+        lines.push(format!("… and {} more", kept.len() - OUTLINE));
+    }
+    Some(lines.join("\n"))
+}
+
+/// A Markdown link, its text captured.
+static LINK_TEXT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([^\]\n]*)\]\([^)\s]*\)").unwrap());
 
 pub fn render_failure(url: &str, f: &Failure) -> String {
     match f {
@@ -1444,6 +1547,28 @@ mod tests {
     }
 
     #[test]
+    fn wikipedia_keeps_its_short_headings() {
+        let para = "<p>Grey herons wade in shallow water and stand still for long spells, waiting for fish, frogs and small mammals to come within reach of the beak.</p>".repeat(3);
+        let section = |id: &str, title: &str, level: u8| {
+            format!(
+                r#"<div class="mw-heading mw-heading{level}"><h{level} id="{id}">{title}</h{level}><span class="mw-editsection"><span class="mw-editsection-bracket">[</span><a href="/w/index.php?title=Grey_heron&amp;action=edit&amp;section=1" title="Edit section: {title}"><span>edit</span></a><span class="mw-editsection-bracket">]</span></span></div>{para}"#
+            )
+        };
+        let html = format!(
+            r#"<html><head><title>Grey heron - Wikipedia</title></head><body><main><div id="mw-content-text"><div class="mw-parser-output">{para}{}{}{}{}</div></div></main></body></html>"#,
+            section("Taxonomy", "Taxonomy", 2),
+            section("Behaviour", "Behaviour", 2),
+            section("City_life", "City life", 3),
+            section("Predators_and_parasites", "Predators and parasites", 2),
+        );
+        let (_, md) = html_to_markdown(&html, "https://en.wikipedia.org/wiki/Grey_heron");
+        for head in ["## Taxonomy\n", "## Behaviour\n", "### City life\n", "## Predators and parasites\n"] {
+            assert!(md.contains(head), "{head:?} in {md}");
+        }
+        assert!(!md.contains("edit"), "{md}");
+    }
+
+    #[test]
     fn non_articles_fall_back_to_the_whole_page() {
         let html = r#"<html><head><title>Links</title><style>p{}</style></head><body>
             <nav>menu</nav><ul><li><a href="/a">First link</a></li><li><a href="b">Second</a></li></ul>
@@ -1497,6 +1622,8 @@ mod tests {
         assert_eq!(t("[x](https://other.org/a?utm_source=w)"), "[x](https://other.org/a)");
         // Citation anchors and javascript: links become text.
         assert_eq!(t(r"text[\[1\]](#cite_note-1) more"), r"text\[1\] more");
+        // A heading's permalink mark goes.
+        assert_eq!(t("## Flags[¶](#flags \"Link to this heading\")\n### Use [#](#use)"), "## Flags\n### Use");
         assert_eq!(t("[go](javascript:void(0))"), "go");
         // Images become their alt text; linked images keep the link.
         assert_eq!(
@@ -1532,6 +1659,78 @@ mod tests {
         let last = render(&page, 40, 20, None);
         assert!(last.contains("continuing from character 40") && !last.contains("offset="), "{last}");
         assert!(render(&page, 99, 20, None).contains("past the end"));
+    }
+
+    #[test]
+    fn cut_pages_say_what_is_further_on() {
+        let text = format!(
+            "# Herons\n\nIntro é.\n\n## Range\n\n{}\n\n## Nesting\n\nNests.\n\n```sh\n# not a heading\n```\n\n### [Eggs](https://e.com/eggs) and  chicks\n\n#hashtag\n\n## Calls\n",
+            "ä".repeat(60)
+        );
+        let page = Page { text: text.clone(), ..page("", false, "") };
+        let cut = render(&page, 0, 40, None);
+        // Headings after the cut, each with the offset where it starts.
+        let list = cut.split_once("[Sections further on:\n").map(|(_, l)| l).expect(&cut);
+        let lines: Vec<&str> = list.trim_end_matches(']').lines().collect();
+        assert_eq!(lines.len(), 3, "{cut}");
+        for (line, want) in lines.iter().zip(["## Nesting", "### Eggs and chicks", "## Calls"]) {
+            let (at, head) = line.strip_prefix("offset=").unwrap().split_once("  ").unwrap();
+            assert_eq!(head, want);
+            let at: usize = at.parse().unwrap();
+            // Offsets count characters, as `offset` does.
+            assert!(text.chars().skip(at).collect::<String>().starts_with(&want.replace("Eggs", "[Eggs](https://e.com/eggs)").replace("and chicks", "and  chicks")), "{line}");
+        }
+        assert!(cut.contains("with offset=40, or with a section's offset from the list below"), "{cut}");
+        // Going to one of them shows it from its heading.
+        let at: usize = lines[0]["offset=".len()..].split_once(' ').unwrap().0.parse().unwrap();
+        assert!(render(&page, at, 40, None).contains(&format!("[… continuing from character {at}]\n\n## Nesting")));
+        // No headings further on: no list.
+        let plain = render(&page, 0, text.chars().count() - 3, None);
+        assert!(plain.contains("[Showing") && !plain.contains("Sections") && !plain.contains("a section's offset"), "{plain}");
+
+        // Too many: the deepest level goes first, then the list is cut.
+        let many: String = (0..40).map(|i| format!("## Part {i}\n\n### Detail {i}\n\ntext\n\n")).collect();
+        let list = outline(&many, 0).unwrap();
+        assert!(!list.contains("###") && list.contains("offset=0  ## Part 0\n"), "{list}");
+        assert_eq!(list.lines().count(), OUTLINE + 1);
+        assert!(list.ends_with("… and 10 more"), "{list}");
+        let few: String = (0..10).map(|i| format!("## Part {i}\n\n### Detail {i}\n\n")).collect();
+        assert!(outline(&few, 0).unwrap().contains("### Detail 9"));
+        // Long titles are cut.
+        let long = outline(&format!("## {}\n", "word ".repeat(40)), 0).unwrap();
+        assert!(long.ends_with('…') && long.chars().count() < 100, "{long}");
+    }
+
+    #[test]
+    fn a_missing_page_is_reported_as_missing() {
+        let gone = Failure::Other("HTTP 404 Not Found".into());
+        // A plain request refused, then Chrome finds no such page: not found, not refused.
+        let e = settle(Some(Err(Failure::Denied("HTTP 403 Forbidden".into()))), Err(gone.clone())).unwrap_err();
+        let Failure::Other(e) = e else { panic!("{e:?}") };
+        assert!(super::gone(&e) && e.contains("in Chrome"), "{e}");
+        let e = settle(Some(Err(Failure::Blocked("a bot check".into()))), Err(Failure::Other("HTTP 410 Gone".into()))).unwrap_err();
+        assert!(matches!(&e, Failure::Other(e) if e.starts_with("HTTP 410 Gone")), "{e:?}");
+        // Other failures in Chrome keep the first reason.
+        assert!(matches!(
+            settle(Some(Err(Failure::Denied("HTTP 403 Forbidden".into()))), Err(Failure::Other("HTTP 500 Internal Server Error".into()))),
+            Err(Failure::Denied(_))
+        ));
+        assert_eq!(settle(None, Err(gone.clone())).unwrap_err(), gone);
+        assert_eq!(status_line(404), "HTTP 404 Not Found");
+        assert_eq!(status_line(599), "HTTP 599");
+
+        // A missing Wikipedia article: its search.
+        let wiki = |u: &str| wikipedia_search(&Url::parse(u).unwrap());
+        assert_eq!(
+            wiki("https://en.wikipedia.org/wiki/Bishoujo_Mangekyou").unwrap(),
+            "Wikipedia has no article named \"Bishoujo Mangekyou\"; its search for it: \
+             https://en.wikipedia.org/w/index.php?search=Bishoujo+Mangekyou&fulltext=1"
+        );
+        let cafe = wiki("https://fr.wikipedia.org/wiki/Caf%C3%A9_au_lait_(boisson)#Histoire").unwrap();
+        assert!(cafe.contains("\"Café au lait (boisson)\"") && cafe.contains("https://fr.wikipedia.org/w/index.php?search=Caf%C3%A9+au+lait+%28boisson%29&fulltext=1"), "{cafe}");
+        for other in ["https://en.wikipedia.org/w/index.php?title=X", "https://en.wikipedia.org/wiki/", "https://wikipedia.org.evil.com/wiki/X", "https://e.com/wiki/X"] {
+            assert_eq!(wiki(other), None, "{other}");
+        }
     }
 
     fn page(text: &str, needs_js: bool, via: &str) -> Page {

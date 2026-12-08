@@ -87,7 +87,7 @@ fn raw_file_on(url: &Url, raw: &str) -> Option<RawFile> {
 }
 
 /// A percent-encoded part of a URL path, decoded (`+` stays a plus).
-fn decode(s: &str) -> String {
+pub(super) fn decode(s: &str) -> String {
     url::form_urlencoded::parse(format!("x={}", s.replace('+', "%2B")).as_bytes())
         .next()
         .map(|(_, v)| v.into_owned())

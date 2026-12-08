@@ -2946,6 +2946,112 @@ fn web_tools_try_again_where_the_first_answer_misled() {
     h.screenshot("steps");
 }
 
+/// A page cut at the budget ends with the headings further on and their offsets,
+/// and the model can go straight to one; a page the site refuses a plain request
+/// for and then tells Chrome isn't there is reported as not found, not as refused.
+#[test]
+#[ignore = "needs Xvfb/openbox/xdotool and Chrome; run with --ignored"]
+fn web_fetch_maps_long_pages_and_names_missing_ones() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if !has_chrome() {
+        eprintln!("skipping: no Chrome or Chromium installed");
+        return;
+    }
+    let filler = "The volunteers walked the same paths along the shore as every year, counting from boats and from the bank. ";
+    let sections: String = (1..=30)
+        .map(|i| {
+            let (title, body) = match i {
+                27 => ("Nesting".to_string(), "The nests numbered 1907, most of them in the reeds.".to_string()),
+                _ => (format!("Stretch {i} of the shore"), filler.repeat(7)),
+            };
+            format!("<h2>{title}</h2><p>{body}</p>")
+        })
+        .collect();
+    let long = format!("<html><head><title>Heron census</title></head><body><article><h1>Heron census</h1>{sections}</article></body></html>");
+    let gone_asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let asked = gone_asked.clone();
+    let (site, _log) = serve_http(move |path, head| {
+        let html = ("Content-Type", "text/html; charset=utf-8".to_string());
+        match path {
+            "/census" => ("200 OK", vec![html], long.clone()),
+            // Refuses the plain request (as Wikipedia does), then says there is no such page.
+            "/gone" if head.starts_with("GET ") => {
+                if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ("403 Forbidden", vec![html], "<html><body><p>Please respect our robot policy.</p></body></html>".into())
+                } else {
+                    ("404 Not Found", vec![html], "<html><body><h1>Not Found</h1></body></html>".into())
+                }
+            }
+            _ => ("404 Not Found", vec![("Content-Type", "text/plain".to_string())], "404: Not Found".into()),
+        }
+    });
+    let base = format!("http://127.0.0.1:{site}");
+    let first = json!({"urls": [format!("{base}/census"), format!("{base}/gone")]}).to_string();
+    let say = |text: &str| {
+        sse(&[
+            json!({"choices":[{"delta":{"content":text}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+        ])
+    };
+    let call = |id: &str, args: &str| {
+        sse(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"WebFetch","arguments":args}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ])
+    };
+    let census = format!("{base}/census");
+    let (port, _seen) = serve_chat(move |req, idx| {
+        if req.get("tools").is_none() {
+            return say("Herons");
+        }
+        match idx {
+            0 => call("call_1", &first),
+            1 => {
+                // Go to the section the outline names.
+                let sent = req["messages"].to_string();
+                let Some(head) = sent.find("  ## Nesting") else {
+                    return say("no outline");
+                };
+                let offset: usize = sent[..head].rsplit("offset=").next().unwrap().parse().unwrap();
+                call("call_2", &json!({"urls": [census.clone()], "offset": offset}).to_string())
+            }
+            _ => say("1907 nests."),
+        }
+    });
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let env: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("LLAMA_CODE_SERVER_URL", leak(format!("http://127.0.0.1:{port}")))]));
+    let Some(h) = Harness::start("web-outline", Opts { mode: "bypass", with_model: true, env, ..Default::default() }) else {
+        return;
+    };
+    h.send_prompt("How many nests did the heron census find?");
+    h.wait_idle(120);
+    h.wait_js("the reply", "/1907 nests/.test(document.querySelector('.transcript').textContent)", 10);
+    h.click(".tool-group > .muted-line");
+    h.wait_js("steps listed", "document.querySelectorAll('.tg-panel .step').length >= 2", 5);
+    h.js("document.querySelectorAll('.tg-panel .step-head').forEach(s => s.click())");
+    h.wait_js("both outputs shown", "document.querySelectorAll('.tg-panel .step-output').length >= 2", 5);
+    let outputs: Vec<String> =
+        serde_json::from_value(h.js("return [...document.querySelectorAll('.tg-panel .step-output')].map(o => o.textContent)")).unwrap();
+    let (first, second) = (&outputs[0], &outputs[1]);
+    // The cut page: the headings after the cut, each with its offset.
+    assert!(first.contains("or with a section's offset from the list below") && first.contains("[Sections further on:"), "{first}");
+    assert!(first.contains("  ## Stretch 30 of the shore"), "{first}");
+    assert!(!first.contains("1907"), "{first}");
+    // The missing page: not found, though the plain request was refused.
+    assert!(first.contains("HTTP 404 Not Found (in Chrome; the site had turned away a plain request)"), "{first}");
+    assert!(!first.contains("refused"), "{first}");
+    // Chrome's answer settled it: no more tries as Safari or a link preview.
+    assert_eq!(gone_asked.load(Ordering::SeqCst), 2);
+    // The second read starts at the section.
+    assert!(second.contains("]\n\n## Nesting\n\nThe nests numbered 1907"), "{second}");
+    // The end of the first output (the outline and the missing page) in the screenshot.
+    h.js("const o = document.querySelector('.tg-panel .step-output pre'); o.scrollTop = o.scrollHeight");
+    sleep(Duration::from_millis(300));
+    h.screenshot("steps");
+}
+
 /// `llama_code mcp` gives other agents (Qwen Code, Claude Code) the app's WebFetch
 /// and WebSearch over MCP: the handshake, the tool list, a page, a search that falls
 /// back to the other engines, a cancelled call that gets no answer, and a prompt exit

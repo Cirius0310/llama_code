@@ -78,8 +78,16 @@ with an NVIDIA GPU.
   page gets a note (`login_wall`); a 404 for a raw GitHub file asks GitHub's API (no login) where files
   of that name or one like it are (`github.rs`: the parent folder's tree `<ref>:<folder>` first, 140 KB
   in Linux against 21 MB whole; a branch or tag that isn't one gets the refs like it, `wine-10.0` for
-  `10.0`; 5 of the 17 WebFetch errors in the user's sessions were guessed paths);
-  `llama_code fetch [--raw|--browser] <url>` to try it), `web_search.rs` (WebSearch: Google
+  `10.0`; 5 of the 17 WebFetch errors in the user's sessions were guessed paths); a 404/410 Chrome got
+  after a plain request was refused is the answer (`settle`, `gone`; no Safari or link-preview tries),
+  and a missing Wikipedia article gets its search link (`wikipedia_search`): Wikimedia refuses wreq's
+  Chrome fingerprint at times (403 "robot policy", seen 2026-12-08), so missing articles read as
+  "refused"; a page cut at the budget ends with the headings further on and their offsets (`outline`,
+  at most 30, deepest levels dropped first; 11 of 56 pages in the user's sessions were cut, none read
+  further); MediaWiki's "[edit]" links are taken out before Readability (`parse_html`), which dropped
+  every heading under 25 characters with them (9 of 12 on a Wikipedia article), and headings'
+  permalink marks (Sphinx's "¶") go in `rewrite_links`;
+  `llama_code fetch [--raw|--browser|--offset N] <url>` to try it), `web_search.rs` (WebSearch: Google
   with `hl=en` in the user's Chrome only, through `extension::load`, read by `web::read_rendered`
   and `google_results`; never the separate Chrome; when that Chrome isn't connected, fails or Google
   turns the search away (`NoGoogle`), `metasearch.rs` asks Yahoo, Bing and DuckDuckGo's HTML pages at
@@ -473,7 +481,9 @@ reinstall the release build so the KDE menu launcher runs the new version.
 - Second tries: `web_tools_try_again_where_the_first_answer_misled` (a quoted search retried without
   quotes, a menus-only page sent to Chrome, a GitHub 404 answered by a stand-in API at
   `LLAMA_CODE_GITHUB_API_URL`/`LLAMA_CODE_GITHUB_RAW_URL`; `Harness::web_env` points the API at a closed
-  port so no test asks GitHub); `web_search_in_your_chrome` checks Google's "About 0 results" page.
+  port so no test asks GitHub); `web_search_in_your_chrome` checks Google's "About 0 results" page;
+  `web_fetch_maps_long_pages_and_names_missing_ones` (a cut page's outline, then a read from a section's
+  offset; a page that refuses the plain request and then answers Chrome 404).
 - Web fallbacks: `web_search_without_chrome_asks_other_engines` (stand-in Yahoo/Bing/DuckDuckGo pages)
   and `web_fetch_without_a_browser_poses_as_a_link_preview` (a site that only serves Slackbot). Real
   engines and bot-protected sites judge this IP: DuckDuckGo answered every query with a CAPTCHA after
